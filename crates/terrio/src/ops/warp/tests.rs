@@ -966,7 +966,7 @@ fn multi_turn_sum_planning_keeps_bounded_strips() {
 fn clipped_sum_footprints_keep_fractional_column_areas() {
     let q = [(0.1, 0.2), (3.8, 0.6), (3.3, 4.7), (0.6, 4.1)];
     for clip in [(0.0, 2.25), (1.75, 4.0)] {
-        let footprint = SumFootprint::new_clipped(q, 4, 5, clip).unwrap();
+        let footprint = SumFootprint::new_clipped(q, 4, 5, clip, AREA_TOLERANCE).unwrap();
         let mut areas = Vec::new();
         footprint.shares(footprint.rows, &mut areas);
         // Independently clip the polygon at each vertical boundary, then use the
@@ -1980,7 +1980,7 @@ fn angular_pole_polygon_shares_match_independent_clipping() {
             reference = clipped;
         }
         for q in [q, std::array::from_fn(|i| q[7 - i])] {
-            let footprint = SumFootprint::new_angular_clipped(q, 5, 5, clip).unwrap();
+            let footprint = SumFootprint::new_angular_clipped(q, 5, 5, clip, AREA_TOLERANCE).unwrap();
             let mut shares = Vec::new();
             footprint.shares(footprint.rows, &mut shares);
             let mut index = 0;
@@ -2281,6 +2281,75 @@ fn sum_ignores_a_sliver_of_rounding_past_a_source_edge() {
             };
             let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec()[0];
             assert!((got - want).abs() < 1e-9, "{resampling:?} at ({x}, {y}): {got}, not {want}");
+        }
+    }
+}
+
+/// A `sum` over a footprint too thin to tell from rounding keeps what it holds: 128 source pixels
+/// long and 2^-36 high, inside one row of ones, it sums to its area, north-up and slightly
+/// turned (its height at 2^-30 there, for the turn to stay in the row).
+#[test]
+fn a_sum_over_a_long_thin_output_pixel_is_its_area() {
+    let ds = raster(128, 2, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], 32610, |_, _| 1.0);
+    for (height, turn) in [(2f64.powi(-36), 0.0), (2f64.powi(-30), 1e-3)] {
+        let o = WarpOptions {
+            dst_transform: Some([0.0, 128.0, 0.0, -0.25, turn, -height]),
+            size: Some((1, 1)),
+            resampling: Resampling::Sum,
+            dst_nodata: Nodata::Values(vec![-1.0]),
+            output_type: Some(DataType::F64),
+            error_threshold: 0.0,
+            ..Default::default()
+        };
+        let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec()[0];
+        let area = 128.0 * height;
+        assert!((got / area - 1.0).abs() < 1e-3, "height {height}, turn {turn}: {got}, not {area}");
+    }
+}
+
+/// An output grid 7 times finer than the source, its lines on the source's, fills exactly the
+/// valid source pixels, by every area method: with 0.1 m pixels at UTM coordinates, rounding
+/// moves the output pixels' edges by more than 1e-10 of a source pixel, onto the pixels beside
+/// them, as GDAL 3.13.3 fills them. The grids are north-up and turned by 33 degrees. `sum`
+/// keeps the total, short of what rounding puts in the pixels beside the valid ones.
+#[test]
+fn area_methods_ignore_the_rounding_of_fine_pixels_at_large_coordinates() {
+    let (n, k) = (12, 7);
+    let valid = |c: usize, r: usize| (3..8).contains(&c) && (4..9).contains(&r);
+    let (sin, cos) = 33f64.to_radians().sin_cos();
+    for (a, b) in [(0.1, 0.0), (0.1 * cos, 0.1 * sin)] {
+        let gt = [500000.1, a, b, 4100000.3, b, -a];
+        let mut ds = raster(n, n, gt, 32610, |c, r| if valid(c, r) { 90.0 } else { -1.0 });
+        ds.set_geo_transform(gt);
+        let fine = f64::from(k as u32);
+        for resampling in [
+            Resampling::Sum,
+            Resampling::Average,
+            Resampling::Rms,
+            Resampling::Mode,
+            Resampling::Min,
+            Resampling::Max,
+            Resampling::Med,
+            Resampling::Q1,
+            Resampling::Q3,
+        ] {
+            let o = WarpOptions {
+                dst_transform: Some([gt[0], a / fine, b / fine, gt[3], b / fine, -a / fine]),
+                size: Some((n * k, n * k)),
+                resampling,
+                src_nodata: Nodata::Values(vec![-1.0]),
+                dst_nodata: Nodata::Values(vec![-1.0]),
+                output_type: Some(DataType::F64),
+                error_threshold: 0.0,
+                ..Default::default()
+            };
+            let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec();
+            let wrong = (0..n * k * n * k).filter(|i| (got[*i] != -1.0) != valid(i % (n * k) / k, i / (n * k) / k)).count();
+            assert_eq!(wrong, 0, "{resampling:?}, pixel vector ({a}, {b})");
+            if resampling == Resampling::Sum {
+                let total: f64 = got.iter().filter(|v| **v != -1.0).sum();
+                assert!((total / (25.0 * 90.0) - 1.0).abs() < 1e-8, "total {total}");
+            }
         }
     }
 }

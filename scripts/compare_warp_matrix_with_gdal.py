@@ -7,13 +7,15 @@ The matrix crosses the 14 resamplers with the geotransform of the source (north-
 mirrored, rotated, turned by 90 degrees, non-square), the kind of its pixels (data types, nodata,
 NaN, a dataset mask, an alpha band) and the output grid (whole-pixel shift, fractional shift,
 coarser, finer, reprojected, and the grid chosen without any option). Sources with an external
-``.ovr`` and VRTs over a source with nodata are warped, and read resampled, as well.
+``.ovr`` and VRTs over a source with nodata are warped, and read resampled, as well. Sources of
+0.1 m pixels are warped to finer grids whose lines fall on the source's: at these coordinates,
+rounding moves the output pixels' edges by more than the 1e-10 of a source pixel GDAL allows.
 
 Every case compares the size, type, geotransform, nodata, which pixels are valid, and the values.
 
 GDAL's area resamplers misweigh or invent some pixels, where terrio differs by design (#703): an
-output pixel that overhangs the source's edge, one that only touches it on a flipped source, and
-the mode of floating-point values. Where the two differ for one of them, the source's exact
+output pixel that overhangs the source's edge, one that only touches it on a flipped source, one
+that rounding alone puts over a source pixel, and the mode of floating-point values. Where the two differ for one of them, the source's exact
 overlap with the output pixel's footprint is computed here (the quadrilateral of its corners for
 ``sum``, the box between two opposite corners for the others, as in GDAL), and terrio must agree.
 Such pixels are counted as GDAL's in the report, and any other difference fails.
@@ -54,6 +56,12 @@ AFFINES = {
     "rotated": (EAST, 26.0, 15.0, NORTH, 15.0, -26.0),
     "quarter-turn": (EAST, 0.0, 30.0, NORTH, -30.0, 0.0),
     "non-square": (EAST, 30.0, 0.0, NORTH, 0.0, -12.0),
+}
+# The same for the fine sources, whose corner is not a round number of pixels either.
+FINE = {
+    "north-up": (EAST + 0.1, 0.1, 0.0, NORTH + 0.3, 0.0, -0.1),
+    "south-up": (EAST + 0.1, 0.1, 0.0, NORTH + 0.3, 0.0, 0.1),
+    "quarter-turn": (EAST + 0.1, 0.0, 0.1, NORTH + 0.3, -0.1, 0.0),
 }
 # data type, nodata, validity
 KINDS = {
@@ -238,7 +246,7 @@ def area(polygon):
     return abs(sum(u[0] * v[1] - v[0] * u[1] for u, v in pairs)) / 2
 
 
-def exact_value(values, ok, corners, resampler):
+def exact_value(values, ok, corners, resampler, least):
     """Summarizes the source under one output pixel from exact overlaps.
 
     Args:
@@ -247,6 +255,7 @@ def exact_value(values, ok, corners, resampler):
         corners: The output pixel's corners on the source grid, in order around it.
         resampler: An area resampler. ``sum`` takes the quadrilateral of the corners, the others the
             box between the first corner and the opposite one, as GDAL does.
+        least: The overlap, in source pixels, that rounding of the corners can give.
 
     Returns:
         The values that are right, or None when no valid source pixel
@@ -271,7 +280,7 @@ def exact_value(values, ok, corners, resampler):
                 weight = area(part) if part else 0
             else:
                 weight = tall * (min(x1, col + 1) - max(x0, col))
-            if weight > 1e-9:
+            if weight > least:
                 pairs.append((values[row][col], weight))
     if not pairs:
         return None
@@ -288,8 +297,10 @@ def exact_value(values, ok, corners, resampler):
             weights[v] = weights.get(v, 0) + w
         most = max(weights.values())
         return [v for v, w in weights.items() if w > most - 1e-5]
-    # Quantiles and extremes only differ beside the source, which has no value at all.
-    return []
+    if resampler in ("min", "max"):
+        return [(min if resampler == "min" else max)(v for v, _ in pairs)]
+    # Quantiles only differ beside the source, which has no value at all, or inside one of its pixels.
+    return [pairs[0][0]] if len(pairs) == 1 else []
 
 
 def unexplained(source, reference, actual, wrong, resampler, limit):
@@ -315,6 +326,9 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
     # Neither nodata, a mask nor an alpha band marks this output's invalid pixels.
     unmarked = out.GetMaskFlags() == gdal.GMF_ALL_VALID
     transformer = gdal.Transformer(source, reference, [])
+    # The corners are rounded by up to about 2e-8 of a pixel of the fine sources.
+    transform = source.GetGeoTransform()
+    least = 1e-7 if math.hypot(transform[1], transform[4]) < 1 else 1e-9
 
     def count_bad(pixels, values, ok, scale):
         """How many of the pixels are not what one level of the source gives."""
@@ -322,7 +336,7 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
         points = [(p[0] * scale[0], p[1] * scale[1]) for p in transformer.TransformPoints(1, points)[0]]
         bad = 0
         for i, (y, x) in enumerate(pixels):
-            expected = exact_value(values, ok, points[4 * i : 4 * i + 4], resampler)
+            expected = exact_value(values, ok, points[4 * i : 4 * i + 4], resampler, least)
             got = float(result[y, x])
             if expected is None:
                 # Left as the output began: invalid, or 0 where nothing marks invalid pixels.
@@ -467,6 +481,15 @@ def main():
                 for grid, options in grids(affine).items():
                     for r in RESAMPLERS:
                         cases.append((f"warp {grid} {affine_name} {kind} {r}", "warp", source, options, kind, r))
+        for affine_name, affine in FINE.items():
+            for kind in ("int16-nodata", "float32-nodata"):
+                source = write_source(tmp / f"fine-{affine_name}-{kind}.tif", kind, affine, 24, 20)
+                xmin, ymin, xmax, ymax = extent(affine, 24, 20)
+                cols, rows = round((xmax - xmin) / 0.1), round((ymax - ymin) / 0.1)
+                for factor in (3, 7):
+                    options = ["-te", xmin, ymin, xmax, ymax, "-ts", cols * factor, rows * factor]
+                    for r in AREA:
+                        cases.append((f"warp fine x{factor} {affine_name} {kind} {r}", "warp", source, options, kind, r))
         for affine_name in ("north-up", "south-up", "rotated"):
             affine = AFFINES[affine_name]
             for kind in ("byte-nodata", "float32-nodata", "uint16-mask"):

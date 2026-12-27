@@ -2095,7 +2095,8 @@ The `warp-matrix` suite compares `warp` and `translate` with GDAL on small synth
 crosses the 14 resamplers with six source geotransforms (north-up, south-up, mirrored, rotated,
 turned by 90 degrees, non-square), seven kinds of pixels (integer and floating-point types with
 nodata, NaN, a dataset mask or an alpha band) and six output grids. It also covers sources with an
-external `.ovr`, VRTs over a source with nodata, and resampled reads. No data is downloaded:
+external `.ovr`, VRTs over a source with nodata, resampled reads, and the area resamplers on 0.1 m
+pixels, whose edges rounding moves by more than GDAL allows. No data is downloaded:
 
 ```sh
 python scripts/conformance.py ../terrio-data --only warp-matrix --strict

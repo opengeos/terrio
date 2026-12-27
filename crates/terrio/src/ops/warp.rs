@@ -2128,6 +2128,7 @@ impl<'a> Plan<'a> {
             sum_scale: s.sum_scale,
             seq_accum: false,
             whole_window_valid: std::sync::OnceLock::new(),
+            area_tolerance: std::sync::OnceLock::new(),
         };
         ctx.guessed = !ctx.resident
             && ctx.grid_invariant
@@ -4186,6 +4187,8 @@ struct WarpContext<'a> {
     /// found once per context, which warps one source: a source in memory on a grid-invariant grid
     /// gives every chunk all of it.
     whole_window_valid: std::sync::OnceLock<bool>,
+    /// [`Self::area_tolerance`], found once.
+    area_tolerance: std::sync::OnceLock<f64>,
 }
 
 /// A source's pixels, or a window of them: `width` columns from the source's pixel `origin`.
@@ -6864,6 +6867,34 @@ impl WarpContext<'_> {
         }
     }
 
+    /// How far past a source pixel's edge, in source pixels, rounding alone can put an output
+    /// pixel's edge that lies on it: the area methods take a footprint reaching no further into a
+    /// pixel as not reaching it. GDAL (3.13.3) allows 1e-10 whatever the grid, less than the
+    /// rounding of 0.1 m pixels at UTM coordinates; here that is the least allowed. An edge goes
+    /// from the output grid to georeferenced coordinates and on to source pixels, each step
+    /// rounding terms as large as the coordinates in pixels.
+    fn area_tolerance(&self) -> f64 {
+        *self.area_tolerance.get_or_init(|| self.find_area_tolerance())
+    }
+
+    fn find_area_tolerance(&self) -> f64 {
+        if self.t.src_gcp.is_some() {
+            return AREA_TOLERANCE;
+        }
+        let (w, h) = (self.src_w as f64, self.src_h as f64);
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(c, r)| apply_gt(&self.t.src_gt, c, r));
+        // An output grid's origin far from the source rounds more than the source's coordinates.
+        // In another CRS its size says nothing in source pixels; what the change of CRS gives is
+        // rounded as the source's coordinates are.
+        let origin = self.t.ct.is_none().then_some((self.t.dst_gt[0], self.t.dst_gt[3]));
+        let (x, y) = corners.into_iter().chain(origin).fold((0.0f64, 0.0f64), |(x, y), p| (x.max(p.0.abs()), y.max(p.1.abs())));
+        let g = &self.t.src_inv;
+        let terms = |k: usize| g[k].abs() + g[k + 1].abs() * x + g[k + 2].abs() * y;
+        // At most three units of rounding in terms of half this size, and room to spare. The
+        // upper limit keeps coordinates too coarse for their pixels from dropping parts that count.
+        (4.0 * f64::EPSILON * terms(0).max(terms(3))).clamp(AREA_TOLERANCE, 1e-4)
+    }
+
     /// The area-based methods other than `sum` (average, mode, min, max, quantiles, RMS): each
     /// output pixel summarizes the source inside both its footprint and the chunk's source window,
     /// each source pixel weighed by its part inside them.
@@ -6883,6 +6914,7 @@ impl WarpContext<'_> {
         let (mut x2, mut y2, mut o2) = (vec![0.0; n], vec![0.0; n], vec![false; n]);
         let (sxo, syo, sw, sh) = (c.sx as f64, c.sy as f64, c.sw as f64, c.sh as f64);
         let mut values: Vec<(f64, f64)> = Vec::new();
+        let tolerance = self.area_tolerance();
         {
             for i in 0..n {
                 x1[i] = (i + c.dx) as f64;
@@ -6912,10 +6944,10 @@ impl WarpContext<'_> {
                 // edges: on the window's left or top edge, its first column or row; on its right or
                 // bottom edge, none. A footprint across the source's longitude cut counts on both
                 // of its sides ([`Self::footprint_moves`]).
-                const EPS: f64 = 1e-10;
-                let meets = |lo: f64, hi: f64, size: f64| lo < size - EPS && (hi > EPS || (hi - lo <= EPS && lo > -EPS));
+                let (ex, ey) = (edge_tolerance(bx - ax, tolerance), edge_tolerance(by - ay, tolerance));
+                let meets = |lo: f64, hi: f64, size: f64, e: f64| lo < size - e && (hi > e || (hi - lo <= e && lo > -e));
                 let (fy0, fy1) = (ay - syo, by - syo);
-                if !meets(fy0, fy1, sh) {
+                if !meets(fy0, fy1, sh, ey) {
                     continue;
                 }
                 // Each part's columns, and its bounds along x.
@@ -6926,12 +6958,12 @@ impl WarpContext<'_> {
                     if fx0 > fx1 {
                         continue;
                     }
-                    if !meets(fx0, fx1, sw) {
+                    if !meets(fx0, fx1, sw, ex) {
                         continue;
                     }
                     let (xmin, xmax) = (fx0.max(0.0), fx1.min(sw));
-                    let ix0 = (xmin + EPS).floor().max(0.0) as usize;
-                    let mut ix1 = ((xmax - EPS).ceil().max(0.0) as usize).min(c.sw);
+                    let ix0 = (xmin + ex).floor().max(0.0) as usize;
+                    let mut ix1 = ((xmax - ex).ceil().max(0.0) as usize).min(c.sw);
                     if ix0 == ix1 && ix1 < c.sw {
                         ix1 += 1;
                     }
@@ -6950,8 +6982,8 @@ impl WarpContext<'_> {
                 // a column of its own weighs 1, as one without width does.
                 let split = parts.len() == 2;
                 let (ymin, ymax) = (fy0.max(0.0), fy1.min(sh));
-                let iy0 = (ymin + EPS).floor().max(0.0) as usize;
-                let mut iy1 = ((ymax - EPS).ceil().max(0.0) as usize).min(c.sh);
+                let iy0 = (ymin + ey).floor().max(0.0) as usize;
+                let mut iy1 = ((ymax - ey).ceil().max(0.0) as usize).min(c.sh);
                 if iy0 == iy1 && iy1 < c.sh {
                     iy1 += 1;
                 }
@@ -7119,17 +7151,19 @@ impl WarpContext<'_> {
         }
         let mut xs = polygon.map(|p| p.0);
         let moves = self.footprint_moves(&mut xs, (x + 0.5, y + 0.5));
-        // Match the existing area-kernel boundary tolerance. Equivalent longitude
+        // Match the existing area-kernel boundary tolerance: a corner that close to a pixel's
+        // edge cannot be told from one on it, so the areas are no less exact. Equivalent longitude
         // numberings must not create vanishing overlaps in a neighboring source cell.
-        let snap = |v: f64| if (v - v.round()).abs() <= 1e-10 { v.round() } else { v };
+        let tolerance = self.area_tolerance();
+        let snap = |v: f64| if (v - v.round()).abs() <= tolerance { v.round() } else { v };
         let mut parts = moves.into_iter().flatten().filter_map(|shift| {
             let (left, right) = self.footprint_clip(shift, moves[0].unwrap());
             let points = std::array::from_fn(|j| (snap(xs[j] + shift - c.sx as f64), snap(polygon[j].1 - c.sy as f64)));
             let clip = (left - c.sx as f64, right - c.sx as f64);
             if split_pole {
-                SumFootprint::new_angular_clipped(points, c.sw, c.sh, clip)
+                SumFootprint::new_angular_clipped(points, c.sw, c.sh, clip, tolerance)
             } else {
-                SumFootprint::new_clipped(std::array::from_fn(|j| points[2 * j]), c.sw, c.sh, clip)
+                SumFootprint::new_clipped(std::array::from_fn(|j| points[2 * j]), c.sw, c.sh, clip, tolerance)
             }
         });
         let mut footprint = parts.next()?;
@@ -7265,10 +7299,17 @@ impl WarpContext<'_> {
             return None;
         }
         let moves = self.footprint_moves(&mut xs, ((c.dx + i) as f64 + 0.5, (c.dy + row) as f64 + 0.5));
+        let tolerance = self.area_tolerance();
         // In the pixels of the chunk's source window.
         let mut parts = moves.into_iter().flatten().filter_map(|s| {
             let (left, right) = self.footprint_clip(s, moves[0].unwrap());
-            SumFootprint::new_clipped(std::array::from_fn(|j| (xs[j] + s - sxo, ys[j] - syo)), c.sw, c.sh, (left - sxo, right - sxo))
+            SumFootprint::new_clipped(
+                std::array::from_fn(|j| (xs[j] + s - sxo, ys[j] - syo)),
+                c.sw,
+                c.sh,
+                (left - sxo, right - sxo),
+                tolerance,
+            )
         });
         let mut footprint = parts.next()?;
         footprint.next = parts.next().map(Box::new);
@@ -7580,6 +7621,10 @@ struct SumFootprint {
     cols: (usize, usize),
     rows: (usize, usize),
     shares: Shares,
+    /// A share no larger than this may be a sliver of rounding. A `sum` adds it, so that the total
+    /// is kept, but an output pixel holding no other stays invalid; the other methods skip it.
+    /// 0 when the footprint is too small to tell ([`sliver_area`]).
+    sliver: f64,
     /// The footprint's part on the other side of the source's longitude cut, a whole turn of
     /// longitude along x, in the same rows ([`WarpContext::footprint_moves`]).
     next: Option<Box<SumFootprint>>,
@@ -7602,12 +7647,12 @@ enum Shares {
 impl SumFootprint {
     /// Pole-limit vertices form a polygon with up to eight corners; repeated corners
     /// contribute no edge. Reuse the quadrilateral's bounds and ownership clipping.
-    fn new_angular_clipped(q: [(f64, f64); 8], sw: usize, sh: usize, clip: (f64, f64)) -> Option<Self> {
+    fn new_angular_clipped(q: [(f64, f64); 8], sw: usize, sh: usize, clip: (f64, f64), tolerance: f64) -> Option<Self> {
         let (x0, x1, y0, y1) =
             q.iter().fold((f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY), |(x0, x1, y0, y1), &(x, y)| {
                 (x0.min(x), x1.max(x), y0.min(y), y1.max(y))
             });
-        let mut footprint = Self::new_clipped([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], sw, sh, clip)?;
+        let mut footprint = Self::new_clipped([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], sw, sh, clip, tolerance)?;
         let (cols, rows) = (footprint.cols, footprint.rows);
         let mut edges = QuadEdges::new(&q.map(|(x, y)| (x - cols.0 as f64, y - rows.0 as f64)), cols.1 - cols.0, rows.1 - rows.0);
         for edge in edges.edges.iter_mut().flatten() {
@@ -7615,6 +7660,7 @@ impl SumFootprint {
             edge.hi = edge.hi.min(footprint.x.1 - cols.0 as f64);
         }
         footprint.shares = Shares::Angular(Box::new(edges));
+        footprint.sliver = sliver_area(&q, (x1 - x0, y1 - y0), tolerance);
         Some(footprint)
     }
 
@@ -7629,7 +7675,7 @@ impl SumFootprint {
             for part in parts.into_iter().flatten() {
                 part.shares((y, y + 1), areas);
                 for (x, &weight) in (part.cols.0..part.cols.1).zip(areas.iter()) {
-                    if weight > 0.0 && k.valid(band, x, y) {
+                    if weight > part.sliver && k.valid(band, x, y) {
                         visit(k.value(band, x, y), weight);
                     }
                 }
@@ -7641,11 +7687,12 @@ impl SumFootprint {
     /// pixels; None when its bounds hold none of the window's pixels.
     #[cfg(test)]
     fn new(q: [(f64, f64); 4], sw: usize, sh: usize) -> Option<Self> {
-        Self::new_clipped(q, sw, sh, (0.0, sw as f64))
+        Self::new_clipped(q, sw, sh, (0.0, sw as f64), AREA_TOLERANCE)
     }
 
     /// Clips the quadrilateral to the placement's owned columns before computing pixel shares.
-    fn new_clipped(q: [(f64, f64); 4], sw: usize, sh: usize, clip: (f64, f64)) -> Option<Self> {
+    /// `tolerance` is [`WarpContext::area_tolerance`].
+    fn new_clipped(q: [(f64, f64); 4], sw: usize, sh: usize, clip: (f64, f64), tolerance: f64) -> Option<Self> {
         let (x0, x1) = q.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
         let unclipped = x0 >= clip.0 && x1 <= clip.1;
         let (x0, x1) = (x0.max(clip.0), x1.min(clip.1));
@@ -7656,13 +7703,13 @@ impl SumFootprint {
         let (swf, shf) = (sw as f64, sh as f64);
         let rectangle = (q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0)
             || (q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1);
+        let sliver = sliver_area(&q, (x1 - x0, y1 - y0), tolerance);
         // The window's pixels within the quadrilateral's bounds. An edge of a rectangle (or of the
-        // box around an angular footprint) that passes a pixel's edge by no more than rounding does
-        // not reach the next pixel, as in the other area methods: its sliver would make an output
-        // pixel beside the source, or over nodata, a valid 0.
-        const EPS: f64 = 1e-10;
+        // box around an angular footprint) that passes a pixel's edge by no more than
+        // [`AREA_TOLERANCE`] does not reach the next pixel, as in the other area methods. Larger
+        // slivers, and those of other quadrilaterals, are told by their area ([`sliver_area`]).
         let within = |lo: f64, hi: f64, size: f64| {
-            let e = if rectangle && hi - lo > 2.0 * EPS { EPS } else { 0.0 };
+            let e = if rectangle && hi - lo > 2.0 * AREA_TOLERANCE { AREA_TOLERANCE } else { 0.0 };
             (floor_i((lo + e).clamp(0.0, size)) as usize, ceil_i((hi - e).clamp(0.0, size)) as usize)
         };
         let (cols, rows) = (within(x0, x1, swf), within(y0, y1, shf));
@@ -7691,7 +7738,7 @@ impl SumFootprint {
             }
             Shares::General(edges)
         };
-        Some(Self { x: (x0, x1), y: (y0, y1), cols, rows, shares, next: None })
+        Some(Self { x: (x0, x1), y: (y0, y1), cols, rows, shares, sliver, next: None })
     }
 
     /// The shares of the footprint's pixels in the window's rows `rows.0..rows.1`, which are
@@ -7717,7 +7764,8 @@ impl SumFootprint {
     }
 
     /// Adds each valid source pixel of the footprint in the window's rows `rows.0..rows.1` (which
-    /// `k` holds), times its share, to its band's sum in `sums`, recording that one was added:
+    /// `k` holds), times its share, to its band's sum in `sums`, recording that one was added (a share
+    /// larger than [`Self::sliver`]):
     /// row after row, from the left, as many rows at a time as [`SUM_SHARE_BYTES`] holds the
     /// shares of. `areas` is scratch space. A footprint in two parts takes the shares of both for
     /// those rows, and adds them a row at a time, the part it holds first, then the other: in the
@@ -7741,7 +7789,11 @@ impl SumFootprint {
                 let (values, valid) = (k.src.bands[b], k.src.valid[b].as_deref());
                 let mut acc = *band;
                 for (j, y) in (y0..y1).enumerate() {
-                    for (x, shares) in [(self.cols.0, &areas[j * nx..(j + 1) * nx]), (next.cols.0, &others[j * mx..(j + 1) * mx])] {
+                    let parts = [
+                        (self.cols.0, self.sliver, &areas[j * nx..(j + 1) * nx]),
+                        (next.cols.0, next.sliver, &others[j * mx..(j + 1) * mx]),
+                    ];
+                    for (x, sliver, shares) in parts {
                         let start = k.index(x, y);
                         for (at, (w, v)) in (start..).zip(shares.iter().zip(&values[start..start + shares.len()])) {
                             if *w > 0.0 && valid.is_none_or(|m| m[at]) {
@@ -7754,7 +7806,7 @@ impl SumFootprint {
                                     acc.density_sum += d as f64 * w;
                                     acc.weight_sum += w;
                                 }
-                                acc.any = true;
+                                acc.any |= *w > sliver;
                             }
                         }
                     }
@@ -7793,7 +7845,7 @@ impl SumFootprint {
                                 acc.density_sum += d as f64 * w;
                                 acc.weight_sum += w;
                             }
-                            acc.any = true;
+                            acc.any |= *w > self.sliver;
                         }
                     }
                 }
@@ -7860,6 +7912,30 @@ impl Default for CornerBatch {
 /// transformer does not transform each point alone: the corners of columns `k * SUM_CORNER_BATCH`
 /// to `(k + 1) * SUM_CORNER_BATCH` of the whole output grid, whatever the chunk that needs them.
 const SUM_CORNER_BATCH: usize = 512;
+
+/// The least [`WarpContext::area_tolerance`], in source pixels: GDAL 3.13.3's.
+const AREA_TOLERANCE: f64 = 1e-10;
+
+/// The part of `tolerance` that a footprint of `length` source pixels along an axis allows: one so
+/// short that the tolerance could take all of it keeps to [`AREA_TOLERANCE`].
+fn edge_tolerance(length: f64, tolerance: f64) -> f64 {
+    if length > 2.0 * tolerance { tolerance } else { AREA_TOLERANCE }
+}
+
+/// About the largest area that a footprint can have inside a source pixel it only reaches by
+/// `tolerance`: a strip that wide along the footprint or the pixel, whichever is shorter. The
+/// footprint is the polygon `q`, within bounds `width` by `height`. 0 for one so small or thin
+/// that such a strip is a large part of it: its slivers cannot be told from the parts that
+/// count, and count as well. Found for each output pixel, so without a root.
+#[inline]
+fn sliver_area(q: &[(f64, f64)], (width, height): (f64, f64), tolerance: f64) -> f64 {
+    // From the first corner: far from the origin, the products would cancel.
+    let from = |p: &(f64, f64)| (p.0 - q[0].0, p.1 - q[0].1);
+    let twice: f64 = q[1..].windows(2).map(|p| (from(&p[0]), from(&p[1]))).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    // The whole length tells how thin the footprint is: one over many pixels has a small part in each.
+    let length = width + height;
+    if twice.abs() > 16.0 * tolerance * length { tolerance * length.min(std::f64::consts::SQRT_2) } else { 0.0 }
+}
 
 /// The length of the interval `[lo, hi]` inside pixel `p`, `[p, p + 1]`.
 fn overlap(lo: f64, hi: f64, p: usize) -> f64 {
@@ -9904,6 +9980,7 @@ impl RegionWarp {
             sum_scale: self.sum_scale,
             seq_accum: self.resolve_working_type,
             whole_window_valid: std::sync::OnceLock::new(),
+            area_tolerance: std::sync::OnceLock::new(),
         }
     }
 
