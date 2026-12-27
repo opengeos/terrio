@@ -42,6 +42,7 @@ fn hard_link_outputs_are_refused_where_they_would_destroy_the_source() {
         ("mosaic of netCDF", "n.nc", "l.vrt", &["mosaic", NETCDF, "l.vrt"], Some(vrt)),
         ("color-relief of netCDF", "n.nc", "l.vrt", &["dem", "color-relief", NETCDF, "c.txt", "l.vrt"], Some("cannot replace the DEM")),
         ("pixel-info of netCDF", "n.nc", "l.csv", &["pixel-info", NETCDF, "1", "1", "-o", "l.csv"], Some(output)),
+        ("pixel-info of HDF5", "n.nc", "l.csv", &["pixel-info", "HDF5:n.nc://Band1", "1", "1", "-o", "l.csv"], Some(output)),
         ("enhance of netCDF", "n.nc", "l.tif", &["enhance", NETCDF, "--equalize", "l.tif"], Some("the output must not be the input")),
         ("enhance --config", "a.tif", "l.txt", &["enhance", "a.tif", "--equalize", "--config", "l.txt"], Some("the config output must not be the input")),
         ("enhance raster", "a.tif", "l.tif", &["enhance", "a.tif", "--equalize", "l.tif"], Some("the output must not be the input")),

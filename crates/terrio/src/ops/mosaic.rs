@@ -325,10 +325,23 @@ fn src_dst_window(ds: &RasterDataset, we: f64, ns: f64, ext: (f64, f64, f64, f64
     (dst_rect[2] > 0.0 && dst_rect[3] > 0.0).then_some(([0.0, 0.0, w, h], dst_rect))
 }
 
+/// The parts of a source's name. An unquoted Zarr name is the whole store when there is one of that
+/// name, as its driver reads it. Only for sources the caller named, never those a document names: it
+/// looks at local files.
+fn source_parts(path: &str) -> Option<(&str, &str, &str)> {
+    if let Some((prefix, rest)) = path.split_at_checked(5)
+        && prefix.eq_ignore_ascii_case("ZARR:")
+        && matches!(crate::vfs::Location::parse(rest), crate::vfs::Location::Local(p) if crate::vfs::is_existing_zarr_store(&p))
+    {
+        return Some((prefix, rest, ""));
+    }
+    super::vrt::subdataset_parts(path).ok().flatten()
+}
+
 /// The path to write in a VRT, relative to the VRT's directory when inside it.
 pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) {
     let Some(dir) = vrt_dir else { return (absolute(path), false) };
-    if let Ok(Some((prefix, file, suffix))) = super::vrt::subdataset_parts(path) {
+    if let Some((prefix, file, suffix)) = source_parts(path) {
         let (file, relative) = source_path(file, vrt_dir);
         return (super::vrt::format_subdataset(prefix, &file, suffix), relative);
     }
@@ -342,7 +355,7 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
 
 fn absolute(path: &str) -> String {
     // The file is what is somewhere, not the name of a subdataset of it.
-    if let Ok(Some((prefix, file, suffix))) = super::vrt::subdataset_parts(path) {
+    if let Some((prefix, file, suffix)) = source_parts(path) {
         return super::vrt::format_subdataset(prefix, &absolute(file), suffix);
     }
     // A URL or a `/vsi` path is no path of the working directory, and would lose a slash of its `//`.
@@ -488,7 +501,7 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
         // Smaller ones, whose memory is used again, where that decodes little twice.
         let strip_rows = if lazy.iter().all(|l| l.keeps_blocks()) { super::strips::small_strip_rows } else { super::strips::strip_rows };
         let rows = strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
-        return resampled_in_strips_impl(&vrt, Some(&source_indices), &sources, &mut lazy, path, options, rows);
+        return resampled_in_strips_impl(&vrt, &source_indices, &sources, &mut lazy, path, options, rows);
     }
     let Some((vrt, copies)) = plan else {
         drop(lazy);
@@ -527,14 +540,7 @@ fn source_read<'a>(
     }
 }
 
-/// Writes a mosaic of resampled sources in strips of `rows` rows, each pixel computed as
-/// [`vrt_from_memory`] computes it for the whole mosaic ([`SourceRead::read_rows`]), whatever the
-/// strips: each source band is read by the rows a strip needs ([`SourceRead::source_rows`]),
-/// not whole. (A VRT read by windows instead computes each window as GDAL does, which can round a
-/// fractional source edge onto a different row than the whole read.)
-///
-/// [`SourceRead::read_rows`]: super::vrt::SourceRead::read_rows
-/// [`SourceRead::source_rows`]: super::vrt::SourceRead::source_rows
+/// [`resampled_in_strips_impl`], of sources that all have different names, found by them.
 #[cfg(test)]
 fn resampled_in_strips(
     vrt: &VrtDataset,
@@ -544,12 +550,22 @@ fn resampled_in_strips(
     options: &crate::RasterWriteOptions,
     rows: usize,
 ) -> Result<()> {
-    resampled_in_strips_impl(vrt, None, sources, lazy, path, options, rows)
+    let index = |src: &VrtSource| sources.iter().position(|s| absolute(&s.path) == src.filename).unwrap_or(usize::MAX);
+    let source_indices: Vec<Vec<usize>> = vrt.bands.iter().map(|band| band.sources.iter().map(index).collect()).collect();
+    resampled_in_strips_impl(vrt, &source_indices, sources, lazy, path, options, rows)
 }
 
+/// Writes a mosaic of resampled sources in strips of `rows` rows, each pixel computed as
+/// [`vrt_from_memory`] computes it for the whole mosaic ([`SourceRead::read_rows`]), whatever the
+/// strips: each source band is read by the rows a strip needs ([`SourceRead::source_rows`]),
+/// not whole. (A VRT read by windows instead computes each window as GDAL does, which can round a
+/// fractional source edge onto a different row than the whole read.)
+///
+/// [`SourceRead::read_rows`]: super::vrt::SourceRead::read_rows
+/// [`SourceRead::source_rows`]: super::vrt::SourceRead::source_rows
 fn resampled_in_strips_impl(
     vrt: &VrtDataset,
-    source_indices: Option<&[Vec<usize>]>,
+    source_indices: &[Vec<usize>],
     sources: &[MosaicSource],
     lazy: &mut [crate::LazyRaster],
     path: &str,
@@ -566,14 +582,7 @@ fn resampled_in_strips_impl(
     let mut draws = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
         for (j, src) in band.sources.iter().enumerate() {
-            let k = match source_indices.and_then(|indices| indices.get(b)).and_then(|band_indices| band_indices.get(j)).copied() {
-                Some(k) if k < sources.len() => k,
-                _ => sources
-                    .iter()
-                    .position(|s| absolute(&s.path) == src.filename)
-                    .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?,
-            };
-            draws.push((b, k, src));
+            draws.push((b, source_of(source_indices, sources, b, j)?, src));
         }
     }
     let mut out = super::strips::StripWriter::create(&header, path, options)?;
@@ -717,6 +726,12 @@ struct Copy {
     copy: super::vrt::PlainCopy,
 }
 
+/// Which of `sources` the `j`th source of the VRT's band `b` is.
+fn source_of(source_indices: &[Vec<usize>], sources: &[MosaicSource], b: usize, j: usize) -> Result<usize> {
+    let source = source_indices.get(b).and_then(|band| band.get(j)).copied().filter(|&k| k < sources.len());
+    source.ok_or_else(|| Error::InvalidData(format!("unknown source {j} of band {b}")))
+}
+
 /// The mosaic's VRT, and the copies that fill it in drawing order; `None` when a source is
 /// resampled.
 fn copy_plan(sources: &[MosaicSource], o: &MosaicOptions) -> Result<Option<(VrtDataset, Vec<Copy>)>> {
@@ -724,11 +739,8 @@ fn copy_plan(sources: &[MosaicSource], o: &MosaicOptions) -> Result<Option<(VrtD
     let mut copies = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
         for (j, src) in band.sources.iter().enumerate() {
-            let source = *source_indices
-                .get(b)
-                .and_then(|s| s.get(j))
-                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
-            let ds = sources.get(source).ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?.ds;
+            let source = source_of(&source_indices, sources, b, j)?;
+            let ds = sources[source].ds;
             let read = super::vrt::SourceRead {
                 values: super::BandView::F64(&[]),
                 valid: None,
@@ -767,11 +779,7 @@ fn vrt_from_memory(vrt: &VrtDataset, source_indices: &[Vec<usize>], sources: &[M
             v[b * n..(b + 1) * n].iter_mut().for_each(|x| *x = fill as _);
         });
         for (j, src) in band.sources.iter().enumerate() {
-            let source = *source_indices
-                .get(b)
-                .and_then(|s| s.get(j))
-                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
-            let ds = sources.get(source).ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?.ds;
+            let ds = sources[source_of(source_indices, sources, b, j)?].ds;
             let values = super::BandView::of(&ds.raster, src.band - 1);
             let valid: Option<Vec<bool>> = src.nodata.map(|nd| values.valid(nd));
             let read = source_read(ds, src, values, valid.as_deref(), 0);
@@ -849,6 +857,22 @@ mod tests {
             ("ZARR:a.zarr:/v", ("ZARR:", "a.zarr", ":/v")),
         ] {
             assert_eq!(crate::ops::vrt::subdataset_parts(name).unwrap(), Some(parts), "{name}");
+            // The HDF5 reader finds the same file and dataset.
+            #[cfg(feature = "netcdf-hdf5")]
+            if parts.0 == "HDF5:" {
+                let read = crate::drivers::hdf5::parse_subdataset(name).unwrap();
+                assert_eq!((read.0.as_str(), read.1.as_str()), (parts.1, &parts.2[1..]), "{name}");
+            }
+        }
+        // A store that is there keeps its whole name, whatever it is called.
+        #[cfg(all(unix, feature = "zarr"))]
+        {
+            let store = dir.path().join("run:").join("cube");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+            let name = format!("ZARR:{}", store.display());
+            assert_eq!(source_path(&name, Some(dir.path())), (r#"ZARR:"run:/cube""#.to_string(), true));
+            assert_eq!(source_path(&name, None), (format!(r#"ZARR:"{}""#, store.display()), false));
         }
         // A table with a colon keeps its file in quotes.
         let table = r#"GPKG:"/data/a.gpkg":tiles:2026"#;
