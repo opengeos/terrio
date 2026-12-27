@@ -215,7 +215,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     // The structures of the imported models that the main ones use are written after them, as the last topic of their model.
     let used_foreign = structures::used_foreign(&catalog, &mains)?;
     let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
-    let foreign = foreign::find(&catalog, &mains)?;
+    let foreign = foreign::find(&catalog, &mains, &listed)?;
     let rounds: Vec<(usize, bool)> = mains
         .iter()
         .map(|&at| (at, false))
@@ -303,7 +303,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 }
             }
         }
-        let referenced = associations::referenced(model)?;
+        let referenced = associations::referenced(model, &foreign)?;
         let mut outside: Vec<Vec<associations::Key>> =
             kept.iter().map(|&i| foreign_keys.remove(&(model.name.clone(), i)).unwrap_or_default()).collect();
         // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
@@ -350,7 +350,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 }
             }
             roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
-            let mut layout = associations::layout(model, t, &plan, &roots)?;
+            let mut layout = associations::layout(model, t, &plan, &roots, &foreign)?;
             let mut external = structures::ExternalKeys { outside: &mut outside, foreign: &mut foreign_keys };
             for (k, own) in structures::keys(&catalog, scope, model, &plan, &named, own_classes, &mut external)?.into_iter().enumerate() {
                 layout.keys[k].extend(own);
@@ -1234,7 +1234,7 @@ mod tests {
         let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
 
         // Unused classes/structures in an imported model produce no tables (matching ili2gpkg),
-        // while associating with a class, or using a structure of an imported model is refused.
+        // while using a structure of an imported model is refused.
         let lib = model(
             "Lib",
             "",
@@ -1245,14 +1245,10 @@ mod tests {
         assert_eq!(rows(&bytes, "color").len(), 2);
         assert!(Db::new(bytes.clone()).unwrap().table("lt_unused").is_err());
         assert!(Db::new(bytes).unwrap().table("lt_s").is_err());
-        for body in [
-            "IMPORTS Lib; TOPIC T = CLASS C = END C; ASSOCIATION A = a -- {0..*} C; b (EXTERNAL) -- {0..1} Lib.LT.Unused; END A; END T;",
-            "IMPORTS Lib; TOPIC T = CLASS C = s : Lib.LT.S; END C; END T;",
-        ] {
-            let m = model("M", "", body);
-            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m, lib.clone()]).unwrap_err();
-            assert!(e.to_string().contains("not supported yet"), "{body}: {e}");
-        }
+        let body = "IMPORTS Lib; TOPIC T = CLASS C = s : Lib.LT.S; END C; END T;";
+        let m = model("M", "", body);
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m, lib.clone()]).unwrap_err();
+        assert!(e.to_string().contains("not supported yet"), "{body}: {e}");
 
         // An enumeration domain from a supplied model not declared in IMPORTS is refused (both direct and via EXTENDS/ALL OF).
         let unimported = model("Other", "", "DOMAIN Color = (red, green);");
@@ -1317,6 +1313,78 @@ mod tests {
         let m_dup = model("M", "", "IMPORTS Lib; TOPIC T = CLASS C = c : Lib.Color; END C; END T;");
         let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_dup, lib, lib_comment]).unwrap_err();
         assert!(e.to_string().contains("two model files that differ"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_writes_an_association_with_a_role_to_a_class_of_another_model_as_ili2gpkg() {
+        let lib = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = DOMAIN Color = (red, green); TOPIC LT = \
+              CLASS Base = a : TEXT*5; shade : Lib.Color; END Base; CLASS Unused = u : TEXT*5; END Unused; \
+              CLASS Abs (ABSTRACT) = z : TEXT*5; END Abs; \
+              CLASS Parent = p : TEXT*5; END Parent; CLASS Child EXTENDS Parent = ch : TEXT*5; END Child; \
+              CLASS WithOid = OID AS INTERLIS.UUIDOID; w : TEXT*5; END WithOid; END LT; \
+              TOPIC Derived EXTENDS LT = END Derived; END Lib."
+                .to_vec(),
+        );
+        let main = |body: &str| {
+            let ili = format!(
+                "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = DEPENDS ON Lib.LT; \
+                 CLASS C = c : TEXT*5; END C; {body} END T; END M."
+            );
+            let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+            import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.into_bytes()), lib.clone()]).map(|r| r.0)
+        };
+        let sql_in =
+            |bytes: Vec<u8>, name: &str| Db::new(bytes).unwrap().schema().unwrap().iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone());
+        // One role admits one object: a column of the table of the class, which refers to the table of the other model, written
+        // because the role uses it (and what it uses), and not the one that nothing uses (even with unused Derived/Child in Lib).
+        let bytes = main("ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.LT.Base; END R;").unwrap();
+        let sql = sql_in(bytes.clone(), "t_c").unwrap();
+        assert!(sql.contains(",y INTEGER NULL CONSTRAINT t_c_y_fkey REFERENCES lt_base"), "{sql}");
+        assert!(
+            sql_in(bytes.clone(), "t_r").is_none()
+                && sql_in(bytes.clone(), "lt_unused").is_none()
+                && sql_in(bytes.clone(), "lt_parent").is_none()
+                && sql_in(bytes, "color").is_some()
+        );
+        // The class of the other model would hold the column: the association has a table of its own.
+        let bytes = main("ASSOCIATION R = x (EXTERNAL) -- {0..*} Lib.LT.Base; y -- {0..1} C; END R;").unwrap();
+        assert!(sql_in(bytes, "t_r").unwrap().contains(",x INTEGER NOT NULL CONSTRAINT t_r_x_fkey REFERENCES lt_base"));
+        // An empty extension of an association forced to its own table by a foreign holder is refused.
+        let e = main(
+            "ASSOCIATION R = x (EXTERNAL) -- {0..*} Lib.LT.Base; y -- {0..1} C; END R; \
+             ASSOCIATION E EXTENDS R = END E;",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+        // With attributes, only a role of the topic that admits several is `UNIQUE`.
+        let bytes = main("ASSOCIATION R = x -- {0..1} C; y (EXTERNAL) -- {0..*} Lib.LT.Base; n : TEXT*5; END R;").unwrap();
+        assert!(!sql_in(bytes, "t_r").unwrap().contains("UNIQUE"));
+        let bytes = main("ASSOCIATION R = x (EXTERNAL) -- {0..1} Lib.LT.Base; y -- {0..*} C; n : TEXT*5; END R;").unwrap();
+        assert!(sql_in(bytes, "t_r").unwrap().contains("UNIQUE (y)"));
+        // The same rule holds for a role to another topic of the same model: no `UNIQUE` on the cross-topic role.
+        let two_topics = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
+            TOPIC T1 = CLASS A = a : TEXT*5; END A; END T1; \
+            TOPIC T2 = DEPENDS ON T1; CLASS B = b : TEXT*5; END B; \
+            ASSOCIATION R = x -- {0..1} B; y (EXTERNAL) -- {0..*} T1.A; n : TEXT*5; END R; END T2; END M.";
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T2 BID="b"/></DATASECTION></TRANSFER>"#;
+        let bytes = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), two_topics.to_vec())]).unwrap().0;
+        assert!(!sql_in(bytes, "t2_r").unwrap().contains("UNIQUE"));
+        // A role that is not external is refused with a model-level message; unsupported foreign targets are refused.
+        let e = main("ASSOCIATION R = x -- {0..*} C; y -- {0..1} Lib.LT.Base; END R;").unwrap_err().to_string();
+        assert!(e.contains("another model") && e.contains("EXTERNAL"), "{e}");
+        for body in [
+            "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.LT.Abs; END R;",
+            "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.LT.Parent; END R;",
+            "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.LT.WithOid; END R;",
+            "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.Derived.Base; END R;",
+            "CLASS Sub EXTENDS Lib.Derived.Base = END Sub;",
+        ] {
+            let e = main(body).unwrap_err().to_string();
+            assert!(e.contains("not supported yet"), "{body}: {e}");
+        }
     }
 
     #[test]

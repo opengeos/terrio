@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::foreign::Foreign;
 use super::inheritance::Plan;
 use super::system::{ClassTable, Column, ColumnKind, ForeignKey};
 use super::{Result, TakenNames, column_name, column_type, names, unsupported};
@@ -90,14 +91,23 @@ fn target_of(model: &Model, at: usize, role: &Role) -> Result<(usize, usize)> {
     }
 }
 
+/// The table of the class of another model that a role points to.
+fn other<'a>(model: &Model, at: usize, association: &Association, role: &Role, outside: &'a Foreign) -> Option<&'a str> {
+    let key = (model.name.clone(), model.topics[at].name.clone(), association.name.clone(), role.name.clone());
+    outside.roles.get(&key).map(|b| b.table.as_str())
+}
+
 /// By topic and class: whether a role of an association points to it.
-pub(super) fn referenced(model: &Model) -> Result<Vec<Vec<bool>>> {
+pub(super) fn referenced(model: &Model, outside: &Foreign) -> Result<Vec<Vec<bool>>> {
     let mut out: Vec<Vec<bool>> = model.topics.iter().map(|t| vec![false; t.classes.len()]).collect();
     for (t, topic) in model.topics.iter().enumerate() {
         for association in topic.associations.iter().filter(|a| a.extends.is_none()) {
             // The class that holds an embedded column is not referred to, the other one is.
-            let holder = embedding(association).map(|(holder, _)| holder);
+            let holder = embedded_in(model, t, association, outside).map(|(holder, _)| holder);
             for role in association.roles.iter().enumerate().filter(|(n, _)| Some(*n) != holder).map(|(_, r)| r) {
+                if other(model, t, association, role, outside).is_some() {
+                    continue;
+                }
                 let (tt, c) = target_of(model, t, role)?;
                 out[tt][c] = true;
             }
@@ -128,9 +138,15 @@ fn embedding(association: &Association) -> Option<(usize, usize)> {
     }
 }
 
+/// For an association that is embedded in this model (a column cannot go into a table of another model, so
+/// `ili2gpkg` writes a table for the association when the holder is foreign): the holder and naming roles.
+fn embedded_in(model: &Model, at: usize, association: &Association, outside: &Foreign) -> Option<(usize, usize)> {
+    embedding(association).filter(|&(holder, _)| other(model, at, association, &association.roles[holder], outside).is_none())
+}
+
 /// What each association of the topic at `at` becomes. `roots` has, for each topic up to this one, the table that holds
 /// the objects of each class (none for an abstract class without a table).
-pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<String>>]) -> Result<Layout> {
+pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<String>>], outside: &Foreign) -> Result<Layout> {
     let topic = &model.topics[at];
     let mut places = Vec::new();
     let mut keys: Vec<Vec<Key>> = topic.classes.iter().map(|_| Vec::new()).collect();
@@ -148,7 +164,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 .associations
                 .iter()
                 .find(|a| a.name == base)
-                .is_some_and(|b| !b.has_oid && !b.extended && b.extends.is_none() && embedding(b).is_some());
+                .is_some_and(|b| !b.has_oid && !b.extended && b.extends.is_none() && embedded_in(model, at, b, outside).is_some());
             if !(association.roles.is_empty() && association.attributes.is_empty() && embedded) {
                 return Err(unsupported(format_args!(
                     "an association that extends another and adds something, or extends one with a table ({name})"
@@ -157,15 +173,15 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
             places.push(Place::Extension { base: format!("{}.{}.{base}", model.name, topic.name) });
             continue;
         }
-        check_roles(model, at, plan, association, &mut taken)?;
+        check_roles(model, at, plan, association, outside, &mut taken)?;
         if association.roles.len() > 2 && !association.attributes.is_empty() {
             return Err(unsupported(format_args!("an association of more than two roles with attributes ({name})")));
         }
         if association.roles.iter().any(|r| r.ordered) {
             return Err(unsupported(format_args!("a role that is ORDERED ({name})")));
         }
-        let Some((holder, naming)) = embedding(association) else {
-            places.push(own(model, at, association, roots)?);
+        let Some((holder, naming)) = embedded_in(model, at, association, outside) else {
+            places.push(own(model, at, association, roots, outside)?);
             continue;
         };
         let (holder, naming) = (&association.roles[holder], &association.roles[naming]);
@@ -174,10 +190,14 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
         if holder_topic != at {
             return Err(unsupported(format_args!("an association that is embedded in a class of another topic ({name})")));
         }
-        let (ref_topic, ref_class) = target_of(model, at, naming)?;
-        let target = roots
-            .get(ref_topic)
-            .and_then(|t| t[ref_class].clone())
+        let target = match other(model, at, association, naming, outside) {
+            Some(table) => Some(table.to_owned()),
+            None => {
+                let (ref_topic, ref_class) = target_of(model, at, naming)?;
+                roots.get(ref_topic).and_then(|t| t[ref_class].clone())
+            }
+        };
+        let target = target
             .ok_or_else(|| unsupported(format_args!("a role that points to a class of a topic that comes later ({})", naming.name)))?;
         // The tables that have the classes: that of the class, or those of the classes under an abstract one.
         let tables = plan.tables_holding(holder_class);
@@ -202,7 +222,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
 }
 
 /// An association that has a table of its own.
-fn own(model: &Model, at: usize, association: &Association, roots: &[Vec<Option<String>>]) -> Result<Place> {
+fn own(model: &Model, at: usize, association: &Association, roots: &[Vec<Option<String>>], outside: &Foreign) -> Result<Place> {
     if association.roles.len() < 2 {
         return Err(unsupported(format_args!("an association of less than two roles ({})", association.name)));
     }
@@ -211,6 +231,10 @@ fn own(model: &Model, at: usize, association: &Association, roots: &[Vec<Option<
     }
     let mut targets = Vec::new();
     for role in &association.roles {
+        if let Some(table) = other(model, at, association, role, outside) {
+            targets.push(table.to_owned());
+            continue;
+        }
         let (t, c) = target_of(model, at, role)?;
         let table = roots.get(t).and_then(|r| r[c].clone());
         targets.push(
@@ -218,7 +242,13 @@ fn own(model: &Model, at: usize, association: &Association, roots: &[Vec<Option<
         );
     }
     let unique = match association.roles.as_slice() {
-        [first, second] if !association.attributes.is_empty() && many(first) != many(second) => Some(if many(first) { 0 } else { 1 }),
+        [first, second] if !association.attributes.is_empty() && many(first) != many(second) => {
+            let n = if many(first) { 0 } else { 1 };
+            // `ili2gpkg` writes it only when the class of that role is in the topic of the association.
+            let local = other(model, at, association, &association.roles[n], outside).is_none()
+                && target_of(model, at, &association.roles[n]).is_ok_and(|(t, _)| t == at);
+            local.then_some(n)
+        }
         _ => None,
     };
     Ok(Place::Own { targets, unique })
@@ -325,6 +355,7 @@ fn check_roles(
     at: usize,
     plan: &Plan,
     association: &Association,
+    outside: &Foreign,
     taken: &mut HashMap<(usize, usize), Vec<String>>,
 ) -> Result<()> {
     let invalid = |m: String| Error::InvalidData(format!("INTERLIS model: association {}: {m}", association.name));
@@ -336,6 +367,12 @@ fn check_roles(
             && max < role.min
         {
             return Err(invalid(format!("the role {} has cardinality {}..{max}", role.name, role.min)));
+        }
+        if other(model, at, association, role, outside).is_some() {
+            if !role.external {
+                return Err(invalid(format!("the role {} points to another model and has to be EXTERNAL", role.name)));
+            }
+            continue;
         }
         let (t, c) = target_of(model, at, role)?;
         if model.topics[t].classes[c].is_structure {
@@ -354,6 +391,9 @@ fn check_roles(
         }
     }
     for (n, role) in association.roles.iter().enumerate() {
+        if other(model, at, association, role, outside).is_some() {
+            continue;
+        }
         let (t, c) = target_of(model, at, role)?;
         // `ili2c` checks role-name clashes only on target classes in the association's own topic.
         if t != at {
@@ -373,6 +413,9 @@ fn check_roles(
         }
     }
     for (n, role) in association.roles.iter().enumerate() {
+        if other(model, at, association, role, outside).is_some() {
+            continue;
+        }
         let (t, c) = target_of(model, at, role)?;
         if t != at {
             continue;

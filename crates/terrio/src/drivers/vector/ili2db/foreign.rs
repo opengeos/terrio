@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Result, names, unsupported};
-use crate::drivers::vector::ili::{Catalog, Class, Kind, Scope};
+use crate::drivers::vector::ili::{Catalog, Class, ClassRef, Kind, Scope};
 
 /// A class that has the table of the class it extends.
 pub(super) struct Sub {
@@ -35,6 +35,8 @@ pub(super) struct Foreign {
     pub bases: HashMap<(usize, String, String), Base>,
     /// By model and topic of the base: the classes that extend it, directly or through another.
     pub subs: BTreeMap<(usize, String), Vec<Sub>>,
+    /// By model name and the names of topic, association and role: the class of another model that the role points to.
+    pub roles: HashMap<(String, String, String, String), Base>,
     /// By model and topic of the base: the base classes that are used.
     pub used: BTreeMap<(usize, String), BTreeSet<String>>,
 }
@@ -52,7 +54,7 @@ impl Foreign {
 
     /// The table that the real name of a class that is a base has to match.
     pub(super) fn base_table(&self, ili: &str) -> Option<&str> {
-        self.bases.values().find(|b| b.ili == ili).map(|b| b.table.as_str())
+        self.bases.values().chain(self.roles.values()).find(|b| b.ili == ili).map(|b| b.table.as_str())
     }
 
     /// The table that the real name of a class that extends a foreign base (directly or through another) has to match.
@@ -61,8 +63,22 @@ impl Foreign {
     }
 }
 
+/// The attributes of a class of an imported model that the tables of another model use have to be of known types.
+fn check_known(catalog: &Catalog, found: ClassRef<'_>, what: &str) -> Result<()> {
+    let scope = Scope { model: found.model, topic: found.topic };
+    for a in found.class.attributes.iter().filter(|a| !a.transient) {
+        if !matches!(catalog.kind(scope, &a.ty), Ok(k) if k != Kind::Json) {
+            return Err(unsupported(format_args!(
+                "{what} that has a structure, a list or a type that is not known ({}.{})",
+                found.class.name, a.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The classes of the main models that extend a class of another topic or model.
-pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
+pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Result<Foreign> {
     let mut out = Foreign::default();
     for &m in mains {
         let model = &catalog.models[m];
@@ -70,7 +86,8 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
             let scope = Scope { model, topic: Some(topic) };
             for class in &topic.classes {
                 let Some(base) = class.extends.as_deref() else { continue };
-                let Some(found) = catalog.topic_class(scope, base) else { continue };
+                let Some((found, entry_topic)) = catalog.topic_class(scope, base) else { continue };
+                super::check_topic(entry_topic)?;
                 let base_topic = found.topic.expect("a class of a topic");
                 if class.is_structure || found.class.is_structure || class.is_abstract || found.class.is_abstract {
                     return Err(unsupported(format_args!(
@@ -83,15 +100,7 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
                 }
                 let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
                 if !mains.contains(&bm) {
-                    let base_scope = Scope { model: found.model, topic: Some(base_topic) };
-                    for a in found.class.attributes.iter().filter(|a| !a.transient) {
-                        if !matches!(catalog.kind(base_scope, &a.ty), Ok(k) if k != Kind::Json) {
-                            return Err(unsupported(format_args!(
-                                "a base class of an imported model that has a structure, a list or a type that is not known ({}.{})",
-                                found.class.name, a.name
-                            )));
-                        }
-                    }
+                    check_known(catalog, found, "a base class of an imported model")?;
                 }
                 let bt = (bm, base_topic.name.clone());
                 let base_ili = names::ili(&found.model.name, &base_topic.name, &found.class.name);
@@ -137,6 +146,43 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
                     sub.extends = Some(above);
                     let table = names::table(&topic.name, &d.name)?;
                     out.subs.entry(bt.clone()).or_default().push(Sub { class: sub, at: (m, t), table });
+                }
+            }
+        }
+    }
+    // The classes of other models that a role of a main model points to are written because the role uses them.
+    for &m in mains {
+        let model = &catalog.models[m];
+        for topic in &model.topics {
+            let scope = Scope { model, topic: Some(topic) };
+            for association in &topic.associations {
+                for role in &association.roles {
+                    let [target] = role.targets.as_slice() else { continue };
+                    let Some((found, entry_topic)) = catalog.topic_class(scope, target).filter(|(f, _)| f.model.name != model.name) else {
+                        continue;
+                    };
+                    super::check_topic(entry_topic)?;
+                    let class = found.class;
+                    let base_topic = found.topic.expect("a class of a topic");
+                    if class.is_structure
+                        || class.is_abstract
+                        || class.extends.is_some()
+                        || class.extended
+                        || class.has_oid
+                        || catalog.has_subclass(listed, found)
+                    {
+                        return Err(unsupported(format_args!(
+                            "a role that points to a structure, an abstract class, an OID AS class or one in an inheritance of another model ({target})"
+                        )));
+                    }
+                    let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
+                    if !mains.contains(&bm) {
+                        check_known(catalog, found, "a class of an imported model referenced by a role")?;
+                    }
+                    out.used.entry((bm, base_topic.name.clone())).or_default().insert(class.name.clone());
+                    let key = (model.name.clone(), topic.name.clone(), association.name.clone(), role.name.clone());
+                    let ili = names::ili(&found.model.name, &base_topic.name, &class.name);
+                    out.roles.insert(key, Base { ili, table: names::table(&base_topic.name, &class.name)? });
                 }
             }
         }
