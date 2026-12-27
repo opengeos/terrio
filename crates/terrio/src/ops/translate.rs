@@ -265,7 +265,10 @@ pub struct TranslateOptions {
     pub output_type: Option<DataType>,
     /// The source window `(x_off, y_off, x_size, y_size)` in pixels (`-srcwin`).
     pub src_win: Option<(f64, f64, f64, f64)>,
-    /// The source window `(ulx, uly, lrx, lry)` in georeferenced coordinates (`-projwin`).
+    /// The source window `(ulx, uly, lrx, lry)` in georeferenced coordinates (`-projwin`): the
+    /// corners of its first and last pixels, so `ulx > lrx` for an east-west mirrored source and
+    /// `uly < lry` for a south-up one, as GDAL takes them. In another CRS than the source's
+    /// ([`TranslateOptions::proj_win_srs`]), its bounds, which are placed along the source's axes.
     pub proj_win: Option<(f64, f64, f64, f64)>,
     /// The CRS of [`TranslateOptions::proj_win`] (`-projwin_srs`).
     pub proj_win_srs: Option<SpatialRef>,
@@ -327,6 +330,15 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
             if !ds_srs.is_unknown() && !srs.same_as(&ds_srs) {
                 let b = super::transform_bounds(&Transformer::new(srs, &ds_srs)?, (ulx, lry, lrx, uly), 21)?;
                 (ulx, lry, lrx, uly) = b;
+                // Bounds have no order of their own: from the raster's first pixel to its last.
+                // GDAL keeps the north-up order, and so refuses every such window of a south-up or
+                // mirrored raster.
+                if src_gt[1] < 0.0 {
+                    (ulx, lrx) = (lrx, ulx);
+                }
+                if src_gt[5] > 0.0 {
+                    (uly, lry) = (lry, uly);
+                }
             }
         }
         let mut xoff = (ulx - src_gt[0]) / src_gt[1];
@@ -3121,9 +3133,49 @@ mod tests {
         let whole = translate(&ds(20, 15), &TranslateOptions { src_win: Some((2.0, 3.0, 8.0, 6.0)), ..Default::default() }).unwrap();
         assert_eq!(part.raster.data.to_f64_vec(), whole.raster.data.to_f64_vec());
         assert!(translate(&south_up, &window(500060.0, 4000270.0, 500300.0, 4000090.0)).is_err());
+        // From east to west on a mirrored raster; in the other order GDAL's window has a negative width.
+        let part = translate(&mirrored, &window(499940.0, 3999910.0, 499700.0, 3999730.0)).unwrap();
+        assert_eq!(part.geo_transform(), [499940.0, -30.0, 0.0, 3999910.0, 0.0, -30.0]);
+        assert_eq!(part.raster.data.to_f64_vec(), whole.raster.data.to_f64_vec());
+        assert!(translate(&mirrored, &window(499700.0, 3999910.0, 499940.0, 3999730.0)).is_err());
         for o in [tr(60.0), window(500060.0, 4000090.0, 500300.0, 4000000.0)] {
             let error = translate(&rotated, &o).unwrap_err().to_string();
             assert!(error.contains("rotated"), "{error}");
+        }
+    }
+
+    /// A window in another CRS is a box on the ground: the same pixels are read whichever way the
+    /// raster's axes run. GDAL 3.13.3 refuses them all but the north-up raster's.
+    #[test]
+    fn windows_in_another_crs_follow_the_axes_of_turned_rasters() {
+        let (x, y, side) = (500000.0, 4000000.0, 1000.0);
+        let (utm, geographic) = (SpatialRef::from_epsg(32610).unwrap(), SpatialRef::from_epsg(4326).unwrap());
+        let ground = (x + 4300.0, y + 3300.0, x + 9700.0, y + 8700.0);
+        let (west, south, east, north) = crate::ops::transform_bounds(&Transformer::new(&utm, &geographic).unwrap(), ground, 21).unwrap();
+        let (cols, rows) = (20.0, 15.0);
+        for resampling in [Resampling::Nearest, Resampling::Bilinear] {
+            let o = TranslateOptions {
+                proj_win: Some((west, north, east, south)),
+                proj_win_srs: Some(geographic.clone()),
+                resampling: Some(resampling),
+                ..Default::default()
+            };
+            for gt in [
+                [x, side, 0.0, y + rows * side, 0.0, -side],
+                [x, side, 0.0, y, 0.0, side],
+                [x + cols * side, -side, 0.0, y + rows * side, 0.0, -side],
+                [x + cols * side, -side, 0.0, y, 0.0, side],
+            ] {
+                let mut source = ds(20, 15);
+                source.raster.crs = crate::raster::CrsInfo::from_epsg(32610);
+                source.set_geo_transform(gt);
+                let out = translate(&source, &o).unwrap();
+                let e = crate::raster::Extent::from_geo_transform(&out.geo_transform(), out.raster.cols, out.raster.rows);
+                let covers = e.x_min <= ground.0 && e.y_min <= ground.1 && e.x_max >= ground.2 && e.y_max >= ground.3;
+                let close =
+                    e.x_min > ground.0 - side && e.y_min > ground.1 - side && e.x_max < ground.2 + side && e.y_max < ground.3 + side;
+                assert!(covers && close, "{resampling:?} {gt:?}: {:?}", (e.x_min, e.y_min, e.x_max, e.y_max));
+            }
         }
     }
 
