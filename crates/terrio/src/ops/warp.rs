@@ -7609,15 +7609,22 @@ impl SumFootprint {
         }
         let (y0, y1) = q.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
         let (swf, shf) = (sw as f64, sh as f64);
-        // The window's pixels within the quadrilateral's bounds.
-        let cols = (floor_i(x0.clamp(0.0, swf)) as usize, (ceil_i(x1.clamp(0.0, swf)) as usize).min(sw));
-        let rows = (floor_i(y0.clamp(0.0, shf)) as usize, (ceil_i(y1.clamp(0.0, shf)) as usize).min(sh));
+        let rectangle = (q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0)
+            || (q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1);
+        // The window's pixels within the quadrilateral's bounds. An edge of a rectangle (or of the
+        // box around an angular footprint) that passes a pixel's edge by no more than rounding does
+        // not reach the next pixel, as in the other area methods: its sliver would make an output
+        // pixel beside the source, or over nodata, a valid 0.
+        const EPS: f64 = 1e-10;
+        let within = |lo: f64, hi: f64, size: f64| {
+            let e = if rectangle && hi - lo > 2.0 * EPS { EPS } else { 0.0 };
+            (floor_i((lo + e).clamp(0.0, size)) as usize, ceil_i((hi - e).clamp(0.0, size)) as usize)
+        };
+        let (cols, rows) = (within(x0, x1, swf), within(y0, y1, shf));
         if cols.0 >= cols.1 || rows.0 >= rows.1 {
             return None;
         }
         let (nx, ny) = (cols.1 - cols.0, rows.1 - rows.0);
-        let rectangle = (q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0)
-            || (q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1);
         // The paths of a quadrilateral inside the window: a pixel turned by a few degrees, as a
         // change of CRS turns it, and one within 2 x 2 source pixels.
         let inside = unclipped && x0 >= 0.0 && y0 >= 0.0 && x1 <= swf && y1 <= shf;

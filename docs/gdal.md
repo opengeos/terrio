@@ -92,7 +92,8 @@ their outputs locally, except [GeoTIFFs and COGs](remote-data.md#writing-geotiff
   output in swaths of rows (and blocks, for bands other than the first ones in order), each on its
   own: at their edges, its average, RMS and mode outputs can come from the next source pixel,
   where `terrio translate` reads the output at once, as rasterio does.
-- `warp` and `terrio.rio` handle rotated geotransforms. `translate` refuses them.
+- `warp` and `terrio.rio` handle rotated, south-up and mirrored geotransforms. `translate` refuses
+  them.
 - GeoTIFFs are written with terrio's own writer; COGs pass GDAL's COG validator.
 - Only the drivers listed in [Formats](formats.md) exist, unless terrio is built with the
   optional GDAL backend (below).
@@ -110,6 +111,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 | Area | Terrio default | GDAL behavior | Opt-in / control | Rationale & reference |
 |---|---|---|---|---|
 | Warp chunk-grid invariance | `TERRIO_WARP_GRID=STABLE` (resampling results do not vary with output tiling/chunking) | Chunk-dependent edge sampling in `gdalwarp` | Set `TERRIO_WARP_GRID=GDAL` or pass `--grid-invariant false` | Deterministic outputs across memory limits and streaming chunks ([CLI docs](cli.md)) |
+| `warp` area resamplers at the source's edges, and `mode` of floating-point values | Weighs each source pixel by its exact overlap with the output pixel's footprint (the quadrilateral of its corners for `sum`; the box between two opposite corners for the others, as in GDAL); leaves an output pixel that only touches the source alone; `mode` takes the value that covers the most | `gdalwarp` weighs the source's edge pixels by the part of the output pixel beyond the edge, can repeat the edge row or column of a flipped source outside it, drops part of some `sum` footprints, and its floating-point `mode` can return a value that covers less than another | N/A | Exact area weights ([#703](https://github.com/opengeos/terrio/issues/703)); the `warp-matrix` [conformance suite](testing.md) checks them |
 | GDAL release arithmetic profile | `TERRIO_GDAL_COMPAT=3.13` (GDAL 3.13.x resampling, NaN handling, and packed `NBITS` rules) | GDAL 3.12.x, which rasterio 1.5's wheels bundle, differs in cubic/lanczos/average/RMS kernels and `NBITS` handling | Set `TERRIO_GDAL_COMPAT=3.12` (or `--kernel-version 3.12` on `warp`) | Follows the current GDAL release while keeping GDAL 3.12 parity available ([CLI docs](cli.md)) |
 | `warp --crop-to-cutline --tr` with `CUTLINE_ALL_TOUCHED=YES` | Starts the output from the source's pixel edges, unless it is reprojected or rotated | `gdalwarp` starts it from multiples of the resolution, as with `-tap` | Add `--tap` for GDAL's grid (for a cutline in another CRS, see also below) | GDAL's grid can miss pixels the cutline touches when the source's edges are not on those multiples ([CLI docs](cli.md#warp)) |
 | `warp --crop-to-cutline` with `CUTLINE_ALL_TOUCHED=YES` on a south-up or east-west mirrored source | Rounds the extent outwards to the source's pixel edges, as for a north-up source. With neither `--tr` nor `--ts`, a north-up source mirrored east to west still gets a single column, as in GDAL | Without `-tr`, `gdalwarp` rounds the extent inwards along the flipped axis | N/A | GDAL's extent drops pixels the cutline touches |

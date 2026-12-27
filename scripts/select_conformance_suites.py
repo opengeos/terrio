@@ -51,6 +51,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "ops",
             "windows",
             "warp-grid",
+            "warp-matrix",
             "longitude-period",
             "overviews",
             "translate-overviews",
@@ -131,6 +132,10 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (
         ("scripts/compare_ops_with_gdal.py",),
         ("ops",),
+    ),
+    (
+        ("scripts/compare_warp_matrix_with_gdal.py",),
+        ("warp-matrix",),
     ),
     (
         ("scripts/compare_with_gdal.py",),
