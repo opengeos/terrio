@@ -1159,6 +1159,8 @@ impl FileCursor {
 thread_local! {
     /// How many times this thread read a file from its first byte ([`FileCursor`]).
     pub(crate) static READS_FROM_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread asked for the buffer of a placed tile ([`spare_tile`]).
+    pub(crate) static SPARE_TILES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Read for FileCursor {
@@ -2291,6 +2293,8 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
 /// samples of the type of `like`, if there is one.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spare_tile(like: &tiff::decoder::DecodingResult, bytes: usize) -> Option<tiff::decoder::DecodingResult> {
+    #[cfg(test)]
+    SPARE_TILES_ASKED.set(SPARE_TILES_ASKED.get() + 1);
     let kind = crate::spare_tiles::Kind::new(like, bytes)?;
     let mut state = DECODE_POOL.lock();
     state.renew(crate::par::fork_generation());
