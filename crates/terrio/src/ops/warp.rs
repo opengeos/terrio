@@ -2407,15 +2407,18 @@ fn warp_data_masked(
     }
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.band_nodata = p.dst_nodata_all.clone();
-    inherit_metadata(&mut ds, &p.datasets(), &p.alpha, o);
+    inherit_metadata(&mut ds, &p.datasets(), &p.alpha, o, initial.is_none());
     Ok(ds)
 }
 
-/// Copies the first source's color metadata and, with [`WarpOptions::copy_metadata`], the
-/// sources' dataset items and band information.
-fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions) {
+/// Copies the first source's color metadata, optional band scales and offsets (omitted when
+/// warping onto caller-supplied destination pixels), and with [`WarpOptions::copy_metadata`],
+/// the sources' dataset items and band information.
+fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions, copy_scales: bool) {
     inherit_color_metadata(out, srcs[0], alpha, o);
-    inherit_scales(out, srcs, alpha, None);
+    if copy_scales {
+        inherit_scales(out, srcs, alpha, None);
+    }
     if o.copy_metadata {
         inherit_dataset_items(out, srcs, alpha);
         inherit_band_info(out, srcs);
@@ -2423,19 +2426,37 @@ fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &Al
 }
 
 /// Copies the scale and offset of the source band each output band comes from, when there is one
-/// source, as `gdalwarp` does, also with `-nomd` (reference: GDAL 3.13.4). `selection`: the source
-/// bands read, from 1, when not all in order.
+/// source, as `gdalwarp` does, also with `-nomd` (reference: GDAL 3.13.4). `selection`: the 1-based
+/// source band (or complex component plane) indices read, when a subset or reordering is requested.
 fn inherit_scales(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, selection: Option<&[usize]>) {
     let &[src] = srcs else { return };
-    for (&sb, &db) in alpha.data_src.iter().zip(&alpha.data_dst) {
-        let band = selection.map_or(Some(sb), |bands| bands.get(sb).and_then(|b| b.checked_sub(1)));
-        let Some(m) = band.and_then(|b| src.band_metadata.get(b)).filter(|m| m.scale.is_some() || m.offset.is_some()) else { continue };
-        if out.band_metadata.len() <= db {
-            out.band_metadata.resize_with(alpha.out_bands.max(db + 1), Default::default);
+    if out.complex != src.complex {
+        return;
+    }
+    let out_bands = out.band_count();
+    let mut assign = |src_band: Option<usize>, dst_band: usize| {
+        let Some(m) = src_band.and_then(|b| src.band_metadata.get(b)).filter(|m| m.scale.is_some() || m.offset.is_some()) else {
+            return;
+        };
+        if out.band_metadata.len() <= dst_band {
+            out.band_metadata.resize_with(out_bands.max(dst_band + 1), Default::default);
         }
-        if let Some(to) = out.band_metadata.get_mut(db) {
+        if let Some(to) = out.band_metadata.get_mut(dst_band) {
             (to.scale, to.offset) = (m.scale, m.offset);
         }
+    };
+    if out.complex {
+        for (sb_pair, db_pair) in alpha.data_src.as_chunks::<2>().0.iter().zip(alpha.data_dst.as_chunks::<2>().0) {
+            let sb = sb_pair[0];
+            let db = db_pair[0] / 2;
+            let band = selection.map_or(Some(sb / 2), |bands| bands.get(sb).and_then(|b| b.checked_sub(1)).map(|p| p / 2));
+            assign(band, db);
+        }
+        return;
+    }
+    for (&sb, &db) in alpha.data_src.iter().zip(&alpha.data_dst) {
+        let band = selection.map_or(Some(sb), |bands| bands.get(sb).and_then(|b| b.checked_sub(1)));
+        assign(band, db);
     }
 }
 
@@ -3299,7 +3320,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let (stored, gt) = stored_grid(grid);
     let mut header = super::raster_header(stored, out_type, out_bands, p.dst_nodata, &p.dst_srs)?;
     header.band_nodata = p.dst_nodata_all.clone();
-    inherit_metadata(&mut header, &p.datasets(), &p.alpha, o);
+    inherit_metadata(&mut header, &p.datasets(), &p.alpha, o, true);
     if let Some(gt) = gt {
         header.set_geo_transform(gt);
     }
@@ -3559,7 +3580,7 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
         .collect();
     let mut header = super::raster_header(p.grid, p.out_type, p.alpha.out_bands, nodata[0], &p.dst_srs)?;
     header.band_nodata = nodata;
-    inherit_metadata(&mut header, &[source], &p.alpha, o);
+    inherit_metadata(&mut header, &[source], &p.alpha, o, true);
     Ok(header)
 }
 

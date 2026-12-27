@@ -339,6 +339,33 @@ fn absolute(path: &str) -> String {
     path.to_string()
 }
 
+fn select_source_bands(ds: &RasterDataset, bands: &[usize]) -> Result<RasterDataset> {
+    if bands.iter().any(|&b| b == 0 || b > ds.raster.bands) {
+        return Err(Error::InvalidArgument("a source lacks one of the requested bands".into()));
+    }
+    let n = ds.raster.cols * ds.raster.rows;
+    let data = crate::pixel::map_data!(&ds.raster.data, v => {
+        let mut out = Vec::with_capacity(n * bands.len());
+        for &b in bands {
+            out.extend_from_slice(&v[(b - 1) * n..b * n]);
+        }
+        out
+    });
+    let mut selected = ds.clone();
+    selected.raster.bands = bands.len();
+    selected.raster.data = data;
+    let profile = ds.profile().derive_for_band_subset(bands);
+    if profile.band_nodata.is_empty() && ds.has_nodata {
+        selected.has_nodata = true;
+        selected.raster.nodata = ds.raster.nodata;
+    } else {
+        selected.has_nodata = profile.band_nodata.first().copied().flatten().is_some();
+        selected.raster.nodata = profile.band_nodata.first().copied().flatten().unwrap_or(-9999.0);
+    }
+    profile.apply_to(&mut selected);
+    Ok(selected)
+}
+
 /// Mosaics rasters into one, as `gdal_merge.py` (or `gdalbuildvrt` followed by
 /// `gdal_translate`) does. When a source's CRS differs from the output's, all sources are
 /// reprojected with [`warp`] instead. Without an explicit band selection, non-separate inputs
@@ -364,7 +391,13 @@ pub fn mosaic(sources: &[MosaicSource], o: &MosaicOptions) -> Result<RasterDatas
             dst_nodata: o.dst_nodata.clone(),
             ..Default::default()
         };
-        let refs: Vec<&RasterDataset> = sources.iter().map(|s| s.ds).collect();
+        let selected: Vec<RasterDataset> = if o.bands.is_empty() {
+            Vec::new()
+        } else {
+            sources.iter().map(|s| select_source_bands(s.ds, &o.bands)).collect::<Result<_>>()?
+        };
+        let refs: Vec<&RasterDataset> =
+            if selected.is_empty() { sources.iter().map(|s| s.ds).collect() } else { selected.iter().collect() };
         let mut out = warp(&refs, &wo)?;
         super::warp::drop_items(&mut out);
         let scales: Vec<_> = (0..out.band_count()).map(|b| shared_scale(sources, &o.bands, b)).collect();

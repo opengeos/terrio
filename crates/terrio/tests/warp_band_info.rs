@@ -5,7 +5,7 @@
 //! sources disagree.
 
 use terrio::crs::SpatialRef;
-use terrio::ops::warp::{AlphaBand, WarpOptions, warp, warp_lazy};
+use terrio::ops::warp::{AlphaBand, WarpOptions, warp, warp_lazy, warp_onto, warp_to_path};
 use terrio::{BandMetadata, DataType, LazyRaster, RasterDataset};
 
 fn band(description: &str, unit: &str) -> BandMetadata {
@@ -84,7 +84,16 @@ fn one_source_keeps_its_scales_and_offsets() {
         terrio::write_raster_dataset(&src, &path("in.tif"), &Default::default()).unwrap();
         let mut lazy = LazyRaster::open(&path("in.tif")).unwrap();
         assert_eq!(scales(&warp_lazy(&mut lazy, &options).unwrap()), expected);
+        if options.dst_alpha == AlphaBand::Auto {
+            warp_to_path(&[path("in.tif")], &options, &path("out.vrt"), &Default::default()).unwrap();
+            assert_eq!(scales(&terrio::open_raster(&path("out.vrt")).unwrap()), expected);
+        }
     }
+    // Warping onto caller-supplied destination values does not tag retained pixels with the
+    // source's calibration.
+    let warped = warp(&[&src], &to_4326()).unwrap();
+    let onto = warp_onto(&[&src], &to_4326(), &warped.raster.data).unwrap();
+    assert_eq!(scales(&onto), [(None, None); 2]);
     assert_eq!(scales(&warp(&[&src, &packed(500320.0)], &to_4326()).unwrap()), [(None, None); 2]);
     assert_eq!(scales(&warp(&[&source(500000.0, [band("a", ""), band("b", "")])], &to_4326()).unwrap()), [(None, None); 2]);
 }
@@ -119,6 +128,16 @@ fn a_mosaic_keeps_the_scale_its_sources_share() {
     coarse.set_geo_transform([500320.0, 20.0, 0.0, 4500000.0, 0.0, -20.0]);
     check(&coarse, &Default::default(), vec![one, two]);
     check(&right, &MosaicOptions { dst_srs: to_4326().dst_srs, ..Default::default() }, vec![one, two]);
+    // Reprojected with band selection: pixels and calibration both come from band 2.
+    let reprojected_b2 = MosaicOptions { bands: vec![2], dst_srs: to_4326().dst_srs, ..Default::default() };
+    check(&right, &reprojected_b2, vec![two]);
+    let left = packed(500000.0);
+    let out_b2 =
+        mosaic(&[MosaicSource { path: path("a.tif"), ds: &left }, MosaicSource { path: path("b.tif"), ds: &right }], &reprojected_b2)
+            .unwrap();
+    assert_eq!(out_b2.band_count(), 1);
+    let valid: Vec<f64> = out_b2.raster.data.to_f64_vec().into_iter().filter(|&v| v != -9999.0).collect();
+    assert!(!valid.is_empty() && valid.iter().all(|&v| v >= 1024.0), "expected band 2 pixels (>= 1024), got {valid:?}");
     let mut other = right.clone();
     other.band_metadata[1].offset = None;
     check(&other, &Default::default(), vec![one, (None, None)]);
