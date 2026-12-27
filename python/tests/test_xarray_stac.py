@@ -706,12 +706,18 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
     monkeypatch.setattr(_ahead._Sequence, "next", told)
     monkeypatch.setattr(_ahead._ReadAhead, "plan", in_order)
 
-    def settled():
+    def drain_read_ahead():
         # Reads the earlier computation started ahead may still be running on the pool's
         # threads, and would be recorded as fetched by the one measured.
-        pool = _ahead._AHEAD._pool
+        prev = _ahead._AHEAD
+        pool = prev._pool
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+            with prev._lock:
+                prev._pool = None
+
+    def settled():
+        drain_read_ahead()
         terrio.clear_http_cache()
         monkeypatch.setattr(_ahead, "_AHEAD", _ahead._ReadAhead())
         for seen in (fetched, read, ahead, guessed, planned):
@@ -791,8 +797,7 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
         def fails(block):
             raise ValueError("stopped")
 
-        planned.clear()
-        monkeypatch.setattr(_ahead, "_AHEAD", _ahead._ReadAhead())
+        settled()
         red = txr.open_stac(items, ["red"], chunks=chunks).red
         bad = red.copy(data=red.data.map_blocks(fails, meta=red.data._meta))
         with pytest.raises(ValueError, match="stopped"):
@@ -811,6 +816,7 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
         np.testing.assert_array_equal(stats(scheduler="processes"), alone)
         assert not planned
     finally:
+        drain_read_ahead()
         server.close()
         terrio.clear_http_cache()
 
