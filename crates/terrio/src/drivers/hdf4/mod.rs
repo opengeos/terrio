@@ -14,9 +14,9 @@
 //! descriptions and nodata of its bands: those of a file with a dataset for each band are of that
 //! band, where GDAL gives all the first one's.
 //!
-//! A file with several opens as its first one, listing them all in its metadata. Opening reads the
-//! descriptions alone; a window then reads the chunks it covers, several at once, from a local
-//! file, memory or a remote file by range.
+//! A file with several subdatasets opens as the first of them, and lists them all in its metadata.
+//! Opening reads the descriptions alone; a window then reads the chunks it covers, several at once,
+//! from a local file, memory or a remote file by range.
 //!
 //! What it reports is what GDAL does (scales and offsets are not applied, `_FillValue` is the
 //! nodata of the fields of grids and swaths only), but where GDAL's reading of a file is wrong or

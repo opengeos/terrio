@@ -56,14 +56,14 @@ pub(super) fn check_ratio(raw: usize, times: usize, len: usize) -> Result<()> {
 /// The first `len` of the `whole` bytes that szip packed. In front are a byte that is 1 for values
 /// left as they are, and the length of the rest.
 pub(super) fn szip(raw: &[u8], len: usize, whole: u64, coder: &Szip) -> Result<Vec<u8>> {
-    /// Set by the releases whose files were tried.
-    const SECOND_REVISION: u32 = 0x1_0000;
+    /// The mask's bit for the layout read here, which only an early release left unset.
+    const KNOWN_LAYOUT: u32 = 0x1_0000;
     let Some((&[plain, a, b, c, d], rest)) = raw.split_first_chunk() else { return early() };
     let Some(rest) = rest.get(..u32::from_be_bytes([a, b, c, d]) as usize) else { return early() };
     if plain != 0 {
         return rest.get(..len).map_or_else(early, |bytes| Ok(bytes.to_vec()));
     }
-    if coder.mask & SECOND_REVISION == 0 {
+    if coder.mask & KNOWN_LAYOUT == 0 {
         return Err(Error::Unsupported("values that an early release of HDF4 compressed with szip can't be read".into()));
     }
     let limit = usize::try_from(whole).unwrap_or(usize::MAX);

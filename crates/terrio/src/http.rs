@@ -4365,7 +4365,7 @@ impl RangeReader {
     /// The consent check a read of this file's cached bytes runs (a STAC asset read policy in
     /// force on the calling thread is adopted, as such a read adopts it), for a read of what was
     /// decoded from them.
-    #[cfg(feature = "grib")]
+    #[cfg(any(feature = "grib", feature = "hdf4"))]
     pub(crate) fn check_consent(&self) -> Result<()> {
         self.peek()?.client.check_cached_consent()
     }

@@ -743,30 +743,31 @@ Product-specific georeferencing is read as GDAL's HDF5 driver reads it:
 HDF4 files, such as the land products of MODIS (HDF-EOS2), are found by their first bytes, whatever
 their name (`.hdf` names HDF5 and HEC-RAS files too), and read as GDAL's HDF4 driver reads them: the
 fields of a file's grids and swaths are subdatasets named `HDF4_EOS:EOS_GRID:"file.hdf":grid:field`
-and `HDF4_EOS:EOS_SWATH:"file.hdf":swath:field`, and in a file without those its scientific
-datasets and raster images are `HDF4_SDS:UNKNOWN:"file.hdf":0` and `HDF4_GR:UNKNOWN:"file.hdf":0`.
-A file with several opens as its first one and lists them all, from its descriptions alone. A grid has the geotransform and
-CRS of its structure (`StructMetadata.0`), as HDF-EOS5 grids do; `_FillValue` is a field's nodata,
-`scale_factor` and `add_offset` its scale and offset, which are reported and not applied (MODIS reflectance
-and vegetation indices keep the scale of 10000 their files say), and the metadata includes the
-granule's (`CoreMetadata.0`, `ArchiveMetadata.0`). A window reads the chunks it covers, several at once,
-from a local file, bytes in memory, or a remote file by range requests, which GDAL's driver does not
-do. Values are read uncompressed or compressed with deflate, szip, skipping Huffman, n-bit or run
-lengths; not from JPEG images or from files beside the one opened, and tables (`Vdata`) are not
-read as vector layers. Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every
-cell against GDAL 3.13.4.
+and `HDF4_EOS:EOS_SWATH:"file.hdf":swath:field`, and in a file without those its scientific datasets
+and raster images are `HDF4_SDS:UNKNOWN:"file.hdf":0` and `HDF4_GR:UNKNOWN:"file.hdf":0`. A file
+with several subdatasets opens as the first of them and lists them all, reading only their
+descriptions. A grid has the geotransform and CRS of its structure (`StructMetadata.0`), as HDF-EOS5
+grids do; `_FillValue` is a field's nodata, `scale_factor` and `add_offset` its scale and offset,
+which are reported and not applied (MODIS reflectance and vegetation indices keep the scale of 10000
+their files say), and the metadata includes the granule's (`CoreMetadata.0`, `ArchiveMetadata.0`). A
+window reads the chunks it covers, several at once, from a local file, bytes in memory, or a remote
+file by range requests, which GDAL's driver does not do. Values are read uncompressed or compressed
+with deflate, szip, skipping Huffman, n-bit or run lengths; not from JPEG images or from files
+beside the one opened, and tables (`Vdata`) are not read as vector layers. Checked on MOD13A1,
+MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
 
 A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
 link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a
 MOD13A1 file of 57 MB, 50 ms away, took 1.4 s, and 0.8 s with 64 KiB, where nothing limited the
-bandwidth, but at 100 Mbit/s 1.4 s, and 2.9 s with 64 KiB. `TERRIO_HTTP_BLOCK_SIZE=65536` sets that size.
+bandwidth, but at 100 Mbit/s 1.4 s, and 2.9 s with 64 KiB. `TERRIO_HTTP_BLOCK_SIZE=65536` sets that
+size.
 
 terrio differs from GDAL's reading of HDF4 where that is wrong:
 
-- a `_FillValue` that is text and no number (the `NA` of the quality layers of MOD11 and MYD11) is no
-  nodata, where GDAL takes 0, the best quality, for nodata;
-- a field stored with its columns first keeps its rows and columns, and one of four dimensions has a band for
-  every combination of the other two;
+- a `_FillValue` that is text and no number (the `NA` of the quality layers of MOD11 and MYD11) is
+  no nodata, where GDAL takes 0, the best quality, for nodata;
+- a field stored with its columns first keeps its rows and columns, and one of four dimensions has a
+  band for every combination of the other two;
 - longitude and latitude grids are on WGS 84, as in HDF-EOS5, where GDAL gives them a CRS on the
   Clarke 1866 ellipsoid whatever the file says, and the angles of a projection are packed degrees,
   minutes and seconds, as the format has them, not radians;
