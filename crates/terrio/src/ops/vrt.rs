@@ -82,6 +82,10 @@ pub struct VrtBand {
     pub description: Option<String>,
     /// The color interpretation (`Red`, `Green`, `Blue`, `Alpha`...), when declared.
     pub color_interp: Option<String>,
+    /// The scale from pixel values to physical ones, when declared.
+    pub scale: Option<f64>,
+    /// The offset added to scaled pixel values, when declared.
+    pub offset: Option<f64>,
     /// The sources, drawn in order (later ones on top).
     pub sources: Vec<VrtSource>,
 }
@@ -227,7 +231,10 @@ impl VrtDataset {
             }
             let description = b.child("Description").map(|d| d.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
             let color_interp = b.child("ColorInterp").map(|c| c.text.trim().to_string());
-            bands.push(VrtBand { data_type, nodata, description, color_interp, sources });
+            // As the band's metadata reads them.
+            let number = |name: &str| b.child(name).map(|n| n.text.trim()).filter(|t| !t.is_empty()).map(super::dem::atof);
+            let (scale, offset) = (number("Scale"), number("Offset"));
+            bands.push(VrtBand { data_type, nodata, description, color_interp, scale, offset, sources });
         }
         if bands.is_empty() {
             return Err(Error::InvalidData("VRT: no bands".into()));
@@ -254,6 +261,12 @@ impl VrtDataset {
             }
             if let Some(nd) = b.nodata {
                 s += &format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd));
+            }
+            if let Some(offset) = b.offset {
+                s += &format!("    <Offset>{}</Offset>\n", fmt_number(offset));
+            }
+            if let Some(scale) = b.scale {
+                s += &format!("    <Scale>{}</Scale>\n", fmt_number(scale));
             }
             if let Some(ci) = &b.color_interp {
                 s += &format!("    <ColorInterp>{}</ColorInterp>\n", xml::escape(ci));

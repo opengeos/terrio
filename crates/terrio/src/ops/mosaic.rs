@@ -197,6 +197,7 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
         for b in 0..nbands {
             let src_band = band_list(first.ds)[b];
             let nd = src_nodata(first, b, src_band);
+            let (scale, offset) = shared_scale(sources, &o.bands, b);
             let description = first
                 .ds
                 .band_metadata
@@ -209,6 +210,8 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
                 nodata: vrt_nodata(b, nd),
                 description,
                 color_interp: Some(first.ds.band_color_interp(src_band).into()),
+                scale,
+                offset,
                 sources: Vec::new(),
             });
         }
@@ -243,6 +246,8 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
                     nodata: vrt_nodata(target, nd),
                     description,
                     color_interp: Some(s.ds.band_color_interp(b).into()),
+                    scale: s.ds.band_metadata.get(b - 1).and_then(|m| m.scale),
+                    offset: s.ds.band_metadata.get(b - 1).and_then(|m| m.offset),
                     sources: vec![src],
                 });
             } else {
@@ -257,6 +262,43 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
     }
     let srs = (!srs.is_unknown()).then_some(srs);
     Ok(VrtDataset { width, height, geo_transform: Some([min_x, we, 0.0, max_y, 0.0, ns]), srs, bands })
+}
+
+/// A band's scale and offset.
+type BandScale = (Option<f64>, Option<f64>);
+
+/// The scale and offset of band `b` of a mosaic, when its sources agree on them. When they don't,
+/// a warning: the values are copied as they are stored, and mean different things (GDAL 3.13.3's
+/// `gdal raster mosaic` refuses those sources, and `gdalbuildvrt` leaves them out).
+fn shared_scale(sources: &[MosaicSource], bands: &[usize], b: usize) -> BandScale {
+    let of = |s: &MosaicSource| {
+        let band = bands.get(b).copied().unwrap_or(b + 1);
+        s.ds.band_metadata.get(band.wrapping_sub(1)).map_or((None, None), |m| (m.scale, m.offset))
+    };
+    let known = |(scale, offset): BandScale| (scale.unwrap_or(1.0), offset.unwrap_or(0.0));
+    let Some((first, others)) = sources.split_first() else { return (None, None) };
+    let scale = of(first);
+    if others.iter().all(|s| known(of(s)) == known(scale)) {
+        return scale;
+    }
+    crate::warnings::warn(format!("the sources have different scales or offsets in band {}: the mosaic keeps none", b + 1));
+    (None, None)
+}
+
+fn band_scales(vrt: &VrtDataset) -> Vec<BandScale> {
+    vrt.bands.iter().map(|b| (b.scale, b.offset)).collect()
+}
+
+fn set_scales(ds: &mut RasterDataset, scales: &[BandScale]) {
+    if scales.iter().all(|s| *s == (None, None)) {
+        return;
+    }
+    if ds.band_metadata.len() < scales.len() {
+        ds.band_metadata.resize_with(scales.len(), Default::default);
+    }
+    for (m, &(scale, offset)) in ds.band_metadata.iter_mut().zip(scales) {
+        (m.scale, m.offset) = (scale, offset);
+    }
 }
 
 /// Where a source falls in the mosaic, after `gdalbuildvrt`'s `GetSrcDstWin()` but without its
@@ -325,6 +367,8 @@ pub fn mosaic(sources: &[MosaicSource], o: &MosaicOptions) -> Result<RasterDatas
         let refs: Vec<&RasterDataset> = sources.iter().map(|s| s.ds).collect();
         let mut out = warp(&refs, &wo)?;
         super::warp::drop_items(&mut out);
+        let scales: Vec<_> = (0..out.band_count()).map(|b| shared_scale(sources, &o.bands, b)).collect();
+        set_scales(&mut out, &scales);
         return Ok(out);
     }
     let vrt = build_vrt(sources, o, None)?;
@@ -453,6 +497,7 @@ fn resampled_in_strips(
     let grid = Grid { width: w, height: h, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
     let mut header = super::raster_header(grid, data_type, nbands, vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
+    set_scales(&mut header, &band_scales(vrt));
     // Each band's sources, in drawing order: the band, the source's index and its VRT source.
     let mut draws = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
@@ -538,6 +583,7 @@ fn copy_in_strips(
     let grid = Grid { width: w, height: h, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
     let mut header = super::raster_header(grid, data_type, nbands, vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
+    set_scales(&mut header, &band_scales(vrt));
     let mut out = super::strips::StripWriter::create(&header, path, options)?;
     let span = |i: usize| (i * rows, ((i + 1) * rows).min(h));
     super::strips::pipelined(
@@ -670,6 +716,7 @@ fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterD
     let grid = Grid { width: vrt.width, height: vrt.height, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
     let mut ds = super::build_raster_data(grid, out, vrt.bands.len(), vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     ds.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
+    set_scales(&mut ds, &band_scales(vrt));
     Ok(ds)
 }
 
@@ -972,7 +1019,15 @@ mod tests {
             resampling: Resampling::Bilinear,
             properties: Some((1, 40, DataType::F32)),
         };
-        let band = VrtBand { data_type: DataType::F32, nodata: None, description: None, color_interp: None, sources: vec![source] };
+        let band = VrtBand {
+            data_type: DataType::F32,
+            nodata: None,
+            description: None,
+            color_interp: None,
+            scale: None,
+            offset: None,
+            sources: vec![source],
+        };
         VrtDataset { width: 1, height: 4, geo_transform: Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]), srs: None, bands: vec![band] }
             .write(&vrt_path)
             .unwrap();

@@ -160,6 +160,7 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     let mut source = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 128]).unwrap(), false);
     source.band_metadata =
         ["red", "nir"].map(|d| crate::BandMetadata { description: Some(d.into()), unit: Some("m".into()), ..Default::default() }).to_vec();
+    source.band_metadata[1].scale = Some(0.5);
     let mut lazy = crate::LazyRaster::from(source);
     let options = WarpOptions { dst_srs: Some(SpatialRef::parse("EPSG:3857").unwrap()), ..Default::default() };
     let mut info = |bands: &[usize]| {
@@ -177,6 +178,14 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     // `gdalwarp -srcband 2 -srcband 1` and `-srcband 1 -srcband 1` label their outputs.
     assert_eq!(info(&[2, 1]), vec![named("red"), named("nir")]);
     assert_eq!(info(&[1, 1]), vec![named("red"), named("nir")]);
+    // The scale is of the selected band (GDAL 3.13.4).
+    let mut scales = |bands: &[usize]| {
+        let out = warp_lazy_bands_working(&mut lazy, bands, &options, None, false, None, None).unwrap();
+        (0..out.band_count()).map(|b| out.band_metadata.get(b).and_then(|m| m.scale)).collect::<Vec<_>>()
+    };
+    assert_eq!(scales(&[1, 2]), [None, Some(0.5)]);
+    assert_eq!(scales(&[2]), [Some(0.5)]);
+    assert_eq!(scales(&[2, 1]), [Some(0.5), None]);
 }
 
 /// An 8 x 8 raster `x0` degrees east with dataset items, and a band `elev` in `m` with `band_items`.

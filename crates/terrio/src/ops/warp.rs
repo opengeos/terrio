@@ -2415,9 +2415,27 @@ fn warp_data_masked(
 /// sources' dataset items and band information.
 fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions) {
     inherit_color_metadata(out, srcs[0], alpha, o);
+    inherit_scales(out, srcs, alpha, None);
     if o.copy_metadata {
         inherit_dataset_items(out, srcs, alpha);
         inherit_band_info(out, srcs);
+    }
+}
+
+/// Copies the scale and offset of the source band each output band comes from, when there is one
+/// source, as `gdalwarp` does, also with `-nomd` (reference: GDAL 3.13.4). `selection`: the source
+/// bands read, from 1, when not all in order.
+fn inherit_scales(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, selection: Option<&[usize]>) {
+    let &[src] = srcs else { return };
+    for (&sb, &db) in alpha.data_src.iter().zip(&alpha.data_dst) {
+        let band = selection.map_or(Some(sb), |bands| bands.get(sb).and_then(|b| b.checked_sub(1)));
+        let Some(m) = band.and_then(|b| src.band_metadata.get(b)).filter(|m| m.scale.is_some() || m.offset.is_some()) else { continue };
+        if out.band_metadata.len() <= db {
+            out.band_metadata.resize_with(alpha.out_bands.max(db + 1), Default::default);
+        }
+        if let Some(to) = out.band_metadata.get_mut(db) {
+            (to.scale, to.offset) = (m.scale, m.offset);
+        }
     }
 }
 
@@ -3002,6 +3020,9 @@ fn warp_reader_selected(
     // The table belongs to the source's first band: another selected band keeps none.
     if selection.is_none_or(|bands| bands[0] == 1) {
         inherit_color_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
+    }
+    if ds.complex == src_complex {
+        inherit_scales(&mut ds, &p.datasets(), &p.alpha, selection);
     }
     // Unlike the whole-source warps, a subset of bands copies no band information: GDAL copies
     // them by index only when the source and output band counts are equal. That index is the

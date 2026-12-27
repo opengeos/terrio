@@ -1263,6 +1263,9 @@ dropped; letter case is ignored in both comparisons; and band `STATISTICS_*` ite
 `--nomd` copies none of these, as `gdalwarp -nomd`, and a `Point` raster becomes `Area`; Python and
 R take `copy_metadata`, JavaScript `copyMetadata`. `mosaic` and `tile` do not copy the items.
 
+A single input's band scales and offsets are copied too, also with `--nomd`, as `gdalwarp` does (GDAL
+3.13.4). `mosaic` keeps those that all its inputs share, and warns where they differ.
+
 Unlike `gdalwarp`, these are left out too:
 
 - dataset `STATISTICS_*` items, and the `TIFFTAG_*` items of a GeoTIFF;
