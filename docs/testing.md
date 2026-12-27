@@ -1838,19 +1838,23 @@ and `issues: write` and runs only on the schedule or by hand on main, runs
   rebuilds `history.json`, every record in the order of main's first-parent history, with the
   release tags. A commit already recorded in that environment keeps its first record.
 - **Environment.** The Rust toolchain (`rustc -V`), the gungraun and Valgrind versions, the
-  architecture, and the CPU flags run-time dispatch reads (AVX2, BMI2, FMA, ERMS...; AVX-512 is
-  left out, as Valgrind hides it). Any of these changes the counts without the code changing. The
-  CPU vendor and model are recorded and shown, but runners of one feature set count alike, since
-  Callgrind simulates fixed caches (an Intel Xeon 6973P-C and an AMD EPYC 9V74 matched on 64 of 66
-  benchmarks within 3%). A comparison of runs on different machine models (on the page, in the
-  issue and on a pull request) says so: the metrics can be noisier.
+  architecture, and the CPU flags run-time dispatch reads (AVX2, BMI2, FMA, ERMS...; AVX-512,
+  GFNI, VAES, SHA-NI and others are left out, as Valgrind hides them from the program). Any of
+  these changes the counts without the code changing. The CPU vendor and model are recorded and
+  shown, but runners of one feature set count alike, since Callgrind simulates fixed caches (an
+  Intel Xeon 6973P-C and an AMD EPYC 9V74 matched on 64 of 66 benchmarks within 3%). A comparison
+  of runs on different machine models (on the page, in the issue and on a pull request) says so:
+  the metrics can be noisier.
 - **Check.** It compares the run with the latest earlier run of main **in the same
   environment**, at 2% for instructions, 5% for estimated cycles and 5% and 64 KiB for peak heap
   (`--threshold`, `--cycles-threshold`, `--memory-threshold`, `--memory-floor`): counts repeat
   within 0.01%, 0.1% and exactly, but a change elsewhere can move the code's layout and the
-  simulated cache misses by 1 to 2%, and a small heap change is rarely worth an issue. A step across an environment change is reported as one, with what moved, and is not a
-  regression. The job summary also lists what moved since the latest release: from the first run
-  of the environment after the tag.
+  simulated cache misses by 1 to 2%, and a small heap change is rarely worth an issue. The first
+  run of an environment, such as after a Rust release, is compared with the latest run of another
+  one at 2.5 times the thresholds of CPU and speed; its regressions carry a note that the
+  environment changed too. A commit recorded in two environments is not a regression. The job
+  summary also lists what moved since the latest release: from the first run of the environment
+  after the tag.
 - **Issue.** Regressions go to one open issue labelled `perf-regression`, "Performance
   regressions on main": a section per commit range, with a compare link and a line to check per
   benchmark that got worse (`- [ ] cli clip: CPU +4.8%, speed +6.4%, memory +29%`). Check a line

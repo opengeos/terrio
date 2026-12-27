@@ -11,12 +11,14 @@ This script keeps them on the orphan `bench-data` branch, checked out at `--data
   records, which the dashboard (docs/bench/index.html) reads.
 
 An environment is what changes the counts besides the code: the Rust toolchain, the gungraun and
-Valgrind versions and the CPU flags that run-time dispatch reads (such as AVX2). Counts of two
-environments are not compared: a step between them is reported as an environment change, not as a
-regression. The CPU vendor and model are recorded but are not part of it, as runners of one flag set
-count alike (Callgrind simulates fixed caches, see bench.yml: an Intel Xeon 6973P-C and an AMD EPYC
-9V74 matched on 64 of 66 benchmarks within 3%); a comparison of two runs on different machine
-models says so, as its metrics can be noisier.
+Valgrind versions and the CPU flags that run-time dispatch reads and Valgrind shows (such as AVX2).
+Counts are compared within an environment. Only the first run of a new one is compared with the
+latest run of another, at higher thresholds: a larger step is reported as a regression that may come
+from the environment, as a new Rust release would else hide what the code did meanwhile. The CPU
+vendor and model are recorded but are not part of it, as runners of one flag set count alike
+(Callgrind simulates fixed caches, see bench.yml: an Intel Xeon 6973P-C and an AMD EPYC 9V74
+matched on 64 of 66 benchmarks within 3%); a comparison of two runs on different machine models
+says so, as its metrics can be noisier.
 
     # Record a run (JSON of `cargo bench -- --output-format=json`) of commit <sha>:
     python3 scripts/bench_history.py record main.json --sha <sha> --data bench-data \\
@@ -60,14 +62,16 @@ THRESHOLD = 2.0  # percent, CPU (instructions)
 CYCLES_THRESHOLD = 5.0  # percent, speed (estimated cycles)
 MEMORY_THRESHOLD = 5.0  # percent
 MEMORY_FLOOR = 64 * 1024  # bytes: a smaller memory change is not flagged, whatever its percent
+# Across an environment change, the thresholds of CPU and speed times this: another Rust release alone
+# moves many benchmarks a little. Not those of the peak heap: from Rust 1.100.1 to 1.101.0 (and 38
+# commits), none of 84 benchmarks' moved by more than 0.11%.
+ENVIRONMENT_FACTOR = 2.5
 
 # The CPU flags that run-time dispatch reads, in the crates (is_x86_feature_detected!), their
-# dependencies and glibc's string functions. Valgrind hides AVX-512 from the program, so it is
-# left out. Flags other than these do not change what runs.
-DISPATCH_FLAGS = (
-    "adx aes avx avx2 bmi1 bmi2 erms f16c fma fsrm lzcnt abm movbe pclmulqdq popcnt sha_ni "
-    "sse4_1 sse4_2 ssse3 vaes vpclmulqdq gfni"
-).split()
+# dependencies and glibc's string functions, of those Valgrind shows to the program. It answers
+# CPUID itself, whatever the host has: AVX-512, ADX, FSRM, GFNI, SHA-NI, VAES and VPCLMULQDQ are always
+# absent (3.22 and 3.26), so hosts that differ by these run the same code and count alike.
+DISPATCH_FLAGS = "aes avx avx2 bmi1 bmi2 erms f16c fma lzcnt abm movbe pclmulqdq popcnt sse4_1 sse4_2 ssse3".split()
 ENV_FIELDS = ("rustc", "gungraun", "valgrind", "arch", "cpu_flags")
 
 
@@ -129,9 +133,14 @@ def environment(cpuinfo="/proc/cpuinfo", given=None):
         "valgrind": valgrind.removeprefix("valgrind-") if valgrind else None,
         "arch": given.get("arch") or platform.machine(),
         "cpu_vendor": vendor,
-        "cpu_flags": " ".join(f for f in DISPATCH_FLAGS if f in flags),
+        "cpu_flags": dispatch_flags(flags),
         "cpu_model": model,
     }
+
+
+def dispatch_flags(flags):
+    """The flags of `flags` that change what runs, in one order."""
+    return " ".join(f for f in DISPATCH_FLAGS if f in flags)
 
 
 def env_key(env):
@@ -207,12 +216,14 @@ def run_path(data, sha, key):
 
 def load_runs(data):
     """Every record under `data`/runs, in history order: by first-parent position, then by run date.
-    A record's environment is named again from its fields ([`ENV_FIELDS`] may have changed since it
-    was written, its file name keeps the old name); of a commit's records that then share one, the
+    A record's environment is named again from its fields ([`ENV_FIELDS`] or [`DISPATCH_FLAGS`] may have
+    changed since it was written, its file name keeps the old name); of a commit's records that then share one, the
     first run is kept."""
     runs = []
     for path in sorted((Path(data) / "runs").glob("*.json")):
         r = json.loads(path.read_text(encoding="utf-8"))
+        if r["environment"].get("cpu_flags") is not None:
+            r["environment"]["cpu_flags"] = dispatch_flags(r["environment"]["cpu_flags"].split())
         r["env"] = env_key(r["environment"])
         runs.append(r)
     runs.sort(key=lambda r: (r["position"], r["ran"], r["env"]))
@@ -308,6 +319,18 @@ def previous(runs, new, same_env=True):
     return earlier[-1] if earlier else None
 
 
+def baseline(runs, new, threshold=THRESHOLD, cycles_threshold=CYCLES_THRESHOLD, **memory):
+    """(record, thresholds) that `new` is checked against: the latest earlier run in its environment.
+    For the first run of an environment, it is the latest earlier run in any other, at higher thresholds,
+    unless `new`'s commit has a record in another environment: that one was checked, and the two differ
+    by the environment alone. The record is None when there is no such earlier run."""
+    old = previous(runs, new)
+    if old is None and not any(r["sha"] == new["sha"] and r["env"] != new["env"] for r in runs):
+        old = previous(runs, new, same_env=False)
+        threshold, cycles_threshold = threshold * ENVIRONMENT_FACTOR, cycles_threshold * ENVIRONMENT_FACTOR
+    return old, {"threshold": threshold, "cycles_threshold": cycles_threshold, **memory}
+
+
 def since_release(runs, new):
     """The first record in `new`'s environment since its latest release tag: on a commit that
     describes to the same tag, and earlier than `new`."""
@@ -362,6 +385,21 @@ def machines_note(old, new):
     return f"🖥️ These runs used different machine models ({a or 'unknown'}, then {b or 'unknown'}): the metrics can be noisier."
 
 
+def environment_note(old, new):
+    """A line saying that `old` and `new` ran in different environments, or None."""
+    if env_key(old["environment"]) == env_key(new["environment"]):
+        return None
+    return (
+        f"🔀 The environment changed too ({env_changes(old['environment'], new['environment'])}): the step may come from it, not from "
+        f"the code. Run the `bench` workflow with `ref` set to `{short(old['sha'])}` first, which records it in the new environment."
+    )
+
+
+def notes(old, new):
+    """The lines that qualify a comparison of `old` and `new`."""
+    return [n for n in (environment_note(old, new), machines_note(old, new)) if n]
+
+
 def compare_link(repo, old, new):
     return f"https://github.com/{repo}/compare/{old}...{new}" if repo else ""
 
@@ -383,7 +421,12 @@ def report(runs, new, repo=None, **thresholds):
                 "",
                 (
                     f"🔀 **Environment change** from `{short(last['sha'])}`{' in the previous environment' if twin else ''} ({change}): this is the first run in this "
-                    "environment, so it is not compared. Steps across an environment change are not regressions."
+                    "environment. "
+                    + (
+                        "Steps on one commit are not regressions."
+                        if twin
+                        else f"CPU and speed need {ENVIRONMENT_FACTOR:g} times the usual thresholds to be regressions, the peak heap the usual ones."
+                    )
                 ),
             ]
             moved = sorted((r for r in compare(last, new, **thresholds) if r[5]), key=lambda r: (-r[5], -abs(r[4])))
@@ -394,6 +437,15 @@ def report(runs, new, repo=None, **thresholds):
                 out += ["", f"All measures match across the change ({what})."]
         else:
             out += ["", f"🔀 The environment changed since `{short(last['sha'])}` ({change}): compared with `{short(old['sha'])}`, the latest run in this one."]
+        if old is None and not twin:
+            across, limits = baseline(runs, new, **thresholds)
+            rows = compare(across, new, **limits)
+            worse = sorted((r for r in rows if r[5] > 0), key=lambda r: -r[4])
+            if worse:
+                better = sorted((r for r in rows if r[5] < 0), key=lambda r: r[4])
+                out += ["", f"⚠️ **{len(worse)} regression{'s' if len(worse) != 1 else ''}** across the change", "", *table(worse)]
+                pair = (across["sha"], new["sha"])
+                issue = issue_body(repo, across, new, worse, better)
     if old is None and last is None:
         out += ["", "First recorded run: nothing to compare with yet."]
     if old is not None:
@@ -444,8 +496,8 @@ def issue_body(repo, old, new, worse, better):
         f"The daily benchmarks of main found {len(worse)} measure{'s' if len(worse) != 1 else ''} worse "
         f"between `{short(old['sha'])}` and `{short(new['sha'])}` ({commits} commit{'s' if commits != 1 else ''}"
         + (f", [compare]({link})" if link else "")
-        + "), in the same environment.",
-        *(["", machines_note(old, new)] if machines_note(old, new) else []),
+        + (")." if environment_note(old, new) else "), in the same environment."),
+        *(line for note in notes(old, new) for line in ("", note)),
         "",
         *table(worse),
     ]
@@ -455,7 +507,7 @@ def issue_body(repo, old, new, worse, better):
         "",
         (
             "Counts repeat between runs on one machine model (instructions within 0.01%, estimated cycles within 0.1%, "
-            "peak heap exactly): a flagged change comes from the code, unless the runs used different machine models."
+            "peak heap exactly): a flagged change comes from the code, unless the runs used different machine models or environments."
         ),
         "",
         (
@@ -498,7 +550,7 @@ def tracker_section(repo, old, new, worse):
     for name, measure, _, _, pct, _ in worse:
         by_name.setdefault(name, []).append(f"{SHORT[measure]} {bench_comment.percent(round(pct, 2))}")
     lines = [heading(repo, (old["sha"], new["sha"]), (old["sha"], new["sha"]), new["position"] - old["position"])]
-    lines += [machines_note(old, new)] if machines_note(old, new) else []
+    lines += notes(old, new)
     lines += [f"- [ ] `{name}`: {', '.join(parts)}" for name, parts in by_name.items()]
     return "\n".join(lines) + "\n"
 
@@ -709,8 +761,8 @@ def main(argv=None):
         if issue and args.issue:
             Path(args.issue).write_text(issue, encoding="utf-8")
         if issue and args.section:
-            old = next(r for r in find_run(runs, pair[0]) if r["env"] == mine[-1]["env"])
-            worse = [r for r in compare(old, mine[-1], **thresholds(args)) if r[5] > 0]
+            old, limits = baseline(runs, mine[-1], **thresholds(args))
+            worse = [r for r in compare(old, mine[-1], **limits) if r[5] > 0]
             Path(args.section).write_text(tracker_section(args.repo, old, mine[-1], worse), encoding="utf-8")
         github_output(regression=str(issue is not None).lower(), old=pair[0] if pair else "", new=pair[1] if pair else "")
         return 0

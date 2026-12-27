@@ -263,8 +263,8 @@ dashboard](bench/index.html) shows them as a list of the benchmarks that moved, 
 heatmap of each run's steps, or one chart of all of them, filtered by regressions, improvements,
 release, area or name. Counts repeat between runs, where timings on shared runners vary by 10–30%,
 so a step of 2% in instructions, or 5% in estimated cycles or peak heap, is worth checking; a step
-between two environments (another Rust release, Valgrind, or CPU feature set) is shown as such and
-not compared. Each regression of main adds a line to check per benchmark to one open
+between two environments (another Rust release, Valgrind, or CPU feature set) is shown as such, and
+reported only when it is large. Each regression of main adds a line to check per benchmark to one open
 `perf-regression` issue, and running `bench` by hand with `ref` set to an older commit of main
 narrows its range there. See [Testing: benchmark history on
 main](testing.md#benchmark-history-on-main) for what is recorded and how runs are compared. Counts
