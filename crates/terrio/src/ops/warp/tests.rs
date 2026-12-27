@@ -5734,38 +5734,39 @@ fn chunks_have_gdals_kernels_at_any_memory_limit() {
 
 /// Warping a file to one of the same type, without a detour through `f64`, writes the values
 /// terrio did when it took that detour, with and without nodata, at two resolutions: with four-tap
-/// kernels and with wider ones. The hashes are of the output then.
+/// kernels and with wider ones, on slanted grids without a projection, whose sines and cosines end in
+/// other bits on other processors. The hashes are of the output then.
 #[test]
 fn a_file_warped_in_its_own_type_has_the_same_values() {
     use DataType::{F32, I16};
     use Resampling::{Bilinear, Cubic, Nearest};
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-    for (data_type, holes, resampling, resolution, expected) in [
-        (I16, false, Nearest, 0.0004, 0x58fa9c47c23be7b1),
-        (I16, false, Nearest, 0.0011, 0x9afff266a7d36e0e),
-        (I16, false, Bilinear, 0.0004, 0x565e4ad33ed3e560),
-        (I16, false, Bilinear, 0.0011, 0xe35414a319637531),
-        (I16, false, Cubic, 0.0004, 0xcb318cdd0a743091),
-        (I16, false, Cubic, 0.0011, 0x0727f760d00ec24c),
-        (I16, true, Nearest, 0.0004, 0x38dcfcfbf9373d3b),
-        (I16, true, Nearest, 0.0011, 0xdd91fa1fd3dbccc6),
-        (I16, true, Bilinear, 0.0004, 0x4bebf0b8b9e5e243),
-        (I16, true, Bilinear, 0.0011, 0x458fccd5610f18ca),
-        (I16, true, Cubic, 0.0004, 0x4bebf0b8b9e5e243),
-        (I16, true, Cubic, 0.0011, 0xbfa23b35211f8957),
-        (F32, false, Nearest, 0.0004, 0xe921fd343b7dbcf2),
-        (F32, false, Nearest, 0.0011, 0x9925a5125dec6e2a),
-        (F32, false, Bilinear, 0.0004, 0xc16580162f248b62),
-        (F32, false, Bilinear, 0.0011, 0x92e492b500689edc),
-        (F32, false, Cubic, 0.0004, 0x9715327c68b4dd07),
-        (F32, false, Cubic, 0.0011, 0x686cc3f36658e431),
-        (F32, true, Nearest, 0.0004, 0xdc84d87f29e6d258),
-        (F32, true, Nearest, 0.0011, 0x334f85e505293cb0),
-        (F32, true, Bilinear, 0.0004, 0x3d86c871339017a9),
-        (F32, true, Bilinear, 0.0011, 0xeabb3578984d6d66),
-        (F32, true, Cubic, 0.0004, 0x3d86c871339017a9),
-        (F32, true, Cubic, 0.0011, 0x1163833afb424602),
+    for (data_type, holes, resampling, coarse, expected) in [
+        (I16, false, Nearest, false, 0xb43422ddfd2f5cfc),
+        (I16, false, Nearest, true, 0xe093517cf90c3322),
+        (I16, false, Bilinear, false, 0xc6d3debfe183ded5),
+        (I16, false, Bilinear, true, 0xc382ce56ff882977),
+        (I16, false, Cubic, false, 0x1e9d6f5a0307bc94),
+        (I16, false, Cubic, true, 0xefef3baef6a603de),
+        (I16, true, Nearest, false, 0xdae2a65d28254b81),
+        (I16, true, Nearest, true, 0x0399bbad528cd86a),
+        (I16, true, Bilinear, false, 0x10c19d4fe8859c4f),
+        (I16, true, Bilinear, true, 0xf2b366f7c8960474),
+        (I16, true, Cubic, false, 0x10c19d4fe8859c4f),
+        (I16, true, Cubic, true, 0xc0ac2b1f47c7ae34),
+        (F32, false, Nearest, false, 0x6d3e49730269c3df),
+        (F32, false, Nearest, true, 0x43d34463c41cdb6d),
+        (F32, false, Bilinear, false, 0x19103d94102f5f09),
+        (F32, false, Bilinear, true, 0x8cb092cac3d93cc0),
+        (F32, false, Cubic, false, 0x4d677365228145e5),
+        (F32, false, Cubic, true, 0xec571009b577bdb9),
+        (F32, true, Nearest, false, 0x86f72f1fd7d10134),
+        (F32, true, Nearest, true, 0x4bc8a14005994d32),
+        (F32, true, Bilinear, false, 0x1593bf540ca5077f),
+        (F32, true, Bilinear, true, 0xb0d7c701a80acc0e),
+        (F32, true, Cubic, false, 0x1593bf540ca5077f),
+        (F32, true, Cubic, true, 0x553f57350afc9339),
     ] {
         let (cols, rows) = (240, 200);
         let values = (0..rows * cols).map(|i| {
@@ -5784,15 +5785,20 @@ fn a_file_warped_in_its_own_type_has_the_same_values() {
         let mut source = RasterDataset::new(Raster::from_data(cfg, values.collect()).unwrap(), holes);
         source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
         crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+        let (dst_transform, size) = if coarse {
+            ([500_100.5, 88.5, 9.25, 4_649_700.25, 7.5, -91.0], (76, 62))
+        } else {
+            ([500_100.5, 28.5, 3.25, 4_649_300.25, 2.75, -29.5], (230, 180))
+        };
         let options = WarpOptions {
-            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
-            resolution: Some((resolution, resolution)),
+            dst_transform: Some(dst_transform),
+            size: Some(size),
             resampling,
             kernel_version: KernelVersion::Gdal313,
             ..Default::default()
         };
         warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
-        assert_eq!(values_hash(&path("out.tif")), expected, "{data_type:?} holes: {holes} {resampling:?} {resolution}");
+        assert_eq!(values_hash(&path("out.tif")), expected, "{data_type:?} holes: {holes} {resampling:?} coarse: {coarse}");
     }
 }
 
