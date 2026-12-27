@@ -1072,6 +1072,13 @@ impl ChunkCodec {
         self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
     }
 
+    /// Whether chunks are decoded into the buffers of tiles that the read has placed ([`Self::spare`]): other
+    /// codecs allocate their own (LZW's and LERC's among them), beside which those would only be held.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn reuses_tiles(&self) -> bool {
+        matches!(self.codec, Codec::Deflate | Codec::Zstd | Codec::WebP | Codec::Packed(_))
+    }
+
     /// The buffer of a tile that the read has placed, for `h` rows of `w` pixels of samples, with that
     /// tile's samples, if there is one.
     fn spare(&self, w: usize, h: usize) -> TiffResult<Option<DecodingResult>> {
