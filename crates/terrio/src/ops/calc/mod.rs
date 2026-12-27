@@ -947,11 +947,16 @@ fn try_run_compiled<'a>(
 /// Runs a compiled program over a band, in parallel over chunks of blocks of pixels.
 fn run_compiled<O: compile::OutNative>(program: &compile::Program, inputs: &[compile::Slice], out: &mut [O], conv: &OutputConversion) {
     let size = crate::par::chunk_len(out.len(), 16 * compile::BLOCK).next_multiple_of(compile::BLOCK);
+    // The registers of the chunks computed, for the next ones: as many sets as chunks are computed at once.
+    let spare = std::sync::Mutex::new(Vec::new());
+    let sets = || spare.lock().expect("no panic while holding the lock");
     crate::par::chunks_mut_coarse(out, size, |c, part| {
-        let mut regs = program.registers();
+        let held = sets().pop();
+        let mut regs = held.unwrap_or_else(|| program.registers());
         for (k, block) in part.chunks_mut(compile::BLOCK).enumerate() {
             program.run_block(inputs, c * size + k * compile::BLOCK, &mut regs, block, conv);
         }
+        sets().push(regs);
     });
 }
 

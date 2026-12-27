@@ -43,16 +43,16 @@ use std::collections::HashMap;
 pub(crate) const BLOCK: usize = 4096;
 
 /// The most nodes of an expression that is compiled. It bounds the recursion of the compiler, which
-/// runs on the caller's stack, and the registers of a program (a block of values per instruction
-/// and thread).
+/// runs on the caller's stack, and the registers of a program (at most a block of values per
+/// instruction and thread).
 const MAX_NODES: usize = 256;
 
-/// The most instructions of a compiled program, nodata masks included: each instruction has a
+/// The most instructions of a compiled program, nodata masks included: each instruction writes a
 /// register of up to [`BLOCK`] values per thread, so this bounds a program's memory (at most
-/// 32 MiB a thread, as 64-bit values) whatever the number of inputs.
+/// 32 MiB a thread, as 64-bit values, were none to share its register) whatever the number of inputs.
 const MAX_INSTRUCTIONS: usize = 4 * MAX_NODES;
 
-/// A register: the index of the instruction that writes it.
+/// A result: the index of the instruction that computes it. [`Program::slots`] gives its register.
 type Reg = usize;
 
 /// A value of a data type (`float16` in an `f32`).
@@ -275,6 +275,23 @@ enum Instr {
     Test(Test, Reg),
 }
 
+impl Instr {
+    /// The results it takes.
+    fn takes(&self) -> impl Iterator<Item = Reg> {
+        let of = |o: Opd| match o {
+            Opd::R(r) => Some(r),
+            Opd::S(_) => None,
+        };
+        let taken = match *self {
+            Instr::Load(_) | Instr::Fill(_) => [None; 3],
+            Instr::Cast(r) | Instr::Un(_, r) | Instr::Test(_, r) => [Some(r), None, None],
+            Instr::Bin(_, a, b) | Instr::Cmp(_, _, a, b) => [of(a), of(b), None],
+            Instr::Select(c, a, b) => [of(c), of(a), of(b)],
+        };
+        taken.into_iter().flatten()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Node {
     instr: Instr,
@@ -287,6 +304,11 @@ struct Node {
 pub(crate) struct Program {
     nodes: Vec<Node>,
     out: Reg,
+    /// The register of each node's result: one of its type that holds no result still to be read, so that a
+    /// long expression needs a few of them, which stay in cache.
+    slots: Vec<usize>,
+    /// The type of each register.
+    registers: Vec<DType>,
 }
 
 /// An input of [`compile`].
@@ -1012,7 +1034,38 @@ pub(crate) fn compile(expr: &Expr, inputs: &[Input], out_nodata: Option<&Val>) -
         return None;
     }
     let (_, out) = Builder::reg_of(&result)?;
-    Some(Program { nodes: b.nodes, out })
+    let (slots, registers) = share_registers(&b.nodes, out);
+    Some(Program { nodes: b.nodes, out, slots, registers })
+}
+
+/// The register of each node's result, and the type of each register. That of a result is free for others
+/// after the last node that takes it, which itself writes another; that of `out` is never.
+fn share_registers(nodes: &[Node], out: Reg) -> (Vec<usize>, Vec<DType>) {
+    let mut last: Vec<usize> = (0..nodes.len()).collect();
+    for (i, node) in nodes.iter().enumerate() {
+        node.instr.takes().for_each(|r| last[r] = i);
+    }
+    last[out] = nodes.len();
+    let (mut slots, mut registers) = (Vec::with_capacity(nodes.len()), Vec::new());
+    let mut free: Vec<usize> = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        // The one freed last, whose values are the likeliest to be in cache.
+        let slot = match free.iter().rposition(|s| registers[*s] == node.dt) {
+            Some(k) => free.remove(k),
+            None => {
+                registers.push(node.dt);
+                registers.len() - 1
+            }
+        };
+        slots.push(slot);
+        for r in node.instr.takes().chain([i]) {
+            // An operand can be taken twice (`A * A`).
+            if last[r] == i && !free.contains(&slots[r]) {
+                free.push(slots[r]);
+            }
+        }
+    }
+    (slots, registers)
 }
 
 /// The pixels of an input band.
@@ -1744,7 +1797,21 @@ fn write_out<T: Native, O: OutNative>(v: &[T], dt: DType, out: &mut [O], conv: &
     }
 }
 
-fn src<'a, T: Native>(regs: &'a [Buf], o: Opd, n: usize) -> Src<'a, T> {
+/// The results of a program's nodes, each in its register.
+struct Results<'a> {
+    registers: &'a [Buf],
+    slots: &'a [usize],
+}
+
+impl std::ops::Index<Reg> for Results<'_> {
+    type Output = Buf;
+
+    fn index(&self, r: Reg) -> &Buf {
+        &self.registers[self.slots[r]]
+    }
+}
+
+fn src<'a, T: Native>(regs: &'a Results, o: Opd, n: usize) -> Src<'a, T> {
     match o {
         Opd::R(r) => Src::S(&T::get(&regs[r])[..n]),
         Opd::S(s) => Src::C(T::of(s)),
@@ -1761,7 +1828,7 @@ fn dst<T: Native>(b: &mut Buf, n: usize) -> &mut [T] {
 impl Program {
     /// The registers of a worker.
     pub(crate) fn registers(&self) -> Vec<Buf> {
-        self.nodes.iter().map(|n| Buf::new(n.dt)).collect()
+        self.registers.iter().map(|dt| Buf::new(*dt)).collect()
     }
 
     /// Computes the `out.len()` pixels from `start` (at most [`BLOCK`]) and writes them, converted
@@ -1776,15 +1843,15 @@ impl Program {
     ) {
         let n = out.len();
         for (i, node) in self.nodes.iter().enumerate() {
-            let mut buf = std::mem::take(&mut regs[i]);
-            self.exec(node, inputs, start, n, regs, &mut buf);
-            regs[i] = buf;
+            let mut buf = std::mem::take(&mut regs[self.slots[i]]);
+            self.exec(node, inputs, start, n, &Results { registers: regs, slots: &self.slots }, &mut buf);
+            regs[self.slots[i]] = buf;
         }
         let dt = self.nodes[self.out].dt;
-        with_native!(dt, T => write_out::<T, O>(&T::get(&regs[self.out])[..n], dt, out, conv))
+        with_native!(dt, T => write_out::<T, O>(&T::get(&regs[self.slots[self.out]])[..n], dt, out, conv))
     }
 
-    fn exec(&self, node: &Node, inputs: &[Slice], start: usize, n: usize, regs: &[Buf], buf: &mut Buf) {
+    fn exec(&self, node: &Node, inputs: &[Slice], start: usize, n: usize, regs: &Results, buf: &mut Buf) {
         let dt = node.dt;
         match node.instr {
             Instr::Load(i) => {

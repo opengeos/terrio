@@ -640,6 +640,31 @@ fn common_subexpressions_are_shared() {
     }
 }
 
+/// The steps of an expression share registers: a sum of any number of terms takes as many, and none is
+/// written while its result is still to be read.
+#[test]
+fn steps_share_registers() {
+    use super::super::expr::Expr;
+    let inputs = [super::Input { name: "A".into(), dt: super::DType::F32, nodata: Some(-9999.0) }];
+    let nodata = super::Val::Float(255.0);
+    let program = |terms: usize| {
+        let sum: Vec<String> = (0..terms).map(|i| format!("(A>{i})*1")).collect();
+        super::compile(&Expr::parse(&sum.join("+")).unwrap(), &inputs, Some(&nodata)).unwrap()
+    };
+    let (few, many) = (program(3), program(40));
+    assert!(many.nodes.len() > 100);
+    assert_eq!(few.registers.len(), many.registers.len());
+    assert!(many.registers.len() <= 10, "{:?}", many.registers);
+    // The node whose result each register holds.
+    let mut held = vec![None; many.registers.len()];
+    for (i, node) in many.nodes.iter().enumerate() {
+        assert!(node.instr.takes().all(|r| held[many.slots[r]] == Some(r) && many.slots[r] != many.slots[i]), "{i}: {node:?}");
+        assert_eq!(many.registers[many.slots[i]], node.dt);
+        held[many.slots[i]] = Some(i);
+    }
+    assert_eq!(held[many.slots[many.out]], Some(many.out));
+}
+
 /// Rasters of several parallel parts, and one whose last chunk has one pixel (evaluated by the
 /// interpreter, where an array of one pixel is a number).
 #[test]
