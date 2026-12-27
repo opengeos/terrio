@@ -180,5 +180,6 @@ fn a_mosaic_of_fields_opens_from_its_vrt() {
         let text = std::fs::read_to_string(&out).unwrap();
         assert_eq!(text.contains("relativeToVRT=\"1\""), relative, "{text}");
         assert_eq!(values(out.to_str().unwrap()), ds.raster.data.to_f64_vec());
+        assert_eq!(vrt.materialize(vrt_dir).unwrap().raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
     }
 }

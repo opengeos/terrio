@@ -12,8 +12,9 @@ use crate::cancel::Cancellation;
 use crate::raster::RasterData;
 use tiff::decoder::DecodingResult;
 
-/// The most chunks one read may touch. A file holds at most 65,535 of them, so that most of a grid
-/// with more was never written, and each takes some 100 bytes to keep track of.
+/// The most chunk grid positions one read may span, written or not. An HDF4 file holds at most
+/// 65,535 written chunks and each spanned position takes roughly 100 bytes to track, so this
+/// bounds allocation at the cost of rejecting sparse windows over more than 1,048,576 positions.
 const MAX_CHUNKS: usize = 1 << 20;
 /// The most bytes of per-axis chunk-part lists one read may allocate.
 const MAX_PART_LIST_BYTES: usize = 64 << 20;
