@@ -5796,7 +5796,8 @@ fn a_file_warped_in_its_own_type_has_the_same_values() {
     }
 }
 
-/// The same for 64-bit integers, some past the ones `f64` holds exactly. Their values still pass
+/// The same for 64-bit integers, some past the ones `f64` holds exactly, on a slanted affine grid
+/// without a projection so hashes do not depend on platform trig rounding. Their values still pass
 /// through `f64` (see `Sink::keeps_source_values`): the hashes hold what it rounds them to.
 #[test]
 fn a_file_of_64_bit_integers_has_the_same_values() {
@@ -5834,8 +5835,8 @@ fn a_file_of_64_bit_integers_has_the_same_values() {
             crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
             for resampling in [Nearest, Bilinear] {
                 let options = WarpOptions {
-                    dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
-                    resolution: Some((0.0004, 0.0004)),
+                    dst_transform: Some([500_007.5, 37.5, 3.75, 4_649_992.5, -3.75, -37.5]),
+                    size: Some((192, 160)),
                     resampling,
                     kernel_version: KernelVersion::Gdal313,
                     ..Default::default()
@@ -5846,14 +5847,14 @@ fn a_file_of_64_bit_integers_has_the_same_values() {
         }
     }
     let expected = [
-        (I64, false, Nearest, 0x08196db58ae45088),
-        (I64, false, Bilinear, 0x365662e842309582),
-        (I64, true, Nearest, 0xa4068e629a8b5c86),
-        (I64, true, Bilinear, 0x336d1aa105677865),
-        (U64, false, Nearest, 0x4d861596a0799abf),
-        (U64, false, Bilinear, 0x89d14c44b7ace405),
-        (U64, true, Nearest, 0x8ac4848724e09f6c),
-        (U64, true, Bilinear, 0xe5fff2b8880331bd),
+        (I64, false, Nearest, 0x589082de7fd23576),
+        (I64, false, Bilinear, 0xe60a281480e3facb),
+        (I64, true, Nearest, 0xb296118ed978f03b),
+        (I64, true, Bilinear, 0x237309809f75fd52),
+        (U64, false, Nearest, 0xe1c2af79fb4c2a3d),
+        (U64, false, Bilinear, 0xcf803b774892cd8b),
+        (U64, true, Nearest, 0xdcab49fc7693207d),
+        (U64, true, Bilinear, 0xeb883eef4e987ef6),
     ];
     assert_eq!(got, expected);
 }
