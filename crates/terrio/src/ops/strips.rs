@@ -144,6 +144,8 @@ pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
     });
     let Ok(out) = out else { return false };
     inputs.iter().any(|p| {
+        // The file that a subdataset is in.
+        let p = super::vrt::subdataset_parts(p).ok().flatten().map_or(p.as_str(), |(_, file, _)| file);
         super::same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p)))
     })
 }
@@ -876,6 +878,21 @@ mod tests {
     use crate::crs::SpatialRef;
     use crate::ops::{Grid, raster_header};
     use crate::raster::DataType;
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_over_the_file_of_a_subdataset_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(at("a.hdf"), "a").unwrap();
+        std::fs::hard_link(at("a.hdf"), at("link.hdf")).unwrap();
+        std::fs::write(at("b.hdf"), "b").unwrap();
+        let inputs = [format!(r#"HDF4_SDS:UNKNOWN:"{}":0"#, at("a.hdf"))];
+        assert!(overwrites(&at("a.hdf"), &inputs) && overwrites(&at("link.hdf"), &inputs));
+        assert!(!overwrites(&at("b.hdf"), &inputs) && !overwrites(&at("new.hdf"), &inputs));
+        let netcdf = [format!(r#"NETCDF:"{}":var"#, at("a.hdf"))];
+        assert!(overwrites(&at("a.hdf"), &netcdf) && overwrites(&at("link.hdf"), &netcdf));
+    }
 
     /// The strip readers see the caller's configuration scopes, as a read on the caller's thread
     /// would (a VRT opening its sources as it reads them takes its HTTP headers from them).

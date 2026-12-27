@@ -520,29 +520,51 @@ fn repeated_special_metadata_and_chunk_part_lists_are_bounded() {
     use super::array::Array;
     use super::element::{Directory, Meta};
 
-    // Reading a 1-by-16,777,217 sparse chunked array with [1, 1] chunks must fail before allocating
-    // its Part list. Build a minimal chunked special-element record (kind 5) and resolve it.
+    // Reading a sparse chunked array with [1, 1] chunks succeeds up to MAX_CHUNKS
+    // grid positions and fails with TooLarge past that boundary before allocating its Part list.
+    const LIMIT: usize = super::array::MAX_CHUNKS;
+    let total_len = (LIMIT + 1) as u32;
     let mut special = vec![0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    special.extend(16_777_217_u32.to_be_bytes());
+    special.extend(total_len.to_be_bytes());
     special.extend(1_u32.to_be_bytes());
     special.extend([0, 0, 0, 1, 0x07, 0xaa, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
-    for (len, chunk) in [(1_u32, 1_u32), (16_777_217_u32, 1_u32)] {
+    for (len, chunk) in [(1_u32, 1_u32), (total_len, 1_u32)] {
         special.extend([1_u32, len, chunk].iter().flat_map(|n| n.to_be_bytes()));
     }
     special.extend([0, 0, 0, 0]);
-    let mut chunk_file = vec![0x0e_u8, 3, 0x13, 1, 0, 1, 0, 0, 0, 0];
-    let at = (chunk_file.len() + 12) as u32;
-    chunk_file.extend((0x4000_u16 | 702).to_be_bytes());
-    chunk_file.extend(1_u16.to_be_bytes());
-    chunk_file.extend(at.to_be_bytes());
-    chunk_file.extend((special.len() as u32).to_be_bytes());
+    // A 0-record chunk-table Vdata (origin: 8B, tag: 2B, ref: 2B) so a read at LIMIT succeeds.
+    let mut vdata = Vec::new();
+    vdata.extend(0_u16.to_be_bytes());
+    vdata.extend(0_u32.to_be_bytes());
+    vdata.extend(12_u16.to_be_bytes());
+    vdata.extend(3_u16.to_be_bytes());
+    for v in [24_u16, 23, 23, 8, 2, 2, 0, 8, 10, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0] {
+        vdata.extend(v.to_be_bytes());
+    }
+    let mut chunk_file = vec![0x0e_u8, 3, 0x13, 1, 0, 3, 0, 0, 0, 0];
+    let special_at = (chunk_file.len() + 36) as u32;
+    let vdata_at = special_at + special.len() as u32;
+    let bytes_at = vdata_at + vdata.len() as u32;
+    for (tag, reference, at, len) in
+        [(0x4000_u16 | 702, 1_u16, special_at, special.len() as u32), (1962, 1, vdata_at, vdata.len() as u32), (1963, 1, bytes_at, 0)]
+    {
+        chunk_file.extend(tag.to_be_bytes());
+        chunk_file.extend(reference.to_be_bytes());
+        chunk_file.extend(at.to_be_bytes());
+        chunk_file.extend(len.to_be_bytes());
+    }
     chunk_file.extend(&special);
+    chunk_file.extend(&vdata);
     let meta = Meta::in_blocks(&chunk_file);
     let dir = Directory::read(&meta).unwrap();
     let body = dir.resolve(&meta, (702, 1)).unwrap();
-    let array = Array { body, shape: vec![1, 16_777_217], size: 1, big: true, fill: vec![0], turned: false, grows: false };
-    let wanted = Wanted { start: &[0, 0], count: &[1, 16_777_217], to: &[16_777_217, 1] };
-    assert!(matches!(array.read::<u8>(&dir, &chunk_file, &wanted, None, None), Err(Error::TooLarge(_))));
+    let array = Array { body, shape: vec![1, LIMIT + 1], size: 1, big: true, fill: vec![0], turned: false, grows: false };
+    let over = Wanted { start: &[0, 0], count: &[1, LIMIT + 1], to: &[LIMIT + 1, 1] };
+    assert!(matches!(array.read::<u8>(&dir, &chunk_file, &over, None, None), Err(Error::TooLarge(_))));
+    let at_limit = Wanted { start: &[0, 0], count: &[1, LIMIT], to: &[LIMIT, 1] };
+    let values = array.read::<u8>(&dir, &chunk_file, &at_limit, None, None).unwrap();
+    assert_eq!(values.len(), LIMIT);
+    assert!(values.iter().all(|&v| v == 0));
 
     // Repeated loads of a special linked metadata body (even with table=0) are charged cumulatively.
     let linked_head: Vec<u8> =

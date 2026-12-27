@@ -347,3 +347,22 @@ def test_a_virtual_mosaic_refuses_a_hard_link_of_a_source(tmp_path, kinds):
     with pytest.raises(terrio.TerrioError, match="cannot overwrite one of its sources"):
         terrio.mosaic([str(first), *paths[1:]], str(link))
     assert first.read_bytes() == before
+
+
+def test_a_virtual_mosaic_refuses_to_overwrite_an_hdf4_subdataset_source(tmp_path):
+    from pathlib import Path
+    from shutil import copyfile
+
+    fixture = Path(__file__).resolve().parents[2] / "crates/terrio/tests/data/hdf4/grids.hdf"
+    hdf = tmp_path / "grids.hdf"
+    copyfile(fixture, hdf)
+    link = tmp_path / "link.vrt"
+    os.link(hdf, link)
+    before = hdf.read_bytes()
+    subdataset = f'HDF4_EOS:EOS_GRID:"{hdf}":"MOD Grid":yx'
+    with pytest.raises(terrio.TerrioError, match="cannot overwrite one of its sources"):
+        terrio.mosaic([subdataset], str(hdf), format="VRT")
+    assert hdf.read_bytes() == before
+    with pytest.raises(terrio.TerrioError, match="cannot overwrite one of its sources"):
+        terrio.mosaic([subdataset], str(link))
+    assert hdf.read_bytes() == before

@@ -740,6 +740,15 @@ Product-specific georeferencing is read as GDAL's HDF5 driver reads it:
 - ODIM radar composites (DWD's, for instance): the PROJ definition of `where/projdef` and the
   geotransform of its projected corners.
 
+Compound datasets of a real and an imaginary member of the same type (`r`/`i`, as h5py and
+NISAR write them) are complex datasets: GDAL's `CInt16`, `CInt32`, `CFloat32` (from 16- and
+32-bit floats) and `CFloat64` bands, described `complex, 32-bit floating-point`. terrio holds
+each complex band as two bands, its real parts then its imaginary parts (`RasterDataset::complex`),
+reports the complex type and GDAL's band count in `terrio info` (statistics of the real parts, as
+GDAL computes them), and writes complex GeoTIFFs (`SampleFormat` 5 and 6) that GDAL reads as
+`CInt16`... `CFloat64`. Python's `read()` returns complex arrays. Other formats write the parts as
+bands. Groups that contain themselves (hard links to an ancestor) are walked once.
+
 HDF4 files, such as the land products of MODIS (HDF-EOS2), are found by their first bytes, whatever
 their name (`.hdf` names HDF5 and HEC-RAS files too), and read as GDAL's HDF4 driver reads them: the
 fields of a file's grids and swaths are subdatasets named `HDF4_EOS:EOS_GRID:"file.hdf":grid:field`
@@ -754,9 +763,10 @@ of 10000 their files say), and the metadata includes the granule's (`CoreMetadat
 in memory, or a remote file by range requests, which GDAL's driver does not do (unnamed HTTP or S3
 URLs without a `.hdf` suffix are not probed by the range opener and may fall back to downloading and
 decoding the file whole; pass an explicit subdataset name to use range reads). Values are read
-uncompressed or compressed with deflate, szip, skipping Huffman, n-bit or run lengths; not from JPEG
-images or from files beside the one opened, and tables (`Vdata`) are not read as vector layers.
-Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
+uncompressed or compressed with deflate, szip, skipping Huffman, n-bit, run lengths or, in images,
+IMCOMP; not from JPEG images or from files beside the one opened, and tables (`Vdata`) are not read
+as vector layers. Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell
+against GDAL 3.13.4.
 
 A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
 link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a
@@ -775,15 +785,6 @@ terrio differs from GDAL's reading of HDF4 where that is wrong:
   minutes and seconds, as the format has them, not radians;
 - of a file GDAL wrote with a dataset for each band, each has its own band's nodata and description;
 - little-endian numbers are read, and the colours of images stored line by line or colour by colour.
-
-Compound datasets of a real and an imaginary member of the same type (`r`/`i`, as h5py and
-NISAR write them) are complex datasets: GDAL's `CInt16`, `CInt32`, `CFloat32` (from 16- and
-32-bit floats) and `CFloat64` bands, described `complex, 32-bit floating-point`. terrio holds
-each complex band as two bands, its real parts then its imaginary parts (`RasterDataset::complex`),
-reports the complex type and GDAL's band count in `terrio info` (statistics of the real parts, as
-GDAL computes them), and writes complex GeoTIFFs (`SampleFormat` 5 and 6) that GDAL reads as
-`CInt16`... `CFloat64`. Python's `read()` returns complex arrays. Other formats write the parts as
-bands. Groups that contain themselves (hard links to an ancestor) are walked once.
 
 GeoPackage rasters are written as GDAL writes them: Byte rasters (1 to 4 bands) as PNG tiles, or
 JPEG with `--compress JPEG`; one-band Int16, UInt16 and Float32 rasters as gridded coverages

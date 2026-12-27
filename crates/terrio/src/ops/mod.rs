@@ -302,6 +302,13 @@ pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>)
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
+/// Whether writing `output` would overwrite any of `inputs` (the same file, a symlink or hard
+/// link to it, or a path inside a directory input). Subdataset names (`HDF4_*`, `NETCDF`, `HDF5`,
+/// `ZARR`, `GPKG`) are resolved to their containing file.
+pub fn overwrites(output: &str, inputs: &[String]) -> bool {
+    strips::overwrites(output, inputs)
+}
+
 /// Parses a GDAL data type name (`Byte`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`,
 /// `Int64`, `Float32`, `Float64`), also accepting terrio's names (`uint8`, `f32`...).
 pub fn parse_data_type(s: &str) -> Result<DataType> {

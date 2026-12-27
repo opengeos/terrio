@@ -356,11 +356,7 @@ impl VrtDataset {
                 v[bi * n..(bi + 1) * n].iter_mut().for_each(|x| *x = fill as _);
             });
             for src in &band.sources {
-                let path = if src.relative_to_vrt || Path::new(&src.filename).is_relative() {
-                    base.join(&src.filename)
-                } else {
-                    PathBuf::from(&src.filename)
-                };
+                let path = resolve_materialize_path(base, &src.filename, src.relative_to_vrt);
                 if !cache.contains_key(&path) {
                     let ds = crate::open_raster(&path.to_string_lossy())?;
                     cached_bytes = ds
@@ -455,6 +451,20 @@ impl VrtDataset {
 /// Whether a source reference is remote or uses a GDAL VSI prefix rather than a plain local path.
 pub(super) fn is_non_local_reference(path: &str) -> bool {
     (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
+}
+
+/// Resolves a VRT source filename for [`VrtDataset::materialize`], keeping subdataset wrappers
+/// around the resolved underlying file path.
+fn resolve_materialize_path(base: &Path, filename: &str, relative_to_vrt: bool) -> PathBuf {
+    if let Ok(Some((prefix, file, suffix))) = subdataset_parts(filename) {
+        let resolved = resolve_materialize_path(base, file, relative_to_vrt);
+        return PathBuf::from(format!("{prefix}\"{}\"{suffix}", resolved.to_string_lossy()));
+    }
+    if !is_non_local_reference(filename) && (relative_to_vrt || Path::new(filename).is_relative()) {
+        base.join(filename)
+    } else {
+        PathBuf::from(filename)
+    }
 }
 
 /// Whether XML 1.0 allows a character: not a control character below 0x20 except tab, LF and CR,
@@ -3107,5 +3117,25 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} reads differ:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn resolve_materialize_path_handles_subdatasets_and_non_local_sources() {
+        let base = std::env::temp_dir();
+        let abs = base.join("grids.hdf");
+        let joined = base.join("sub/data.nc");
+        assert_eq!(
+            resolve_materialize_path(&base, r#"NETCDF:"sub/data.nc":band"#, true),
+            PathBuf::from(format!(r#"NETCDF:"{}":band"#, joined.to_string_lossy())),
+        );
+        assert_eq!(
+            resolve_materialize_path(&base, &format!(r#"HDF4_EOS:EOS_GRID:"{}":grid:field"#, abs.to_string_lossy()), false),
+            PathBuf::from(format!(r#"HDF4_EOS:EOS_GRID:"{}":grid:field"#, abs.to_string_lossy())),
+        );
+        assert_eq!(resolve_materialize_path(&base, "https://example.com/a.tif", true), PathBuf::from("https://example.com/a.tif"),);
+        assert_eq!(
+            resolve_materialize_path(&base, "/vsicurl/https://example.com/a.tif", false),
+            PathBuf::from("/vsicurl/https://example.com/a.tif"),
+        );
     }
 }

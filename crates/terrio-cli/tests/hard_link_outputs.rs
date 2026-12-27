@@ -72,3 +72,22 @@ fn hard_link_outputs_are_refused_where_they_would_destroy_the_source() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn hdf4_subdataset_vrt_mosaic_refuses_to_overwrite_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../terrio/tests/data/hdf4/grids.hdf");
+    let hdf = d.join("grids.hdf");
+    let link = d.join("link.vrt");
+    std::fs::copy(&fixture, &hdf).unwrap();
+    std::fs::hard_link(&hdf, &link).unwrap();
+    let before = std::fs::read(&hdf).unwrap();
+    let subdataset = format!(r#"HDF4_EOS:EOS_GRID:"{}":"MOD Grid":yx"#, hdf.display());
+    for args in [vec!["mosaic", "-f", "VRT", &subdataset, "grids.hdf"], vec!["mosaic", &subdataset, "link.vrt"]] {
+        let (ok, stderr) = run(&args, d);
+        assert!(!ok, "expected refusal for {args:?}");
+        assert!(stderr.contains("a virtual mosaic cannot overwrite one of its sources"), "{stderr}");
+        assert_eq!(std::fs::read(&hdf).unwrap(), before, "source was overwritten for {args:?}");
+    }
+}
