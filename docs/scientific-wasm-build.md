@@ -92,7 +92,7 @@ point clouds, Zarr, GRIB and HEC-RAS are not enabled by this recipe. Always insp
 methods whose implementations return feature-disabled errors. Numeric reads,
 metadata and excluded-format error messages require tests against the real WASM;
 packaging tests do not establish decoder conformance. HDF5 support does not imply
-every HDF5 datatype/filter or HDF4 support.
+every HDF5 datatype/filter; HDF4 is a feature of its own, `hdf4`.
 
 ## Measurement and final validation handoff
 

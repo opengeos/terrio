@@ -658,10 +658,11 @@ impl Cache {
         handle: u64,
         ifd: usize,
         chunk: u32,
-        value: CachedChunk,
+        value: impl Into<Arc<CachedChunk>>,
         most: u64,
         evicted: &mut Vec<Arc<CachedChunk>>,
     ) {
+        let value = value.into();
         let Some(max) = self.max else { return };
         let cost = value.cost();
         if cost > max.min(most) {
@@ -679,8 +680,7 @@ impl Cache {
             self.remove(handle, old_ifd, old_chunk, evicted);
         }
         self.shrink(max - cost, evicted);
-        let id =
-            self.alloc_node(Node { handle, ifd, chunk, entry: Arc::new(value), cost, prev: NONE, next: NONE, h_prev: NONE, h_next: NONE });
+        let id = self.alloc_node(Node { handle, ifd, chunk, entry: value, cost, prev: NONE, next: NONE, h_prev: NONE, h_next: NONE });
         self.bytes += cost;
         Self::push_front_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
         let held = self.handles.entry(handle).or_default();
@@ -823,6 +823,20 @@ pub(crate) fn insert(handle: u64, ifd: usize, chunk: u32, samples: DecodingResul
         cache().insert_within_evicting(handle, ifd, chunk, CachedChunk::new(samples, dims), u64::MAX, &mut evicted);
     }
     drop(evicted);
+}
+
+/// [`insert`], giving the chunk back too, for its reader to use without looking it up: it may be
+/// too large to be kept.
+#[cfg(feature = "hdf4")]
+pub(crate) fn insert_kept(handle: u64, ifd: usize, chunk: u32, samples: DecodingResult, dims: (usize, usize)) -> Arc<CachedChunk> {
+    let value = Arc::new(CachedChunk::new(samples, dims));
+    // Reads the environment, if it was not yet, outside the lock.
+    if max_bytes() > 0 {
+        let mut evicted = Vec::new();
+        cache().insert_within_evicting(handle, ifd, chunk, Arc::clone(&value), u64::MAX, &mut evicted);
+        drop(evicted);
+    }
+    value
 }
 
 /// Caches a batch of decoded chunks for one handle and IFD under a single lock, dropping any

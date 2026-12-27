@@ -379,6 +379,18 @@ enum Inner {
 /// A raster read by window, at full resolution or from an overview, by a driver other than the
 /// GeoTIFF one (STAC mosaics, Zarr pyramids).
 pub(crate) trait WindowSource: Send + Sync {
+    /// Whether a window read gives exactly the window of the whole raster's samples
+    /// ([`LazyRaster::windows_are_whole_slices`]).
+    fn windows_are_whole_slices(&self) -> bool {
+        false
+    }
+
+    /// Whether a block that a window takes a part of is kept for the next windows, so that reading
+    /// a raster by windows shorter than its blocks decodes few of them again.
+    fn keeps_blocks(&self) -> bool {
+        false
+    }
+
     /// Whether the source explicitly supplies an affine transform, when known.
     fn geotransform_present(&self) -> Option<bool> {
         None
@@ -1770,10 +1782,18 @@ impl LazyRaster {
     }
 
     /// Whether a window read gives exactly the window of the whole raster's samples: a GeoTIFF's,
-    /// or one in memory. Other drivers may compute each window on its own (a VRT that resamples
+    /// one in memory, or a driver's that says so. Other drivers may compute each window on its own (a VRT that resamples
     /// pads each window by a fixed margin, as GDAL does), so a window can differ from the whole.
     pub(crate) fn windows_are_whole_slices(&self) -> bool {
-        matches!(self.inner, Inner::Tiff(_) | Inner::Memory(_))
+        match &self.inner {
+            Inner::Tiff(_) | Inner::Memory(_) => true,
+            Inner::Source(_, source) => source.windows_are_whole_slices(),
+        }
+    }
+
+    /// Whether it keeps the blocks it decodes for a part of ([`WindowSource::keeps_blocks`]).
+    pub(crate) fn keeps_blocks(&self) -> bool {
+        matches!(&self.inner, Inner::Source(_, source) if source.keeps_blocks())
     }
 
     /// Whether the pixels are read on demand (a GeoTIFF), rather than already in memory.

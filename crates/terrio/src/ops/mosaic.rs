@@ -441,7 +441,7 @@ pub fn output_survives_a_failed_mosaic(path: &str) -> bool {
 /// source rows each strip uses, each pixel computed as the whole mosaic computes it. Strips are
 /// sized by the output, so a source reduced by a factor `r` is read about `r * r` times as many
 /// values per strip as the strip holds. Resampled sources are streamed only when they are all
-/// GeoTIFFs, whose windows are slices of the whole read; another source (a VRT that resamples
+/// GeoTIFFs or HDF4 datasets, whose windows are slices of the whole read; another source (a VRT that resamples
 /// computes each window on its own) makes them all read whole. Otherwise (when `path` is one of the
 /// sources, or for a resampled mosaic whose output a failed strip write would empty; see
 /// [`output_survives_a_failed_mosaic`]) the sources are read whole.
@@ -469,7 +469,9 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
     if plan.is_none() && !whole && lazy.iter().all(|l| l.windows_are_whole_slices()) && output_survives_a_failed_mosaic(path) {
         // Resampled sources: each strip computed as the whole mosaic computes it.
         let vrt = build_vrt(&sources, o, None)?;
-        let rows = super::strips::strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
+        // Smaller ones, whose memory is used again, where that decodes little twice.
+        let strip_rows = if lazy.iter().all(|l| l.keeps_blocks()) { super::strips::small_strip_rows } else { super::strips::strip_rows };
+        let rows = strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
         return resampled_in_strips(&vrt, &sources, &mut lazy, path, options, rows);
     }
     let Some((vrt, copies)) = plan else {
@@ -1015,6 +1017,36 @@ mod tests {
                 resampled_in_strips(&vrt, &srcs, &mut lazy, out.to_str().unwrap(), &Default::default(), strip).unwrap();
                 let back = crate::open_raster(out.to_str().unwrap()).unwrap();
                 assert_eq!(bits(&back), bits(&whole), "{resolution:?} {resampling:?} rows {strip}");
+            }
+        }
+    }
+
+    /// HDF4 grids whose pixels aren't the mosaic's are resampled, whatever the strips they are streamed
+    /// in, to the whole mosaic's values.
+    #[cfg(feature = "hdf4")]
+    #[test]
+    fn hdf4_grids_are_resampled_in_strips() {
+        let grids = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf");
+        let paths = ["yx", "merged a"].map(|field| format!("HDF4_EOS:EOS_GRID:\"{}\":\"MOD Grid\":\"{field}\"", grids.display()));
+        let full: Vec<RasterDataset> = paths.iter().map(|p| crate::open_raster(p).unwrap()).collect();
+        let (x, y) = (full[0].geo_transform()[1], -full[0].geo_transform()[5]);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tif").to_str().unwrap().to_string();
+        for order in [[0, 1], [1, 0]] {
+            let srcs: Vec<MosaicSource> = order.iter().map(|&i| MosaicSource { path: paths[i].clone(), ds: &full[i] }).collect();
+            let paths: Vec<String> = order.iter().map(|&i| paths[i].clone()).collect();
+            for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Average] {
+                let o = MosaicOptions { resampling, resolution: ResolutionStrategy::User(x * 0.7, y * 1.3), ..Default::default() };
+                assert!(copy_plan(&srcs, &o).unwrap().is_none(), "neither has the mosaic's pixel size");
+                let whole = mosaic(&srcs, &o).unwrap();
+                mosaic_to_path(&paths, &o, &out, &Default::default()).unwrap();
+                assert_eq!(bits(&crate::open_raster(&out).unwrap()), bits(&whole), "{order:?} {resampling:?}");
+                let vrt = build_vrt(&srcs, &o, None).unwrap();
+                for strip in [1, 3, 7] {
+                    let mut lazy: Vec<_> = paths.iter().map(|p| crate::open_raster_lazy(p).unwrap()).collect();
+                    resampled_in_strips(&vrt, &srcs, &mut lazy, &out, &Default::default(), strip).unwrap();
+                    assert_eq!(bits(&crate::open_raster(&out).unwrap()), bits(&whole), "{order:?} {resampling:?} rows {strip}");
+                }
             }
         }
     }

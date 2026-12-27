@@ -48,6 +48,19 @@ class ValidationTests(unittest.TestCase):
         b.BuildOverviews("NEAREST", [2])
         self.assertTrue(compare_rasters(a, b))
 
+    def test_only_a_unit_of_the_source_that_gdal_drops_is_known(self):
+        a, b = self.raster(), self.raster()
+        a.GetRasterBand(1).SetUnitType("K")
+        self.assertFalse(getattr(compare_rasters(a, b)[0], "known", False))
+        self.assertTrue(all(d.known for d in compare_rasters(a, b, ["K"])))
+        self.assertEqual(len(compare_rasters(a, b, ["K"])), 1)
+        self.assertFalse(getattr(compare_rasters(b, a, ["K"])[0], "known", False))
+        self.assertFalse(getattr(compare_rasters(a, b, ["m"])[0], "known", False))
+        b.GetRasterBand(1).Fill(8)
+        diffs = compare_rasters(a, b, ["K"])
+        self.assertTrue(diffs)
+        self.assertTrue(any(not getattr(d, "known", False) for d in diffs))
+
     def test_complex_raster_mismatch_with_nan_is_reported(self):
         a, b = (gdal.GetDriverByName("MEM").Create("", 2, 1, 1, gdal.GDT_CFloat64) for _ in range(2))
         for ds in (a, b):
@@ -57,6 +70,18 @@ class ValidationTests(unittest.TestCase):
         differences = compare_rasters(a, b)
         self.assertEqual(len(differences), 1)
         self.assertIn("1 differing pixels", differences[0])
+
+    def test_a_file_of_subdatasets_is_checked_by_its_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            dirs = [Path(root) / name for name in ("t", "g")]
+            for d in dirs:
+                d.mkdir()
+            listed = {"SUBDATASET_1_NAME": "HDF4_SDS:UNKNOWN:a:0", "SUBDATASET_1_DESC": "[3x4] v"}
+            (dirs[1] / "stdout.json").write_text(json.dumps({"bands": [], "metadata": {"SUBDATASETS": listed}}))
+            for description, passes in (("[3x4] v", True), ("[3x4] w", False)):
+                t = {"type": "raster", "bands": [], "subdatasets": [{"name": "HDF4_SDS:UNKNOWN:a:0", "description": description}]}
+                (dirs[0] / "stdout.json").write_text(json.dumps(t))
+                self.assertEqual(validate_summary(["terrio", "info", "a.hdf"], [], *dirs) == [], passes)
 
     def test_independent_statistics_and_poisoned_gdal_summary(self):
         with tempfile.TemporaryDirectory() as root:

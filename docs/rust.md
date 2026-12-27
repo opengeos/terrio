@@ -851,6 +851,7 @@ features:
 | `parquet` | on | GeoParquet, the `arrow` module and Arrow streams of vector layers (arrow, parquet). |
 | `remote` | on | URLs, `s3://`, `gs://` and `az://` objects, range reads of remote COGs, COPC, PMTiles and Zarr, and datum grids from the PROJ CDN (native builds only). |
 | `netcdf-hdf5` | on | NetCDF, HDF5 and HDF-EOS reading, netCDF writing. |
+| `hdf4` | on | HDF4 and HDF-EOS2 reading (MODIS products), without dependencies. |
 | `sqlite` | on | GeoPackage (vector and raster tiles) and SQLite/SpatiaLite. |
 | `tiles` | on | MBTiles, PMTiles and MVT, raster and vector (the `tiles` module's archives; needs `sqlite`). |
 | `avif` | on | AVIF tiles of tile archives (needs `tiles`). |

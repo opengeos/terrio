@@ -26,13 +26,16 @@ pub(crate) mod grib;
 mod gsbg;
 pub(crate) mod gtiff_update;
 pub(crate) mod gtiff_write;
+#[cfg(feature = "hdf4")]
+pub(crate) mod hdf4;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod hdf5;
 #[cfg(all(feature = "netcdf-hdf5", any(unix, windows)))]
 mod hdf5_contiguous;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod hdf5_write;
-#[cfg(feature = "netcdf-hdf5")]
+#[cfg(any(feature = "netcdf-hdf5", feature = "hdf4"))]
+#[cfg_attr(not(all(feature = "netcdf-hdf5", feature = "hdf4")), allow(dead_code))]
 pub(crate) mod hdfeos;
 #[cfg(feature = "hecras")]
 pub mod hecras;
@@ -109,6 +112,10 @@ fn read_own(path: &str) -> Option<Result<RasterDataset>> {
     #[cfg(feature = "netcdf-hdf5")]
     if by_extension.is_none() && netcdf::is_netcdf(p) {
         return Some(check_recognised(RasterDriver::NetCDF, path).and_then(|()| netcdf::read(p, None)));
+    }
+    #[cfg(feature = "hdf4")]
+    if by_extension.is_none() && hdf4::is_hdf4(p) {
+        return Some(check_recognised(RasterDriver::HDF4, path).and_then(|()| hdf4::read(p, path)));
     }
     #[cfg(feature = "grib")]
     if by_extension.is_none() && grib::is_grib(p) {
@@ -205,6 +212,10 @@ pub(crate) fn lone_file_driver(name: &str, head: &[u8], len: u64) -> Option<Rast
             return Some(RasterDriver::NetCDF);
         }
     }
+    #[cfg(feature = "hdf4")]
+    if hdf4::shows_hdf4(head) {
+        return Some(RasterDriver::HDF4);
+    }
     #[cfg(feature = "grib")]
     if grib::is_grib_bytes(head) {
         return Some(RasterDriver::GRIB);
@@ -259,6 +270,10 @@ fn raw_opener(path: &str) -> Option<RawOpener> {
     if by_extension.is_none() && (hdf5::is_hdf5(p) || netcdf::is_netcdf(p)) {
         return None;
     }
+    #[cfg(feature = "hdf4")]
+    if by_extension.is_none() && hdf4::is_hdf4(p) {
+        return None;
+    }
     if gsbg::is_gsbg(p) {
         return Some(gsbg::open_recognised);
     }
@@ -299,7 +314,7 @@ pub(crate) fn open_raw(path: &str) -> Option<Result<common::RawRaster>> {
 
 /// Opens a raster read by window with one of terrio's own drivers (raw layouts such as SRTM tiles
 /// and EHdr, ENVI or SAGA grids, read row by row; ERDAS Imagine by tile and overview; Zarr stores,
-/// local or remote, read chunk by chunk; JPEG 2000 by tile and resolution level; GRIB by message).
+/// local or remote, read chunk by chunk; JPEG 2000 by tile and resolution level; GRIB by message; HDF4 by chunk).
 /// `None` when none of them reads the file so.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
@@ -324,6 +339,10 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     }
     if tiff {
         return None;
+    }
+    #[cfg(feature = "hdf4")]
+    if let Some(result) = hdf4::open_lazy(path) {
+        return Some(result);
     }
     if let Some(result) = png::open_lazy_png(path) {
         return Some(result);
@@ -357,10 +376,47 @@ pub(crate) fn open_in_place(path: &str) -> Option<Result<RasterDataset>> {
     (has_prefix(path, "ZARR:") || has_prefix(path, "ICECHUNK:")).then(|| Err(crate::Error::disabled("zarr")))
 }
 
+/// The parts of a name of a subdataset of an HDF4 file, in quotes or not: up to the file
+/// (`HDF4_EOS:EOS_GRID:`, `HDF4_SDS:UNKNOWN:`), the file, and what picks one of its subdatasets
+/// (`:grid:field`, `:0`).
+pub(crate) fn hdf4_name_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let selectors = match () {
+        () if has_prefix(name, "HDF4_EOS:") => 2,
+        () if has_prefix(name, "HDF4_SDS:") || has_prefix(name, "HDF4_GR:") => 1,
+        () => return None,
+    };
+    // After the driver, a word for what is in the file or made it.
+    let start = name.match_indices(':').nth(1)?.0 + 1;
+    let (prefix, rest) = name.split_at_checked(start)?;
+    if let Some((file, suffix)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        return (!file.is_empty() && suffix.starts_with(':')).then_some((prefix, file, suffix));
+    }
+    // The colons outside of quotes, from the end.
+    let mut quoted = false;
+    let colons: Vec<usize> = rest
+        .bytes()
+        .enumerate()
+        .filter_map(|(at, b)| {
+            quoted ^= b == b'"';
+            (b == b':' && !quoted).then_some(at)
+        })
+        .collect();
+    let (file, suffix) = rest.split_at_checked(*colons.get(colons.len().checked_sub(selectors)?)?)?;
+    (!file.is_empty()).then_some((prefix, file, suffix))
+}
+
 /// Opens a subdataset named as GDAL names them (`NETCDF:"file.nc":variable`,
 /// `NETCDF:"file.nc":/group/variable`, `HDF5:"file.h5"://group/dataset`, `GPKG:file.gpkg:table`).
 /// `None` when the path is not a subdataset name.
 pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
+    #[cfg(feature = "hdf4")]
+    if hdf4::parse_subdataset(path).is_some() {
+        return hdf4::open_lazy(path).map(|raster| raster?.read());
+    }
+    #[cfg(not(any(feature = "hdf4", feature = "gdal")))]
+    if hdf4_name_parts(path).is_some() {
+        return Some(Err(crate::Error::disabled("hdf4")));
+    }
     #[cfg(feature = "netcdf-hdf5")]
     if let Some((file, dataset)) = hdf5::parse_subdataset(path) {
         return Some(crate::vfs::resolve(&file).and_then(|local| {
@@ -838,6 +894,8 @@ mod tests {
         let contents = [
             ("HDF5", at(0, b"\x89HDF\r\n\x1a\n")),
             ("HDF5 after a user block", at(1024, b"\x89HDF\r\n\x1a\n")),
+            #[cfg(feature = "hdf4")]
+            ("HDF4", at(0, hdf4::SIGNATURE)),
             ("netCDF", at(0, b"CDF\x01")),
             ("GRIB", at(0, b"GRIB\0\0\0\x02")),
             ("GRIB after a header", at(100, b"GRIB\0\0\0\x02")),

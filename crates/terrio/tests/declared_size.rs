@@ -612,6 +612,13 @@ fn sample(driver: RasterDriver, dir: &Path, side: usize) -> Option<(String, Vec<
             terrio::write_raster_dataset(&three(), path.to_str().unwrap(), &nc4).unwrap();
             (path.to_str().unwrap().to_string(), none)
         }
+        // terrio writes none.
+        RasterDriver::HDF4 => {
+            let path = dir.join("hdf4/x.hdf");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, hdf4_of(3, side, side)).unwrap();
+            (path.to_str().unwrap().to_string(), none)
+        }
         // Imagine files are written through GDAL, and read by terrio's own reader.
         #[cfg(feature = "gdal")]
         RasterDriver::HFA => (write(dir, "hfa/x.img", &three(), None), none),
@@ -655,6 +662,28 @@ fn sample(driver: RasterDriver, dir: &Path, side: usize) -> Option<(String, Vec<
         }
         _ => return None,
     })
+}
+
+/// An HDF4 file of one scientific dataset of `bands` x `rows` x `cols` bytes, stored as they are.
+fn hdf4_of(bands: usize, rows: usize, cols: usize) -> Vec<u8> {
+    let be32 = |n: usize| (n as u32).to_be_bytes();
+    // Its elements: the type of the numbers (UInt8), the dimensions, the group of the two others,
+    // and the values.
+    let mut dimensions = vec![0, 3];
+    [bands, rows, cols].iter().for_each(|&n| dimensions.extend(be32(n)));
+    dimensions.extend([0, 106, 0, 1].repeat(4));
+    let group = [701_u16, 1, 702, 1].iter().flat_map(|n| n.to_be_bytes()).collect();
+    let values = (0..bands * rows * cols).map(|i| (i % 100) as u8).collect();
+    let elements: [(u16, Vec<u8>); 4] = [(106, vec![1, 21, 8, 1]), (701, dimensions), (720, group), (702, values)];
+    // The magic number, and one block of descriptors with no next one.
+    let mut file = vec![0x0e, 3, 0x13, 1, 0, elements.len() as u8, 0, 0, 0, 0];
+    let mut at = file.len() + 12 * elements.len();
+    for (tag, bytes) in &elements {
+        file.extend(tag.to_be_bytes().into_iter().chain([0, 1]).chain(be32(at)).chain(be32(bytes.len())));
+        at += bytes.len();
+    }
+    elements.iter().for_each(|(_, bytes)| file.extend(bytes));
+    file
 }
 
 /// A VRT of `width` x `height` pixels holding the `cols` x `rows` raster of `bands` bands at

@@ -17,6 +17,7 @@ GDAL's drivers (the formats marked * are written that way): see
 | Zarr | Zarr v2 and v3, GeoZarr (`spatial:`, `proj:`, `multiscales`); Icechunk repositories (read only) | ✓ | ✓ | zarr |
 | netCDF | netCDF classic and netCDF-4 (groups included); writes CDF-1/2/5 and netCDF-4 | ✓ | ✓ | nc, nc4, cdf |
 | HDF5 | HDF5 datasets, as GDAL's HDF5 driver reads them | ✓ | | h5, hdf5, he5 |
+| HDF4 | HDF4 and HDF-EOS2 grids, swaths, datasets and images (MODIS), as GDAL's HDF4 driver reads them | ✓ | | hdf (by content) |
 | GRIB | GRIB editions 1 and 2, as GDAL's GRIB driver reads them | ✓ | ✓ | grb, grb2, grib, grib2 |
 | HFA | ERDAS Imagine (written with the `gdal` feature) | ✓ | ✓* | img |
 | GPKG | GeoPackage tiles and gridded coverages | ✓ | ✓ | gpkg |
@@ -738,6 +739,42 @@ Product-specific georeferencing is read as GDAL's HDF5 driver reads it:
   as GCPs, which terrio does not model), and the I and Q bands of single-look complex products.
 - ODIM radar composites (DWD's, for instance): the PROJ definition of `where/projdef` and the
   geotransform of its projected corners.
+
+HDF4 files, such as the land products of MODIS (HDF-EOS2), are found by their first bytes, whatever
+their name (`.hdf` names HDF5 and HEC-RAS files too), and read as GDAL's HDF4 driver reads them: the
+fields of a file's grids and swaths are subdatasets named `HDF4_EOS:EOS_GRID:"file.hdf":grid:field`
+and `HDF4_EOS:EOS_SWATH:"file.hdf":swath:field`, and in a file without those its scientific datasets
+and raster images are `HDF4_SDS:UNKNOWN:"file.hdf":0` and `HDF4_GR:UNKNOWN:"file.hdf":0`. A file
+with several subdatasets opens as the first supported subdataset and lists them all, reading only
+their descriptions. A grid has the geotransform and CRS of its structure (`StructMetadata.0`), as
+HDF-EOS5 grids do; `_FillValue` is a field's nodata, `scale_factor` and `add_offset` its scale and
+offset, which are reported and not applied (MODIS reflectance and vegetation indices keep the scale
+of 10000 their files say), and the metadata includes the granule's (`CoreMetadata.0`,
+`ArchiveMetadata.0`). A window reads the chunks it covers, several at once, from a local file, bytes
+in memory, or a remote file by range requests, which GDAL's driver does not do (unnamed HTTP or S3
+URLs without a `.hdf` suffix are not probed by the range opener and may fall back to downloading and
+decoding the file whole; pass an explicit subdataset name to use range reads). Values are read
+uncompressed or compressed with deflate, szip, skipping Huffman, n-bit or run lengths; not from JPEG
+images or from files beside the one opened, and tables (`Vdata`) are not read as vector layers.
+Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
+
+A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
+link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a
+MOD13A1 file of 57 MB, 50 ms away, took 1.4 s, and 0.8 s with 64 KiB, where nothing limited the
+bandwidth, but at 100 Mbit/s 1.4 s, and 2.9 s with 64 KiB. `TERRIO_HTTP_BLOCK_SIZE=65536` sets that
+size.
+
+terrio differs from GDAL's reading of HDF4 where that is wrong:
+
+- a `_FillValue` that is text and no number (the `NA` of the quality layers of MOD11 and MYD11) is
+  no nodata, where GDAL takes 0, the best quality, for nodata;
+- a field stored with its columns first keeps its rows and columns, and one of four dimensions has a
+  band for every combination of the other two;
+- longitude and latitude grids are on WGS 84, as in HDF-EOS5, where GDAL gives them a CRS on the
+  Clarke 1866 ellipsoid whatever the file says, and the angles of a projection are packed degrees,
+  minutes and seconds, as the format has them, not radians;
+- of a file GDAL wrote with a dataset for each band, each has its own band's nodata and description;
+- little-endian numbers are read, and the colours of images stored line by line or colour by colour.
 
 Compound datasets of a real and an imaginary member of the same type (`r`/`i`, as h5py and
 NISAR write them) are complex datasets: GDAL's `CInt16`, `CInt32`, `CFloat32` (from 16- and

@@ -116,6 +116,9 @@ fn identify_header(bytes: &[u8], name: &str, length: Option<u64>) -> Option<Iden
             RasterDriver::HDF5
         });
     }
+    if bytes.starts_with(crate::formats::HDF4_SIGNATURE) {
+        return raster(RasterDriver::HDF4);
+    }
     if bytes.starts_with(b"EHFA_HEADER_TAG") {
         return raster(RasterDriver::HFA);
     }

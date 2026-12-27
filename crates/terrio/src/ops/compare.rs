@@ -248,6 +248,9 @@ fn mdi_items(e: &crate::ops::vrt::xml::Element) -> Vec<(String, String)> {
 
 /// The file and subdataset of a GDAL subdataset name: `NETCDF:"file.nc":var`, `HDF5:file.h5://ds`.
 fn split_subdataset(name: &str) -> Option<(&str, &str)> {
+    if let Some((_, file, sub)) = crate::drivers::hdf4_name_parts(name) {
+        return Some((file, sub.strip_prefix(':')?));
+    }
     let (prefix, rest) = name.split_once(':')?;
     if prefix.len() < 2 || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;

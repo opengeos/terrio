@@ -182,7 +182,7 @@
 //! - `parquet`: GeoParquet, the [`arrow`] module and Arrow streams;
 //! - `remote`: URLs, `s3://`, `gs://` and `az://` objects, read whole or by range (the [`http`]
 //!   and [`s3`] modules), and datum grids from the PROJ CDN; native builds only;
-//! - `netcdf-hdf5`: NetCDF, HDF5 and HDF-EOS;
+//! - `netcdf-hdf5`: NetCDF, HDF5 and HDF-EOS; `hdf4`: HDF4 and HDF-EOS2, such as MODIS products;
 //! - `sqlite`: GeoPackage and SQLite/SpatiaLite;
 //! - `tiles`: MBTiles, PMTiles and MVT ([`tiles`]); `avif`: their AVIF tiles;
 //! - `zarr`, `jp2` (JPEG 2000), `grib` (GRIB1 and GRIB2), `flatgeobuf`, `osm` (OpenStreetMap);
@@ -235,6 +235,7 @@
         feature = "remote",
         feature = "avif",
         feature = "netcdf-hdf5",
+        feature = "hdf4",
         feature = "osm",
         feature = "lzma",
         feature = "flatgeobuf",

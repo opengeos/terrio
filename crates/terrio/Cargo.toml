@@ -107,7 +107,7 @@ ndarray = { workspace = true, optional = true }
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]
-default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
+default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "hdf4", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
@@ -125,6 +125,8 @@ ring-fallback = ["remote", "rustls/ring"]
 avif = ["tiles", "dep:rusty_av1d"]
 ## NetCDF, HDF5 and HDF-EOS reading, netCDF writing.
 netcdf-hdf5 = ["dep:netcdf-reader", "dep:hdf5-reader", "dep:rust-hdf5"]
+## HDF4 and HDF-EOS2 reading: MODIS and other EOS products.
+hdf4 = []
 ## HEC-RAS geometry (`.g##.hdf`) and plan (`.p##.hdf`) HDF files as vector layers (read only),
 ## through the ras-commander-fast-hdf engine.
 ## Needs `netcdf-hdf5`: HEC-RAS files stay readable as HDF5 rasters, and in-memory opens find

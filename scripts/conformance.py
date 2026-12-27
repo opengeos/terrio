@@ -10,7 +10,7 @@ details of every case that is not identical.
 Suites:
 
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
-    subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
+    subdatasets       netCDF groups, HDF5 and HDF4 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
     vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
@@ -331,20 +331,21 @@ def suite_summaries(ctx):
 
 
 def suite_subdatasets(ctx):
-    """netCDF groups and HDF5 datasets, subdataset by subdataset, against GDAL."""
+    """netCDF groups, HDF5 and HDF4 datasets, subdataset by subdataset, against GDAL."""
     s = Suite(
         "subdatasets",
-        "NetCDF and HDF5 subdatasets",
-        "GDAL's netCDF and HDF5 drivers",
+        "NetCDF, HDF5 and HDF4 subdatasets",
+        "GDAL's netCDF, HDF5 and HDF4 drivers",
         "Every netCDF and HDF5 file of the test data (netCDF-4 groups, HDF5 products, GDAL's "
         "HDF-EOS5, complex, COSMO-SkyMed and netCDF geolocation test files, NASA HDF-EOS5 grids and "
-        "swaths when fetched, the repository's `_Unsigned`, user-defined attribute and variable order fixtures): the subdataset list (names "
-        "and descriptions) and, for HDF5, the metadata as GDAL reports them, then each "
-        "subdataset's summary (geolocation arrays included) and every pixel.",
+        "swaths when fetched, HDF4 files such as MODIS granules placed in `hdf4`, the repository's `_Unsigned`, user-defined attribute and variable order fixtures): the subdataset list (names "
+        "and descriptions) and, for HDF5 and HDF4, the metadata as GDAL reports them, then each "
+        "subdataset's summary (geolocation arrays included) and every pixel. A documented difference "
+        "from GDAL counts as not compared, with its reason.",
     )
     out, err = "", ""
     # The test data's directories, then the repository's fixtures.
-    dirs = [(sub, os.path.join(ctx.data, sub)) for sub in ("", "gdal_hdf5", "gdal_netcdf", "hdfeos5")]
+    dirs = [(sub, os.path.join(ctx.data, sub)) for sub in ("", "gdal_hdf5", "gdal_netcdf", "hdfeos5", "hdf4")]
     dirs += [(sub, str(ROOT / "crates/terrio/tests/data" / sub)) for sub in ("netcdf_unsigned", "netcdf_int64_unsigned", "netcdf_user_defined", "netcdf_order")]
     for sub, d in dirs:
         if not os.path.isdir(d):
@@ -356,12 +357,13 @@ def suite_subdatasets(ctx):
         if code and not re.search(r"^DIFF", o, re.M):
             s.error = tail(e or o)
         for line in o.splitlines():
-            m = re.match(r"^(OK|DIFF)\s+(\S+) (.+?)(?::\s+(.*))?$", line)
+            m = re.match(r"^(OK|DIFF|KNOWN)\s+(\S+) (.+?)(?::\s+(.*))?$", line)
             if m:
                 name = m[2].lower()
-                group = "HDF-EOS5" if sub == "hdfeos5" else "HDF5" if name.endswith((".h5", ".he5")) else "netCDF"
+                status = {"OK": IDENTICAL, "DIFF": DIFFERS, "KNOWN": NOT_COMPARED}[m[1]]
+                group = "HDF-EOS5" if sub == "hdfeos5" else "HDF4" if sub == "hdf4" else "HDF5" if name.endswith((".h5", ".he5")) else "netCDF"
                 label = f"{sub}/{m[2]}" if sub else m[2]
-                s.cases.append(Case(group, f"{label} {m[3]}", IDENTICAL if m[1] == "OK" else DIFFERS, m[4] or ""))
+                s.cases.append(Case(group, f"{label} {m[3]}", status, m[4] or ""))
     if not s.cases:
         s.error = tail(err or out)
     return s

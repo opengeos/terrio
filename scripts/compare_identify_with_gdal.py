@@ -45,6 +45,8 @@ def main():
             families = {
                 "KML": "KML",
                 "LIBKML": "KML",
+                "HDF4Image": "HDF4",
+                "HDF4": "HDF4",
                 "HDF5Image": "HDF5",
                 "HDF5": "HDF5",
                 "JP2": "JP2",
