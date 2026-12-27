@@ -1526,7 +1526,7 @@ def suite_warp_matrix(ctx):
         ctx, "warp-matrix", "compare_warp_matrix_with_gdal.py", "Warp and resampled-read matrix",
         "`gdalwarp`, `gdal_translate`",
         "Synthetic sources: north-up, south-up, mirrored, rotated, quarter-turn and non-square grids; "
-        "nodata, NaN, dataset masks and alpha; external `.ovr`; VRT nodata. Size, type, CRS, "
+        "nodata, NaN, dataset masks and alpha; external `.ovr`; VRT nodata; 0.1 m pixels. Size, type, CRS, "
         "geotransform, nodata and valid pixels must match. Values are exact for integers and for "
         "resamplers that pick a source value; other floating-point values allow 1e-3. Where an area "
         "resampler differs from GDAL, terrio must have the exact overlap of the source (#703).",
