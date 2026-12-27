@@ -5740,8 +5740,15 @@ impl TiffRaster {
             && can_reopen
             && (!keep || cw.saturating_mul(ch).saturating_mul(spp * self.data_type.size_bytes()) >= PLACED_BY_WORKERS)
         {
-            let places =
-                ChunkPlaces { planes: planes.clone(), per_plane, across, chunk: (cw, ch), window: w, spp, lerc: compression == 34887 };
+            let places = ChunkPlaces {
+                planes: planes.clone(),
+                per_plane,
+                across,
+                chunk: (cw, ch),
+                window: w,
+                spp,
+                reuses: codec.as_ref().is_some_and(|c| c.reuses_tiles()),
+            };
             let cached = keep.then_some((handle, ifd));
             // SAFETY: `out` is not used before `decode_chunks` returned, which drops the value or leaves
             // it to no thread by then (see there), and `misses` lists a chunk once.
@@ -6441,8 +6448,10 @@ struct ChunkPlaces {
     chunk: (usize, usize),
     window: Window,
     spp: usize,
-    /// Whether they are LERC's.
-    lerc: bool,
+    /// Whether their codec decodes into the buffers of earlier ones ([`ChunkCodec::reuses_tiles`]).
+    ///
+    /// [`ChunkCodec::reuses_tiles`]: crate::tiff_codecs::ChunkCodec::reuses_tiles
+    reuses: bool,
 }
 
 /// The smallest tiles, decoded, that the threads which decode them place when they are to be cached.
@@ -6481,9 +6490,9 @@ impl ChunkPlaces {
             }
             match cached {
                 Some((handle, ifd)) => crate::block_cache::insert_many(handle, ifd, chunks),
-                // A LERC decoder allocates its own.
-                None if self.lerc => {}
-                None => crate::geotiff::reuse_tiles(chunks),
+                None if self.reuses => crate::geotiff::reuse_tiles(chunks),
+                // Not held beside the buffers that the decoder allocates for the next.
+                None => chunks.clear(),
             }
             Ok(())
         })

@@ -1072,6 +1072,16 @@ impl ChunkCodec {
         self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
     }
 
+    /// Whether chunks are decoded into the buffers of tiles that the read has placed ([`Self::spare`] and
+    /// [`spare_bytes`]): the other codecs allocate their own, beside which those would only be held.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn reuses_tiles(&self) -> bool {
+        match self.codec {
+            Codec::Deflate | Codec::Zstd | Codec::Jpeg | Codec::WebP | Codec::Packed(_) | Codec::CratePacked => true,
+            Codec::Lerc | Codec::Jxl | Codec::Lzma | Codec::Lzw | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => false,
+        }
+    }
+
     /// The buffer of a tile that the read has placed, for `h` rows of `w` pixels of samples, with that
     /// tile's samples, if there is one.
     fn spare(&self, w: usize, h: usize) -> TiffResult<Option<DecodingResult>> {
@@ -3085,6 +3095,61 @@ mod tests {
         b.extend(0u32.to_le_bytes());
         b.extend(data);
         b
+    }
+
+    /// The codecs whose tiles a read keeps for their buffers are those that ask for one. The others would hold
+    /// a tile for nothing (LZW did), and one missing from the list would no longer reuse any.
+    #[cfg(all(feature = "lerc", feature = "lzma", feature = "jxl", feature = "webp"))]
+    #[test]
+    fn placed_tiles_are_kept_for_the_codecs_that_decode_into_them() {
+        let gray: Vec<u8> = (0..64).map(|i| i * 3).collect();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(&gray, 8, 8, jpeg_encoder::ColorType::Luma).unwrap();
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp).encode(&[7; 8 * 8 * 3], 8, 8, image_webp::ColorType::Rgb8).unwrap();
+        let view = lerc_writer::RasterView::new(8, 8, 1, &gray[..]).unwrap();
+        let lerc = lerc_writer::encode(view, None, lerc_writer::EncodeOptions::new()).unwrap();
+        // 64 zeros, as `xz -0` writes them.
+        let xz = vec![
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x02, 0x00, 0x21, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x8f,
+            0x98, 0x41, 0x9c, 0xe0, 0x00, 0x3f, 0x00, 0x06, 0x5d, 0x00, 0x00, 0x6e, 0x58, 0x46, 0x98, 0x00, 0x00, 0x00, 0x00, 0x02, 0x24,
+            0x30, 0x16, 0xa5, 0x7a, 0x54, 0xde, 0x00, 0x01, 0x22, 0x40, 0x9b, 0xb2, 0xe8, 0xf1, 0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x04, 0x59, 0x5a,
+        ];
+        let luma =
+            zune_core::options::EncoderOptions::new(8, 8, zune_core::colorspace::ColorSpace::Luma, zune_core::bit_depth::BitDepth::Eight);
+        let mut jxl = Vec::new();
+        crate::drivers::jxl_encoder::JxlSimpleEncoder::new(&gray, luma.set_num_threads(1))
+            .with_channels(1, vec![])
+            .encode(&mut jxl)
+            .unwrap();
+        // Eight white rows of CCITT T.6, each the code V0 (1), then the end of the block.
+        let fax = vec![0xff, 0x00, 0x10, 0x01];
+        let cases = [
+            (Codec::Deflate, 1, zlib(&gray)),
+            (Codec::Zstd, 1, zrip::compress(&gray, 1).unwrap()),
+            (Codec::Jpeg, 1, jpeg),
+            (Codec::WebP, 3, webp),
+            (Codec::Packed(1), 1, gray.clone()),
+            (Codec::CratePacked, 1, fax),
+            (Codec::Lerc, 1, lerc),
+            (Codec::Jxl, 1, jxl),
+            (Codec::Lzma, 1, xz),
+            (Codec::Lzw, 1, lzw_encode(&gray)),
+            (Codec::Chunky(1), 1, gray.clone()),
+            (Codec::Complex(1), 1, gray.clone()),
+            (Codec::WhiteIsZero(1), 1, gray.clone()),
+        ];
+        for (codec, spp, stored) in cases {
+            let (bits, compression) = if codec == Codec::CratePacked { (1, 4) } else { (8, 1) };
+            let file = tiff_strip(8, 8, bits, compression, 1, &stored);
+            let mut dec = Decoder::new(std::io::Cursor::new(file)).unwrap();
+            let tables = Arc::new(ChunkTables::read(&mut dec).unwrap());
+            let codec = ChunkCodec { codec, sample: Sample::U8, tables, ..packed(bits, spp) };
+            let asked = crate::geotiff::SPARE_TILES_ASKED.get();
+            codec.read(&mut dec, 0).unwrap_or_else(|e| panic!("{:?}: {e}", codec.codec));
+            assert_eq!(crate::geotiff::SPARE_TILES_ASKED.get() > asked, codec.reuses_tiles(), "{:?}", codec.codec);
+        }
     }
 
     /// Bilevel and 2- and 4-bit images are decoded by terrio, a byte per sample, their values as
