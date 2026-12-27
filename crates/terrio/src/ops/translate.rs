@@ -1044,7 +1044,13 @@ fn write_lazy_keeping(
     let start = read.read.window.map_or(0.0, |w| w.1);
     let block = if read.copy { src.row_alignment().filter(|h| start % *h as f64 == 0.0) } else { None };
     let block = super::strips::bounded_alignment(ow, read.read.bands.len(), 8, block);
-    let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, read.read.bands.len(), 8, block)).clamp(1, oh);
+    // Half as many bytes for a copy, which takes about the same time.
+    let rows = rows_per_strip
+        .unwrap_or_else(|| match read.copy {
+            true => super::strips::strip_rows_of_blocks(ow, read.read.bands.len(), 8, block, None),
+            false => super::strips::strip_rows(ow, read.read.bands.len(), 8, block),
+        })
+        .clamp(1, oh);
     let copy = if as_is { src.overviews_to_copy_in_rows(path, options)? } else { None };
     let copy = copy.or_else(|| {
         let sizes: Vec<_> = levels.iter().map(|l| l.0).collect();
