@@ -5796,8 +5796,8 @@ fn a_file_warped_in_its_own_type_has_the_same_values() {
     }
 }
 
-/// The same for 64-bit integers, some past the ones `f64` holds exactly. The hashes are of the output
-/// before the detour through `f64` was dropped.
+/// The same for 64-bit integers, some past the ones `f64` holds exactly. Their values still pass
+/// through `f64` (see `Sink::keeps_source_values`): the hashes hold what it rounds them to.
 #[test]
 fn a_file_of_64_bit_integers_has_the_same_values() {
     use DataType::{I64, U64};
