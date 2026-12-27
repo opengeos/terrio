@@ -710,6 +710,10 @@ impl FeatureReader {
                     let beside = self.source.stored_bytes();
                     let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]).saturating_add(beside));
                     self.buffered += sizes.iter().sum::<usize>();
+                    if self.buffer.len() + batch.len() >= n || self.buffered >= self.chunk_bytes {
+                        // The last batch of this chunk: no room for others, which doubling would leave.
+                        self.buffer.reserve_exact(batch.len());
+                    }
                     self.buffer.extend(batch.into_iter().zip(sizes));
                 }
                 None => self.done = true,
