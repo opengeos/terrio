@@ -63,7 +63,8 @@ CYCLES_THRESHOLD = 5.0  # percent, speed (estimated cycles)
 MEMORY_THRESHOLD = 5.0  # percent
 MEMORY_FLOOR = 64 * 1024  # bytes: a smaller memory change is not flagged, whatever its percent
 # Across an environment change, the thresholds of CPU and speed times this: another Rust release alone
-# moves many benchmarks a little. The peak heap does not depend on the environment.
+# moves many benchmarks a little. Not those of the peak heap: from Rust 1.100.1 to 1.101.0 (and 38
+# commits), none of 84 benchmarks' moved by more than 0.11%.
 ENVIRONMENT_FACTOR = 2.5
 
 # The CPU flags that run-time dispatch reads, in the crates (is_x86_feature_detected!), their
@@ -424,7 +425,7 @@ def report(runs, new, repo=None, **thresholds):
                     + (
                         "Steps on one commit are not regressions."
                         if twin
-                        else f"Only steps {ENVIRONMENT_FACTOR:g} times the usual thresholds for CPU and speed are regressions."
+                        else f"CPU and speed need {ENVIRONMENT_FACTOR:g} times the usual thresholds to be regressions, the peak heap the usual ones."
                     )
                 ),
             ]
