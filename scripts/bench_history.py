@@ -14,10 +14,11 @@ An environment is what changes the counts besides the code: the Rust toolchain, 
 Valgrind versions and the CPU flags that run-time dispatch reads and Valgrind shows (such as AVX2).
 Counts are compared within an environment. Only the first run of a new one is compared with the
 latest run of another, at higher thresholds: a larger step is reported as a regression that may come
-from the environment, as a new Rust release would else hide what the code did meanwhile. The CPU vendor and model are recorded but are not part of it, as runners of one flag set
-count alike (Callgrind simulates fixed caches, see bench.yml: an Intel Xeon 6973P-C and an AMD EPYC
-9V74 matched on 64 of 66 benchmarks within 3%); a comparison of two runs on different machine
-models says so, as its metrics can be noisier.
+from the environment, as a new Rust release would else hide what the code did meanwhile. The CPU
+vendor and model are recorded but are not part of it, as runners of one flag set count alike
+(Callgrind simulates fixed caches, see bench.yml: an Intel Xeon 6973P-C and an AMD EPYC 9V74
+matched on 64 of 66 benchmarks within 3%); a comparison of two runs on different machine models
+says so, as its metrics can be noisier.
 
     # Record a run (JSON of `cargo bench -- --output-format=json`) of commit <sha>:
     python3 scripts/bench_history.py record main.json --sha <sha> --data bench-data \\
@@ -318,10 +319,10 @@ def previous(runs, new, same_env=True):
 
 
 def baseline(runs, new, threshold=THRESHOLD, cycles_threshold=CYCLES_THRESHOLD, **memory):
-    """(record, thresholds) that `new` is checked against: the latest earlier run in its environment;
-    for the first run of an environment, the latest one in any other, at higher thresholds. None when
-    there is no earlier run, or when `new`'s commit has a record in another environment: that one was
-    checked, and the two differ by the environment alone."""
+    """(record, thresholds) that `new` is checked against: the latest earlier run in its environment.
+    For the first run of an environment, it is the latest earlier run in any other, at higher thresholds,
+    unless `new`'s commit has a record in another environment: that one was checked, and the two differ
+    by the environment alone. The record is None when there is no such earlier run."""
     old = previous(runs, new)
     if old is None and not any(r["sha"] == new["sha"] and r["env"] != new["env"] for r in runs):
         old = previous(runs, new, same_env=False)
@@ -437,9 +438,10 @@ def report(runs, new, repo=None, **thresholds):
             out += ["", f"🔀 The environment changed since `{short(last['sha'])}` ({change}): compared with `{short(old['sha'])}`, the latest run in this one."]
         if old is None and not twin:
             across, limits = baseline(runs, new, **thresholds)
-            worse = sorted((r for r in compare(across, new, **limits) if r[5] > 0), key=lambda r: -r[4])
+            rows = compare(across, new, **limits)
+            worse = sorted((r for r in rows if r[5] > 0), key=lambda r: -r[4])
             if worse:
-                better = sorted((r for r in compare(across, new, **limits) if r[5] < 0), key=lambda r: r[4])
+                better = sorted((r for r in rows if r[5] < 0), key=lambda r: r[4])
                 out += ["", f"⚠️ **{len(worse)} regression{'s' if len(worse) != 1 else ''}** across the change", "", *table(worse)]
                 pair = (across["sha"], new["sha"])
                 issue = issue_body(repo, across, new, worse, better)

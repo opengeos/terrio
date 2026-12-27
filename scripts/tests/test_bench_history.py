@@ -230,6 +230,9 @@ def test_cpu_flags_valgrind_hides_do_not_split_environments(tmp_path):
     summary, issue, pair = bh.report(bh.load_runs(tmp_path), run_of(tmp_path, new))
     assert pair == (old, new) and "+3.0%" in issue
     assert "nvironment change" not in summary
+    # A re-run of a commit recorded under the old flags dedupes against the normalized environment.
+    assert not bh.record(real_text(), info(10), ENV_A, tmp_path)
+    assert len(bh.load_runs(tmp_path)) == 2
 
 
 @pytest.mark.parametrize(
@@ -387,13 +390,13 @@ def test_environment_from_cpuinfo(tmp_path):
     cpuinfo = tmp_path / "cpuinfo"
     cpuinfo.write_text(
         "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD EPYC 7763 64-Core Processor\n"
-        "flags\t\t: fpu sse4_2 avx avx2 bmi2 avx512f fma rdrand\n",
+        "flags\t\t: fpu sse4_2 avx avx2 bmi2 avx512f fma rdrand adx fsrm gfni sha_ni vaes vpclmulqdq\n",
         encoding="utf-8",
     )
     tools = tmp_path / "main.env"
     tools.write_text("rustc=rustc 1.92.0 (ded5c06cf 2025-12-08)\nvalgrind=valgrind-3.22.0\ngungraun=0.20.1\narch=x86_64\n", encoding="utf-8")
     env = bh.environment(cpuinfo, bh.read_env(tools))
-    assert env["cpu_flags"] == "avx avx2 bmi2 fma sse4_2"  # dispatch flags only; Valgrind hides AVX-512
+    assert env["cpu_flags"] == "avx avx2 bmi2 fma sse4_2"  # dispatch flags Valgrind shows only
     assert env["valgrind"] == "3.22.0" and env["rustc"].startswith("rustc 1.92.0")
     # The model is recorded but does not split environments.
     assert bh.env_key({**env, "cpu_model": "AMD EPYC 9V74"}) == bh.env_key(env)
