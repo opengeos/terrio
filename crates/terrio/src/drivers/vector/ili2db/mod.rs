@@ -212,7 +212,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     let mut deferred = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
     // The structures of the imported models that the main ones use are written after them, as the last topic of their model.
-    let used_foreign = structures::used_foreign(&catalog, &mains);
+    let used_foreign = structures::used_foreign(&catalog, &mains)?;
     let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
     let rounds: Vec<(usize, bool)> = mains
         .iter()
@@ -222,17 +222,35 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     for (at, imported) in rounds {
         // The structures outside a topic are handled as those of a topic with no name, the last: the classes of the other
         // topics that use them have named their tables by then.
-        let owned;
-        let model = if catalog.models[at].classes.is_empty() {
-            &catalog.models[at]
+        let orig = &catalog.models[at];
+        let kept: Vec<usize> = if imported {
+            (0..orig.classes.len()).filter(|&i| used_foreign.contains(&(at, i))).collect()
         } else {
-            let mut with = catalog.models[at].clone();
+            (0..orig.classes.len()).collect()
+        };
+        let has_inheritance = if imported {
+            let scope = Scope { model: orig, topic: None };
+            orig.classes.iter().enumerate().any(|(i, c)| {
+                let Some(base) = &c.extends else { return false };
+                used_foreign.contains(&(at, i))
+                    || catalog.model_structure(scope, base).is_some_and(|b| {
+                        b.model.name == orig.name
+                            && orig.classes.iter().position(|x| x.name == b.class.name).is_some_and(|bi| used_foreign.contains(&(at, bi)))
+                    })
+            })
+        } else {
+            orig.classes.iter().any(|c| c.extends.is_some())
+        };
+        if has_inheritance {
+            return Err(unsupported("a structure outside a topic in an inheritance"));
+        }
+        let owned;
+        let model = if orig.classes.is_empty() {
+            orig
+        } else {
+            let mut with = orig.clone();
             if imported {
-                let mut place = 0;
-                with.classes.retain(|_| {
-                    place += 1;
-                    used_foreign.contains(&(at, place - 1))
-                });
+                with.classes = kept.iter().map(|&i| orig.classes[i].clone()).collect();
                 with.topics.clear();
             }
             with.topics.push(Topic { name: String::new(), classes: with.classes.clone(), ..Topic::default() });
@@ -240,27 +258,19 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             &owned
         };
         // The domains of an imported model that the tables use get a table below.
-        if model.classes.iter().any(|c| c.extends.is_some()) {
-            return Err(unsupported("a structure outside a topic in an inheritance"));
-        }
-        for domain in model.domains.iter().filter(|_| !imported) {
-            let scope = Scope { model, topic: None };
-            let name = names::model_table(&domain.name)?;
-            if let Some(table) = domain_table(&catalog, scope, domain, name, None, &model.name)? {
-                enums.push(table);
-                deferred.push(enums.len() - 1);
+        if !imported {
+            for domain in &model.domains {
+                let scope = Scope { model, topic: None };
+                let name = names::model_table(&domain.name)?;
+                if let Some(table) = domain_table(&catalog, scope, domain, name, None, &model.name)? {
+                    enums.push(table);
+                    deferred.push(enums.len() - 1);
+                }
             }
         }
         let referenced = associations::referenced(model)?;
-        let mut outside: Vec<Vec<associations::Key>> = model
-            .classes
-            .iter()
-            .map(|c| {
-                foreign_keys
-                    .remove(&(model.name.clone(), catalog.models[at].classes.iter().position(|x| x.name == c.name).unwrap_or(0)))
-                    .unwrap_or_default()
-            })
-            .collect();
+        let mut outside: Vec<Vec<associations::Key>> =
+            kept.iter().map(|&i| foreign_keys.remove(&(model.name.clone(), i)).unwrap_or_default()).collect();
         // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
         let mut roots: Vec<Vec<Option<String>>> = Vec::new();
         for (t, topic) in model.topics.iter().enumerate() {
@@ -1010,7 +1020,8 @@ mod tests {
             "Lib.ili".to_string(),
             b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = DOMAIN C2 = COORD 2000000.000 .. 3000000.000, 1000000.000 .. 2000000.000; \
               STRUCTURE Leaf = p : C2; END Leaf; STRUCTURE Holder = leaf : Lib.Leaf; END Holder; STRUCTURE Unused = u : TEXT*5; END Unused; \
-              TOPIC LT = CLASS K = k : TEXT*5; END K; END LT; END Lib."
+              STRUCTURE UnusedBase = a : TEXT*5; END UnusedBase; STRUCTURE UnusedChild EXTENDS UnusedBase = b : TEXT*5; END UnusedChild; \
+              TOPIC LT = CLASS K = k : TEXT*5; END K; STRUCTURE LS = s : TEXT*5; END LS; END LT; END Lib."
                 .to_vec(),
         );
         let main = |imports: &str, ty: &str| {
@@ -1021,16 +1032,79 @@ mod tests {
         };
         // Written with the model or, after `IMPORTS UNQUALIFIED`, without it: only the structures that are used get a table.
         for (imports, ty) in [("IMPORTS Lib;", "Lib.Holder"), ("IMPORTS UNQUALIFIED Lib;", "Holder")] {
-            let schema = Db::new(main(imports, ty).unwrap()).unwrap().schema().unwrap();
+            let bytes = main(imports, ty).unwrap();
+            let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
             let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone());
             assert!(sql_of("holder").unwrap().contains(",t_c_a INTEGER NULL CONSTRAINT holder_t_c_a_fkey REFERENCES t_c"), "{imports}");
-            assert!(sql_of("leaf").unwrap().contains(",holder_leaf INTEGER NULL") && sql_of("leaf").unwrap().contains(",p "), "{imports}");
-            assert!(sql_of("unused").is_none() && sql_of("lt_k").is_none(), "{imports}");
+            assert!(
+                sql_of("leaf").unwrap().contains(",holder_leaf INTEGER NULL") && sql_of("leaf").unwrap().contains(",p POINT NULL"),
+                "{imports}"
+            );
+            assert!(
+                rows(&bytes, "gpkg_geometry_columns").contains(&vec![
+                    Value::Text("leaf".into()),
+                    Value::Text("p".into()),
+                    Value::Text("POINT".into()),
+                    Value::Int(9377),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+                "{imports}"
+            );
+            assert!(
+                sql_of("unused").is_none()
+                    && sql_of("lt_k").is_none()
+                    && sql_of("lt_ls").is_none()
+                    && sql_of("unusedbase").is_none()
+                    && sql_of("unusedchild").is_none(),
+                "{imports}"
+            );
         }
-        // A structure of a model that was not imported, or one of the topic of another model, is refused.
-        for (imports, ty) in [("", "Lib.Holder"), ("IMPORTS Lib;", "Lib.LT.K")] {
+        // A structure of a model that was not imported, or a class or structure of a topic of another model, is refused.
+        for (imports, ty) in [("", "Lib.Holder"), ("IMPORTS Lib;", "Lib.LT.K"), ("IMPORTS Lib;", "Lib.LT.LS")] {
             let e = main(imports, ty).unwrap_err().to_string();
             assert!(e.contains("not supported yet"), "{ty}: {e}");
+        }
+        // A structure of an imported model involved in inheritance is refused even when only the base structure is used.
+        let e = main("IMPORTS Lib;", "Lib.UnusedBase").unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "inherited base: {e}");
+        // A structure of an imported model that uses a structure of a third model is refused regardless of file order.
+        let third_m = (
+            "M.ili".to_string(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = CLASS C = a : Lib.Holder; END C; END T; END M."
+                .to_vec(),
+        );
+        let third_lib = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = IMPORTS Other; STRUCTURE Holder = leaf : Other.Leaf; END Holder; END Lib."
+                .to_vec(),
+        );
+        let third_other = (
+            "Other.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Other (en) AT \"u\" VERSION \"1\" = STRUCTURE Leaf = x : TEXT*5; END Leaf; END Other.".to_vec(),
+        );
+        let xtf_m = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        for files in [[third_m.clone(), third_lib.clone(), third_other.clone()], [third_m, third_other, third_lib]] {
+            let e = import_interlis_ili2db_bytes(xtf_m.as_bytes(), None, &files).unwrap_err().to_string();
+            assert!(e.contains("not supported yet"), "third model: {e}");
+        }
+        // A structure of a main model used by another main model is refused regardless of header order.
+        let main_a = (
+            "A.ili".to_string(),
+            b"INTERLIS 2.3; MODEL A (en) AT \"u\" VERSION \"1\" = IMPORTS B; TOPIC T = CLASS C = a : B.Est; END C; END T; END A.".to_vec(),
+        );
+        let main_b = (
+            "B.ili".to_string(),
+            b"INTERLIS 2.3; MODEL B (en) AT \"u\" VERSION \"1\" = STRUCTURE Est = x : TEXT*5; END Est; TOPIC U = CLASS D = y : TEXT*5; END D; END U; END B."
+                .to_vec(),
+        );
+        for models in [["A", "B"], ["B", "A"]] {
+            let xtf = format!(
+                r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="{}" VERSION="1" URI="u"/><MODEL NAME="{}" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><A.T BID="b"/></DATASECTION></TRANSFER>"#,
+                models[0], models[1]
+            );
+            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[main_a.clone(), main_b.clone()]).unwrap_err().to_string();
+            assert!(e.contains("not supported yet"), "main-to-main {models:?}: {e}");
         }
     }
 

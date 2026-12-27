@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::associations::Key;
 use super::inheritance::Plan;
-use super::{Result, names};
+use super::{Result, names, unsupported};
 use crate::Error;
 use crate::drivers::vector::ili::{Attribute, Catalog, Class, Model, Scope, Topic, Type};
 
@@ -69,7 +69,9 @@ pub(super) fn foreign(catalog: &Catalog, at: Scope<'_>, attribute: &Attribute) -
 
 /// The structures outside a topic of the models the main ones import, that the attributes of the main models use, alone or
 /// through each other: (model, place among its classes), in the order of the catalog.
-pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> BTreeSet<(usize, usize)> {
+/// Refuses a structure of an imported model that uses a structure of a third model, and a structure of a main model used by
+/// another main model, regardless of file or header order.
+pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSet<(usize, usize)>> {
     let mut used = BTreeSet::new();
     let mut work: Vec<(usize, Option<&Topic>, &Class)> = Vec::new();
     for &m in mains {
@@ -86,13 +88,19 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> BTreeSet<(usiz
                 continue;
             }
             let Some(fm) = catalog.models.iter().position(|x| x.name == found.model.name) else { continue };
+            if !mains.contains(&m) && fm != m {
+                return Err(unsupported("a structure of another model that uses a structure of a third"));
+            }
+            if mains.contains(&fm) && fm != m {
+                return Err(unsupported("a structure of a main model used by another main model"));
+            }
             let Some(c) = catalog.models[fm].classes.iter().position(|c| c.name == found.class.name) else { continue };
             if used.insert((fm, c)) {
                 work.push((fm, None, &catalog.models[fm].classes[c]));
             }
         }
     }
-    used
+    Ok(used)
 }
 
 /// For each structure table of the topic: the columns that refer to the tables of the classes that use it, in the order the
