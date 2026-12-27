@@ -5793,18 +5793,21 @@ impl WarpContext<'_> {
         (sx, sy)
     }
 
-    /// GDAL 3.13 samples transformed unit squares on a 10 by 10 destination grid.
+    /// GDAL 3.13 samples transformed unit squares on a 10 by 10 destination grid: that of a chunk
+    /// of its size at the output's origin, wherever the chunk is (GDAL 3.13.4). The
+    /// grid-invariant sampling takes the chunk's own.
     fn local_scales(&self, c: &Chunk) -> (f64, f64) {
         let (nx, ny) = (c.dw.min(10), c.dh.min(10));
+        let (dx, dy) = if self.grid_invariant { (c.dx, c.dy) } else { (0, 0) };
         let mut xs = Vec::with_capacity(nx * ny * 4);
         let mut ys = Vec::with_capacity(nx * ny * 4);
         let position = |i: usize, n: usize, size: usize, offset: usize| {
             offset as f64 + if n == 1 { 0.0 } else { i as f64 * size as f64 / (n - 1) as f64 - if i == n - 1 { 1.0 } else { 0.0 } }
         };
         for iy in 0..ny {
-            let y = position(iy, ny, c.dh, c.dy);
+            let y = position(iy, ny, c.dh, dy);
             for ix in 0..nx {
-                let x = position(ix, nx, c.dw, c.dx);
+                let x = position(ix, nx, c.dw, dx);
                 xs.extend([x, x + 1.0, x, x + 1.0]);
                 ys.extend([y, y, y + 1.0, y + 1.0]);
             }
@@ -5820,7 +5823,7 @@ impl WarpContext<'_> {
                 let mut corners = std::array::from_fn(|k| (xs[i + k], ys[i + k]));
                 if let Some(turn) = self.longitude_turn() {
                     let pixel = i / 4;
-                    let centre = (position(pixel % nx, nx, c.dw, c.dx) + 0.5, position(pixel / nx, ny, c.dh, c.dy) + 0.5);
+                    let centre = (position(pixel % nx, nx, c.dw, dx) + 0.5, position(pixel / nx, ny, c.dh, dy) + 0.5);
                     let mut columns = corners.map(|p| p.0);
                     self.unwrap_longitudes(&mut columns, turn, centre);
                     for (corner, column) in corners.iter_mut().zip(columns) {
