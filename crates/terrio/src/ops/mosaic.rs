@@ -330,7 +330,7 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
     let Some(dir) = vrt_dir else { return (absolute(path), false) };
     if let Ok(Some((prefix, file, suffix))) = super::vrt::subdataset_parts(path) {
         let (file, relative) = source_path(file, vrt_dir);
-        return (format!("{prefix}\"{file}\"{suffix}"), relative);
+        return (super::vrt::format_subdataset(prefix, &file, suffix), relative);
     }
     let abs = absolute(path);
     let dir_abs = absolute(&dir.to_string_lossy());
@@ -343,7 +343,7 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
 fn absolute(path: &str) -> String {
     // The file is what is somewhere, not the name of a subdataset of it.
     if let Ok(Some((prefix, file, suffix))) = super::vrt::subdataset_parts(path) {
-        return format!("{prefix}\"{}\"{suffix}", absolute(file));
+        return super::vrt::format_subdataset(prefix, &absolute(file), suffix);
     }
     // A URL or a `/vsi` path is no path of the working directory, and would lose a slash of its `//`.
     #[cfg(not(target_family = "wasm"))]
@@ -724,8 +724,11 @@ fn copy_plan(sources: &[MosaicSource], o: &MosaicOptions) -> Result<Option<(VrtD
     let mut copies = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
         for (j, src) in band.sources.iter().enumerate() {
-            let source = source_indices[b][j];
-            let ds = sources[source].ds;
+            let source = *source_indices
+                .get(b)
+                .and_then(|s| s.get(j))
+                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
+            let ds = sources.get(source).ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?.ds;
             let read = super::vrt::SourceRead {
                 values: super::BandView::F64(&[]),
                 valid: None,
@@ -764,7 +767,11 @@ fn vrt_from_memory(vrt: &VrtDataset, source_indices: &[Vec<usize>], sources: &[M
             v[b * n..(b + 1) * n].iter_mut().for_each(|x| *x = fill as _);
         });
         for (j, src) in band.sources.iter().enumerate() {
-            let ds = sources[source_indices[b][j]].ds;
+            let source = *source_indices
+                .get(b)
+                .and_then(|s| s.get(j))
+                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
+            let ds = sources.get(source).ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?.ds;
             let values = super::BandView::of(&ds.raster, src.band - 1);
             let valid: Option<Vec<bool>> = src.nodata.map(|nd| values.valid(nd));
             let read = source_read(ds, src, values, valid.as_deref(), 0);
@@ -811,7 +818,7 @@ mod tests {
         let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         for (prefix, suffix) in [("NETCDF:", ":v"), ("HDF5:", "://g/v"), ("HDF4_SDS:UNKNOWN:", ":0"), ("ZARR:", ":/v"), ("GPKG:", ":tiles")]
         {
-            let named = |file: &str| format!("{prefix}\"{file}\"{suffix}");
+            let named = |file: &str| crate::ops::vrt::format_subdataset(prefix, file, suffix);
             let inside = source_path(&named(&at("a.nc")), Some(dir.path()));
             assert_eq!(inside, (named("a.nc"), true));
             let outside = source_path(&named(&at("a.nc")), Some(&dir.path().join("vrts")));
@@ -826,6 +833,46 @@ mod tests {
         let local_zarr = format!("ZARR:{}:/v", at("a.zarr"));
         assert_eq!(source_path(&local_zarr, Some(dir.path())), (r#"ZARR:"a.zarr":/v"#.to_string(), true));
         assert_eq!(source_path(&local_zarr, Some(&dir.path().join("vrts"))), (format!(r#"ZARR:"{}":/v"#, at("a.zarr")), false));
+        // Unquoted HDF5 dataset names preserve colons inside the dataset path.
+        let hdf5_colon = format!("HDF5:{}:/group/ds:1", at("a.h5"));
+        assert_eq!(source_path(&hdf5_colon, None), (format!(r#"HDF5:"{}":/group/ds:1"#, at("a.h5")), false));
+        assert_eq!(source_path(&hdf5_colon, Some(dir.path())), (r#"HDF5:"a.h5":/group/ds:1"#.to_string(), true));
+        let hdf5_double_slash = format!("HDF5:{}://group/ds:1", at("a.h5"));
+        assert_eq!(source_path(&hdf5_double_slash, None), (format!(r#"HDF5:"{}"://group/ds:1"#, at("a.h5")), false));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn vrt_mosaic_of_gpkg_subdataset_reopens_and_reads_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: 0.0,
+            data_type: DataType::U8,
+            crs: crate::raster::CrsInfo::from_epsg(32610),
+            metadata: vec![],
+        };
+        let values: Vec<f64> = (1..=16).map(|v| (v * 10) as f64).collect();
+        let src_ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+        let gpkg_path = dir.path().join("a.gpkg");
+        std::fs::write(&gpkg_path, crate::drivers::gpkg::to_bytes(&src_ds.raster, None, "tiles", None).unwrap()).unwrap();
+        let subdataset = format!("GPKG:{}:tiles", gpkg_path.display());
+        let expected = crate::open_raster(&subdataset).unwrap();
+        let sources = [MosaicSource { path: subdataset, ds: &expected }];
+        let sub = dir.path().join("vrts");
+        std::fs::create_dir(&sub).unwrap();
+        for vrt_path in [dir.path().join("same.vrt"), sub.join("other.vrt")] {
+            let vrt = build_vrt(&sources, &MosaicOptions::default(), vrt_path.parent()).unwrap();
+            std::fs::write(&vrt_path, vrt.to_xml()).unwrap();
+            let reopened = crate::open_raster(vrt_path.to_str().unwrap()).unwrap();
+            assert_eq!(reopened.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{}", vrt_path.display());
+        }
     }
 
     #[test]

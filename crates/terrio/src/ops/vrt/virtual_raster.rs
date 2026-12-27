@@ -836,6 +836,24 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
                     let (store, _) = crate::vfs::split_unquoted_zarr(rest);
                     (store, &rest[store.len()..])
                 }
+            } else if prefix == "HDF5:" {
+                let bytes = rest.as_bytes();
+                let after_prefix = if let Some(scheme) = rest.find("://")
+                    && !rest[..scheme].contains('/')
+                {
+                    scheme + 3
+                } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && rest[2..].contains(":/") {
+                    2
+                } else {
+                    0
+                };
+                if let Some(rel) = rest[after_prefix..].find(":/") {
+                    let at = after_prefix + rel;
+                    (&rest[..at], &rest[at..])
+                } else {
+                    let (file, _) = rest.rsplit_once(':').ok_or_else(|| invalid("subdataset has no variable"))?;
+                    (file, &rest[file.len()..])
+                }
             } else {
                 let (file, _) = rest.rsplit_once(':').ok_or_else(|| invalid("subdataset has no variable"))?;
                 (file, &rest[file.len()..])
@@ -854,6 +872,12 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
         return Err(unsupported("source inventory for this subdataset selector"));
     }
     Ok(None)
+}
+
+/// Reconstructs a subdataset name from [`subdataset_parts`] after rewriting its file path.
+/// GeoPackage subdataset names use unquoted `GPKG:<path>:<table>`; the others quote the file.
+pub(crate) fn format_subdataset(prefix: &str, file: &str, suffix: &str) -> String {
+    if prefix == "GPKG:" { format!("{prefix}{file}{suffix}") } else { format!("{prefix}\"{file}\"{suffix}") }
 }
 
 // GDALDataTypeUnionWithValue-style inference for nodata metadata.
@@ -3093,9 +3117,18 @@ impl Drop for ReadDepth {
 }
 
 pub(crate) fn resolve_reference(base: &str, name: &str, relative: bool) -> String {
+    if relative
+        && let Some(rest) = name.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &name[5..])
+        && !rest.starts_with('"')
+    {
+        let whole = crate::stac::resolve_href(base, rest);
+        if matches!(crate::vfs::Location::parse(&whole), crate::vfs::Location::Local(p) if crate::vfs::is_existing_zarr_store(&p)) {
+            return format_subdataset("ZARR:", &whole, "");
+        }
+    }
     if let Ok(Some((prefix, file, suffix))) = subdataset_parts(name) {
         let file = resolve_reference(base, file, relative);
-        return format!("{prefix}\"{file}\"{suffix}");
+        return format_subdataset(prefix, &file, suffix);
     }
     if relative { crate::stac::resolve_href(base, name) } else { name.to_string() }
 }
