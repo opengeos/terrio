@@ -2091,7 +2091,8 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
     (rest, None, false)
 }
 
-fn url_scheme_end(rest: &str) -> Option<usize> {
+/// Where the address starts after the scheme of a URL, plain or in a `/vsi` name.
+pub(crate) fn url_scheme_end(rest: &str) -> Option<usize> {
     let mut offset = 0;
     loop {
         let tail = &rest[offset..];
@@ -2262,7 +2263,8 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
             return (path.to_owned(), !is_relative_local(store));
         }
     } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("GPKG:")).map(|_| &path[5..]) {
-        if let Some((file, table)) = rest.rsplit_once(':')
+        let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
+        if let Some((file, table)) = parsed
             && !file.is_empty()
             && !table.is_empty()
         {

@@ -607,7 +607,7 @@ fn convert_streaming(src: &str, dst: &str, options: &ConvertOptions) -> Result<(
     }
     writer.finish_with_waveforms(&mut reader)?;
     // Points that keep their waveforms in a `.wdp` file next to the input keep them next to the
-    // output (unless that is the same file).
+    // output (unless that is the same file: both are paths, never the names of subdatasets).
     if let Some(wdp) = reader.waveform_file()
         && PointFormat::for_path(dst).is_some_and(|f| matches!(f, PointFormat::Las | PointFormat::Laz))
     {

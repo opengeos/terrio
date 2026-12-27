@@ -296,10 +296,13 @@ pub(crate) fn subdatasets(path: &str) -> Vec<(String, String)> {
     named_tables(path, rasters)
 }
 
-/// Splits a GDAL GeoPackage subdataset name, `GPKG:<path>:<table>`.
+/// Splits a GDAL GeoPackage subdataset name, `GPKG:<path>:<table>`, whose path can be in quotes.
 pub(crate) fn parse_subdataset(name: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix("GPKG:").or_else(|| name.strip_prefix("gpkg:"))?;
-    let (file, table) = rest.rsplit_once(':')?;
+    let (file, table) = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split_once("\":")?,
+        None => rest.rsplit_once(':')?,
+    };
     (!file.is_empty() && !table.is_empty()).then(|| (file.to_string(), table.to_string()))
 }
 

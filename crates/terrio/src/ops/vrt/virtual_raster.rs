@@ -836,24 +836,10 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
                     let (store, _) = crate::vfs::split_unquoted_zarr(rest);
                     (store, &rest[store.len()..])
                 }
-            } else if prefix == "HDF5:" {
-                let bytes = rest.as_bytes();
-                let after_prefix = if let Some(scheme) = rest.find("://")
-                    && !rest[..scheme].contains('/')
-                {
-                    scheme + 3
-                } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && rest[2..].contains(":/") {
-                    2
-                } else {
-                    0
-                };
-                if let Some(rel) = rest[after_prefix..].find(":/") {
-                    let at = after_prefix + rel;
-                    (&rest[..at], &rest[at..])
-                } else {
-                    let (file, _) = rest.rsplit_once(':').ok_or_else(|| invalid("subdataset has no variable"))?;
-                    (file, &rest[file.len()..])
-                }
+            } else if prefix == "HDF5:"
+                && let Some(at) = unquoted_hdf5_end(rest)
+            {
+                rest.split_at(at)
             } else {
                 let (file, _) = rest.rsplit_once(':').ok_or_else(|| invalid("subdataset has no variable"))?;
                 (file, &rest[file.len()..])
@@ -872,6 +858,15 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
         return Err(unsupported("source inventory for this subdataset selector"));
     }
     Ok(None)
+}
+
+/// Where the file ends in an unquoted `file://group/dataset`: at the first `:/` past a URL's scheme or
+/// a Windows drive, since the dataset can have colons. A file's own `a.h5://` can look like a scheme:
+/// it is one only when another `:/` follows.
+fn unquoted_hdf5_end(rest: &str) -> Option<usize> {
+    let drive = rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && rest.get(1..3) == Some(":/");
+    let start = crate::vfs::url_scheme_end(rest).unwrap_or(if drive { 2 } else { 0 });
+    rest[start..].find(":/").map(|at| start + at).or_else(|| rest.find(":/"))
 }
 
 /// Reconstructs a subdataset name from [`subdataset_parts`] after rewriting its file path.

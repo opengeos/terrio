@@ -837,6 +837,12 @@ mod tests {
         let hdf5_colon = format!("HDF5:{}:/group/ds:1", at("a.h5"));
         assert_eq!(source_path(&hdf5_colon, None), (format!(r#"HDF5:"{}":/group/ds:1"#, at("a.h5")), false));
         assert_eq!(source_path(&hdf5_colon, Some(dir.path())), (r#"HDF5:"a.h5":/group/ds:1"#.to_string(), true));
+        for file in ["https://host/a.h5", "/vsicurl/https://host/a.h5"] {
+            let named = source_path(&format!("HDF5:{file}://group/ds:1"), None);
+            assert_eq!(named, (format!(r#"HDF5:"{file}"://group/ds:1"#), false));
+        }
+        let relative = crate::ops::vrt::subdataset_parts("HDF5:a.h5://group/ds:1").unwrap();
+        assert_eq!(relative, Some(("HDF5:", "a.h5", "://group/ds:1")));
         let hdf5_double_slash = format!("HDF5:{}://group/ds:1", at("a.h5"));
         assert_eq!(source_path(&hdf5_double_slash, None), (format!(r#"HDF5:"{}"://group/ds:1"#, at("a.h5")), false));
     }
@@ -864,6 +870,9 @@ mod tests {
         std::fs::write(&gpkg_path, crate::drivers::gpkg::to_bytes(&src_ds.raster, None, "tiles", None).unwrap()).unwrap();
         let subdataset = format!("GPKG:{}:tiles", gpkg_path.display());
         let expected = crate::open_raster(&subdataset).unwrap();
+        // As GDAL, with the path in quotes too.
+        let quoted = crate::open_raster(&format!("GPKG:\"{}\":tiles", gpkg_path.display())).unwrap();
+        assert_eq!(quoted.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
         let sources = [MosaicSource { path: subdataset, ds: &expected }];
         let sub = dir.path().join("vrts");
         std::fs::create_dir(&sub).unwrap();

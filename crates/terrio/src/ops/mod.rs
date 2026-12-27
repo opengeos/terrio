@@ -291,6 +291,7 @@ fn subdataset_file(path: &std::path::Path) -> Option<&std::path::Path> {
     Some(std::path::Path::new(file))
 }
 
+/// [`same_file`], of the paths as they are: no name is taken for a subdataset's.
 pub(crate) fn same_literal_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(unix)]
     if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
