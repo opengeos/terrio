@@ -103,7 +103,7 @@ pub(super) fn referenced(model: &Model, outside: &Foreign) -> Result<Vec<Vec<boo
     for (t, topic) in model.topics.iter().enumerate() {
         for association in topic.associations.iter().filter(|a| a.extends.is_none()) {
             // The class that holds an embedded column is not referred to, the other one is.
-            let holder = embedding(association).map(|(holder, _)| holder);
+            let holder = embedded_in(model, t, association, outside).map(|(holder, _)| holder);
             for role in association.roles.iter().enumerate().filter(|(n, _)| Some(*n) != holder).map(|(_, r)| r) {
                 if other(model, t, association, role, outside).is_some() {
                     continue;
@@ -138,6 +138,12 @@ fn embedding(association: &Association) -> Option<(usize, usize)> {
     }
 }
 
+/// For an association that is embedded in this model (a column cannot go into a table of another model, so
+/// `ili2gpkg` writes a table for the association when the holder is foreign): the holder and naming roles.
+fn embedded_in(model: &Model, at: usize, association: &Association, outside: &Foreign) -> Option<(usize, usize)> {
+    embedding(association).filter(|&(holder, _)| other(model, at, association, &association.roles[holder], outside).is_none())
+}
+
 /// What each association of the topic at `at` becomes. `roots` has, for each topic up to this one, the table that holds
 /// the objects of each class (none for an abstract class without a table).
 pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<String>>], outside: &Foreign) -> Result<Layout> {
@@ -158,7 +164,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 .associations
                 .iter()
                 .find(|a| a.name == base)
-                .is_some_and(|b| !b.has_oid && !b.extended && b.extends.is_none() && embedding(b).is_some());
+                .is_some_and(|b| !b.has_oid && !b.extended && b.extends.is_none() && embedded_in(model, at, b, outside).is_some());
             if !(association.roles.is_empty() && association.attributes.is_empty() && embedded) {
                 return Err(unsupported(format_args!(
                     "an association that extends another and adds something, or extends one with a table ({name})"
@@ -174,10 +180,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
         if association.roles.iter().any(|r| r.ordered) {
             return Err(unsupported(format_args!("a role that is ORDERED ({name})")));
         }
-        // A column cannot go into a table of another model: `ili2gpkg` writes a table for the association.
-        let embedding =
-            embedding(association).filter(|&(holder, _)| other(model, at, association, &association.roles[holder], outside).is_none());
-        let Some((holder, naming)) = embedding else {
+        let Some((holder, naming)) = embedded_in(model, at, association, outside) else {
             places.push(own(model, at, association, roots, outside)?);
             continue;
         };
@@ -367,7 +370,7 @@ fn check_roles(
         }
         if other(model, at, association, role, outside).is_some() {
             if !role.external {
-                return Err(invalid(format!("the role {} points to another topic and has to be EXTERNAL", role.name)));
+                return Err(invalid(format!("the role {} points to another model and has to be EXTERNAL", role.name)));
             }
             continue;
         }

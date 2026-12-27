@@ -78,7 +78,7 @@ fn check_known(catalog: &Catalog, found: ClassRef<'_>, what: &str) -> Result<()>
 }
 
 /// The classes of the main models that extend a class of another topic or model.
-pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
+pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Result<Foreign> {
     let mut out = Foreign::default();
     for &m in mains {
         let model = &catalog.models[m];
@@ -86,7 +86,8 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
             let scope = Scope { model, topic: Some(topic) };
             for class in &topic.classes {
                 let Some(base) = class.extends.as_deref() else { continue };
-                let Some(found) = catalog.topic_class(scope, base) else { continue };
+                let Some((found, entry_topic)) = catalog.topic_class(scope, base) else { continue };
+                super::check_topic(entry_topic)?;
                 let base_topic = found.topic.expect("a class of a topic");
                 if class.is_structure || found.class.is_structure || class.is_abstract || found.class.is_abstract {
                     return Err(unsupported(format_args!(
@@ -157,17 +158,26 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
             for association in &topic.associations {
                 for role in &association.roles {
                     let [target] = role.targets.as_slice() else { continue };
-                    let Some(found) = catalog.topic_class(scope, target).filter(|f| f.model.name != model.name) else { continue };
+                    let Some((found, entry_topic)) = catalog.topic_class(scope, target).filter(|(f, _)| f.model.name != model.name) else {
+                        continue;
+                    };
+                    super::check_topic(entry_topic)?;
                     let class = found.class;
                     let base_topic = found.topic.expect("a class of a topic");
-                    if class.is_structure || class.is_abstract || class.extends.is_some() || class.extended || class.has_oid {
+                    if class.is_structure
+                        || class.is_abstract
+                        || class.extends.is_some()
+                        || class.extended
+                        || class.has_oid
+                        || catalog.has_subclass(listed, found)
+                    {
                         return Err(unsupported(format_args!(
-                            "a role that points to a structure, an abstract class or one in an inheritance of another model ({target})"
+                            "a role that points to a structure, an abstract class, an OID AS class or one in an inheritance of another model ({target})"
                         )));
                     }
                     let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
                     if !mains.contains(&bm) {
-                        check_known(catalog, found, "a class of an imported model that a role points to")?;
+                        check_known(catalog, found, "a class of an imported model referenced by a role")?;
                     }
                     out.used.entry((bm, base_topic.name.clone())).or_default().insert(class.name.clone());
                     let key = (model.name.clone(), topic.name.clone(), association.name.clone(), role.name.clone());
