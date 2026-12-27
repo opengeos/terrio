@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! Baseline characterization of exact 64-bit integer nodata round trips across GeoTIFF/COG,
+//! Integration tests for exact 64-bit integer nodata round trips across GeoTIFF/COG,
 //! netCDF, and Zarr for values whose `f64` projection collides with a valid adjacent integer:
 //! `-9223372036854775806i64` (`NC_FILL_INT64`), `18446744073709551614u64` (`NC_FILL_UINT64`),
 //! and `±(2^53 + 1)`.
 //!
-//! Captures reader, mask (explicit vs synthesized), persisted metadata, and writer results
-//! across materialized and lazy routes without production edits.
+//! Verifies reader, mask (explicit vs synthesized), persisted metadata, and writer round trips
+//! across materialized, lazy, in-memory, and cross-format routes.
 
 use std::io::Cursor;
 use terrio::formats::RasterDriver;
@@ -537,21 +537,21 @@ mod netcdf_tests {
     }
 
     #[test]
-    fn netcdf_synthesized_masks_and_writers_baseline_failures() {
+    fn netcdf_synthesized_masks_and_writers_preserve_exact_values() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mask_failures = Vec::new();
-        let mut write_failures = Vec::new();
 
         for case in ALL_CASES {
             let path = dir.path().join(format!("src_{}.nc", case.label()));
             write_nc4_fixture(&path, case, NcFillAttr::FillValue);
             let mut lazy = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
-            let mask = lazy.read_band_mask(1, Window::full(4, 1), None).unwrap();
-            if mask != [0, 255, 0, 255] {
-                mask_failures.push(format!("reader({}): mask={mask:?}", case.label()));
-            }
+            assert_eq!(
+                lazy.read_band_mask(1, Window::full(4, 1), None).unwrap(),
+                [0, 255, 0, 255],
+                "netCDF reader mask ({})",
+                case.label()
+            );
 
-            // Write via write_raster_dataset, write_netcdf_groups, memory::write_raster_bytes, LazyRaster::write.
+            // Write via write_raster_dataset, write_netcdf_groups, LazyRaster::write, and memory::write_raster_bytes.
             let ds = terrio::open_raster(path.to_str().unwrap()).unwrap();
             let opts = RasterWriteOptions {
                 driver: Some(RasterDriver::NetCDF),
@@ -560,44 +560,47 @@ mod netcdf_tests {
             };
             let dst_ds = dir.path().join(format!("w_ds_{}.nc", case.label()));
             terrio::write_raster_dataset(&ds, dst_ds.to_str().unwrap(), &opts).unwrap();
-            let (attr_val, _) = inspect_nc_fill_attr(&dst_ds, "_FillValue");
-            let exact_ok = match case {
-                Int64Case::Signed { nodata, .. } => attr_val.as_ref().and_then(|v| v.as_i64()) == Some(nodata),
-                Int64Case::Unsigned { nodata, .. } => attr_val.as_ref().and_then(|v| v.as_u64()) == Some(nodata),
-            };
-            if !exact_ok {
-                write_failures.push(format!("write_raster_dataset({}): _FillValue={attr_val:?}", case.label()));
+            let (attr_val, attr_dt) = inspect_nc_fill_attr(&dst_ds, "_FillValue");
+            assert_eq!(attr_dt, Some(case.data_type()));
+            match case {
+                Int64Case::Signed { nodata, .. } => assert_eq!(attr_val.as_ref().and_then(|v| v.as_i64()), Some(nodata)),
+                Int64Case::Unsigned { nodata, .. } => assert_eq!(attr_val.as_ref().and_then(|v| v.as_u64()), Some(nodata)),
             }
+            assert_lazy_read_and_masks(
+                &mut terrio::open_raster_lazy(dst_ds.to_str().unwrap()).unwrap(),
+                case,
+                "netcdf write_raster_dataset",
+            );
 
             let dst_grp = dir.path().join(format!("w_grp_{}.nc", case.label()));
             terrio::write_netcdf_groups(&[("/g", &ds)], dst_grp.to_str().unwrap(), &opts).unwrap();
             let md_grp = terrio::multidim::open(dst_grp.to_str().unwrap()).unwrap();
             let arr_grp = md_grp.root.arrays_recursive().into_iter().find(|a| a.info.name == "Band1").unwrap();
             let grp_val = arr_grp.info.attributes.get("_FillValue").cloned();
-            let grp_ok = match case {
-                Int64Case::Signed { nodata, .. } => grp_val.as_ref().and_then(|v| v.as_i64()) == Some(nodata),
-                Int64Case::Unsigned { nodata, .. } => grp_val.as_ref().and_then(|v| v.as_u64()) == Some(nodata),
-            };
-            if !grp_ok {
-                write_failures.push(format!("write_netcdf_groups({}): _FillValue={grp_val:?}", case.label()));
+            match case {
+                Int64Case::Signed { nodata, .. } => assert_eq!(grp_val.as_ref().and_then(|v| v.as_i64()), Some(nodata)),
+                Int64Case::Unsigned { nodata, .. } => assert_eq!(grp_val.as_ref().and_then(|v| v.as_u64()), Some(nodata)),
             }
 
             let dst_lazy = dir.path().join(format!("w_lazy_{}.nc", case.label()));
             lazy.write(dst_lazy.to_str().unwrap(), &opts).unwrap();
-            let (lazy_val, _) = inspect_nc_fill_attr(&dst_lazy, "_FillValue");
-            let lazy_ok = match case {
-                Int64Case::Signed { nodata, .. } => lazy_val.as_ref().and_then(|v| v.as_i64()) == Some(nodata),
-                Int64Case::Unsigned { nodata, .. } => lazy_val.as_ref().and_then(|v| v.as_u64()) == Some(nodata),
-            };
-            if !lazy_ok {
-                write_failures.push(format!("LazyRaster::write({}): _FillValue={lazy_val:?}", case.label()));
+            let (lazy_val, lazy_dt) = inspect_nc_fill_attr(&dst_lazy, "_FillValue");
+            assert_eq!(lazy_dt, Some(case.data_type()));
+            match case {
+                Int64Case::Signed { nodata, .. } => assert_eq!(lazy_val.as_ref().and_then(|v| v.as_i64()), Some(nodata)),
+                Int64Case::Unsigned { nodata, .. } => assert_eq!(lazy_val.as_ref().and_then(|v| v.as_u64()), Some(nodata)),
             }
-        }
+            assert_lazy_read_and_masks(
+                &mut terrio::open_raster_lazy(dst_lazy.to_str().unwrap()).unwrap(),
+                case,
+                "netcdf LazyRaster::write",
+            );
 
-        // Baseline: NetcdfSource lacks band_integer_nodata, so all 5 cases fail mask distinction.
-        assert_eq!(mask_failures.len(), ALL_CASES.len(), "unexpected mask passes: {mask_failures:?}");
-        // Baseline: netcdf_write encodes explicit nodata via f64, losing precision on all 5 cases.
-        assert_eq!(write_failures.len(), ALL_CASES.len() * 3, "unexpected write passes: {write_failures:?}");
+            let mem_bytes = terrio::memory::write_raster_bytes(&ds, "mem.nc", &opts).unwrap();
+            let mem_reopened = terrio::memory::open_raster_bytes(mem_bytes, "mem.nc").unwrap();
+            case.assert_four_pixels(&mem_reopened.raster.data, "netcdf write_raster_bytes");
+            assert_lazy_read_and_masks(&mut LazyRaster::from(mem_reopened), case, "netcdf write_raster_bytes");
+        }
     }
 
     #[test]
@@ -623,20 +626,21 @@ mod netcdf_tests {
     }
 
     #[test]
-    #[ignore = "netCDF reader/mask/writer go through f64 (attr_f64 and encode_value), collapsing -9223372036854775806i64, 18446744073709551614u64, and 2^53+1 — fails with: cargo test -p terrio --test exact_integer_nodata netcdf_exact_roundtrip_target -- --ignored"]
     fn netcdf_exact_roundtrip_target() {
         let dir = tempfile::tempdir().unwrap();
         for case in ALL_CASES {
-            for fill_attr in [NcFillAttr::FillValue, NcFillAttr::MissingValue, NcFillAttr::ImplicitDefault] {
+            for (fill_attr, fill_name) in
+                [(NcFillAttr::FillValue, "fill"), (NcFillAttr::MissingValue, "missing"), (NcFillAttr::ImplicitDefault, "implicit")]
+            {
                 if matches!(fill_attr, NcFillAttr::ImplicitDefault) && !matches!(case.label(), "nc_fill_i64" | "nc_fill_u64") {
                     continue;
                 }
-                let src = dir.path().join(format!("src_{}.nc", case.label()));
+                let src = dir.path().join(format!("src_{fill_name}_{}.nc", case.label()));
                 write_nc4_fixture(&src, case, fill_attr);
                 let mut lazy = terrio::open_raster_lazy(src.to_str().unwrap()).unwrap();
-                assert_lazy_read_and_masks(&mut lazy, case, "netcdf");
+                assert_lazy_read_and_masks(&mut lazy, case, &format!("netcdf {fill_name}"));
 
-                let dst = dir.path().join(format!("dst_{}.nc", case.label()));
+                let dst = dir.path().join(format!("dst_{fill_name}_{}.nc", case.label()));
                 let opts = RasterWriteOptions {
                     driver: Some(RasterDriver::NetCDF),
                     creation_options: vec![("FORMAT".into(), "NC4".into())],
@@ -743,15 +747,13 @@ mod zarr_tests {
     }
 
     #[test]
-    fn zarr_reader_preserves_present_chunk_pixels_but_corrupts_missing_chunk_and_masks() {
+    fn zarr_reader_preserves_present_and_missing_chunks_and_exact_masks() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mask_failures = Vec::new();
-        let mut missing_chunk_failures = Vec::new();
 
         for v3 in [false, true] {
             let ver = if v3 { "v3" } else { "v2" };
             for case in ALL_CASES {
-                // 1. Present chunk: materialized & lazy readers preserve exact pixel integers.
+                // 1. Present chunk: materialized & lazy readers preserve exact pixel integers and masks.
                 let store = dir.path().join(format!("present_{ver}_{}.zarr", case.label()));
                 let mem_files = write_zarr_fixture(&store, case, v3, false);
                 let store_str = store.to_str().unwrap();
@@ -772,31 +774,37 @@ mod zarr_tests {
                 assert!(lazy_or_whole.reads_by_window());
                 assert!(!lazy.has_mask(), "zarr {ver}: explicit mask is false");
                 assert_eq!(lazy.read_mask(Window::full(4, 1), None).unwrap(), None);
+                assert_eq!(
+                    lazy.read_band_mask(1, Window::full(4, 1), None).unwrap(),
+                    [0, 255, 0, 255],
+                    "zarr {ver} ({}) mask",
+                    case.label()
+                );
 
-                let mask = lazy.read_band_mask(1, Window::full(4, 1), None).unwrap();
-                if mask != [0, 255, 0, 255] {
-                    mask_failures.push(format!("{ver}({}): mask={mask:?}", case.label()));
-                }
-
-                // 2. Missing chunk: fill_bytes encodes from parsed f64!
+                // 2. Missing chunk: fill_bytes synthesizes exact 64-bit integer fill and mask.
                 let miss_store = dir.path().join(format!("missing_{ver}_{}.zarr", case.label()));
                 write_zarr_fixture(&miss_store, case, v3, true);
                 let ds_miss = terrio::open_raster(miss_store.to_str().unwrap()).unwrap();
-                if !raster_data_eq(&ds_miss.raster.data, &case.chunked_four_pixels()) {
-                    missing_chunk_failures.push(format!("{ver}({}): {:?}", case.label(), ds_miss.raster.data));
-                }
+                assert!(
+                    raster_data_eq(&ds_miss.raster.data, &case.chunked_four_pixels()),
+                    "zarr {ver} ({}) missing chunk pixels: {:?}",
+                    case.label(),
+                    ds_miss.raster.data
+                );
+                let mut lazy_miss = terrio::open_raster_lazy(miss_store.to_str().unwrap()).unwrap();
+                assert_eq!(
+                    lazy_miss.read_band_mask(1, Window::full(4, 1), None).unwrap(),
+                    [0, 255, 0, 0],
+                    "zarr {ver} ({}) missing chunk mask",
+                    case.label()
+                );
             }
         }
-
-        // Baseline: ZarrSource lacks band_integer_nodata and parse_fill uses f64.
-        assert_eq!(mask_failures.len(), ALL_CASES.len() * 2, "unexpected mask passes: {mask_failures:?}");
-        assert_eq!(missing_chunk_failures.len(), ALL_CASES.len() * 2, "unexpected missing-chunk passes: {missing_chunk_failures:?}");
     }
 
     #[test]
-    fn zarr_writers_baseline_round_trip_failures() {
+    fn zarr_writers_preserve_exact_fill_value_and_masks() {
         let dir = tempfile::tempdir().unwrap();
-        let mut write_failures = Vec::new();
 
         for v3 in [false, true] {
             let (ver, fmt_opt) = if v3 { ("v3", "ZARR_V3") } else { ("v2", "ZARR_V2") };
@@ -815,41 +823,53 @@ mod zarr_tests {
                 // 1. write_raster_dataset
                 let dst_ds = dir.path().join(format!("w_ds_{ver}_{}.zarr", case.label()));
                 terrio::write_raster_dataset(&ds, dst_ds.to_str().unwrap(), &opts).unwrap();
-                let fv_ds = read_written_zarr_fill_value(&dst_ds, v3);
-                if fv_ds != zarr_fill_json(case) {
-                    write_failures.push(format!("write_raster_dataset({ver}, {}): fill_value={fv_ds}", case.label()));
-                }
+                assert_eq!(read_written_zarr_fill_value(&dst_ds, v3), zarr_fill_json(case));
+                assert_lazy_read_and_masks(
+                    &mut terrio::open_raster_lazy(dst_ds.to_str().unwrap()).unwrap(),
+                    case,
+                    "zarr write_raster_dataset",
+                );
 
                 // 2. LazyRaster::write
                 let dst_lazy = dir.path().join(format!("w_lazy_{ver}_{}.zarr", case.label()));
                 lazy.write(dst_lazy.to_str().unwrap(), &opts).unwrap();
-                let fv_lazy = read_written_zarr_fill_value(&dst_lazy, v3);
-                if fv_lazy != zarr_fill_json(case) {
-                    write_failures.push(format!("LazyRaster::write({ver}, {}): fill_value={fv_lazy}", case.label()));
-                }
+                assert_eq!(read_written_zarr_fill_value(&dst_lazy, v3), zarr_fill_json(case));
+                assert_lazy_read_and_masks(
+                    &mut terrio::open_raster_lazy(dst_lazy.to_str().unwrap()).unwrap(),
+                    case,
+                    "zarr LazyRaster::write",
+                );
 
                 // 3. ZarrWriter::create
                 let dst_zw = dir.path().join(format!("w_zw_{ver}_{}.zarr", case.label()));
                 let zw = ZarrWriter::create(dst_zw.to_str().unwrap(), &ds, &opts).unwrap();
                 zw.write_block([0, 0, 0], [1, 1, 4], &ds.raster.data).unwrap();
                 zw.finish().unwrap();
-                let fv_zw = read_written_zarr_fill_value(&dst_zw, v3);
-                if fv_zw != zarr_fill_json(case) {
-                    write_failures.push(format!("ZarrWriter({ver}, {}): fill_value={fv_zw}", case.label()));
-                }
+                assert_eq!(read_written_zarr_fill_value(&dst_zw, v3), zarr_fill_json(case));
+                assert_lazy_read_and_masks(&mut terrio::open_raster_lazy(dst_zw.to_str().unwrap()).unwrap(), case, "zarr ZarrWriter");
 
                 // 4. memory::write_raster_bytes (zipped Zarr)
                 let mem_zip = terrio::memory::write_raster_bytes(&ds, "out.zarr", &opts).unwrap();
-                assert!(!mem_zip.is_empty(), "memory::write_raster_bytes produces zipped Zarr");
+                let mut zip = zip::ZipArchive::new(Cursor::new(mem_zip)).unwrap();
+                let mut files = Vec::with_capacity(zip.len());
+                for i in 0..zip.len() {
+                    let mut entry = zip.by_index(i).unwrap();
+                    let name = entry.name().unwrap().to_string();
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                    files.push((name, bytes));
+                }
+                let meta_key = if v3 { "out.zarr/out/zarr.json" } else { "out.zarr/out/.zarray" };
+                let (_, meta_bytes) = files.iter().find(|(n, _)| n == meta_key).unwrap();
+                let meta_json: Value = serde_json::from_slice(meta_bytes).unwrap();
+                assert_eq!(meta_json["fill_value"], zarr_fill_json(case));
+                let mem_ds = terrio::memory::open_zarr_store(files).unwrap();
+                assert_lazy_read_and_masks(&mut LazyRaster::from(mem_ds), case, "zarr write_raster_bytes");
             }
         }
-
-        // Baseline: Zarr write_store / fill_json / fill_bytes encode from f64.
-        assert_eq!(write_failures.len(), ALL_CASES.len() * 2 * 3, "unexpected Zarr write passes: {write_failures:?}");
     }
 
     #[test]
-    #[ignore = "Zarr reader/mask/missing-chunk/writer pass fill_value through f64, corrupting -9223372036854775806i64, 18446744073709551614u64, and 2^53+1 — fails with: cargo test -p terrio --test exact_integer_nodata zarr_exact_roundtrip_target -- --ignored"]
     fn zarr_exact_roundtrip_target() {
         let dir = tempfile::tempdir().unwrap();
         for v3 in [false, true] {
@@ -877,5 +897,120 @@ mod zarr_tests {
                 assert_lazy_read_and_masks(&mut reopened, case, &format!("zarr {ver} reopened"));
             }
         }
+    }
+}
+
+// ============================================================================
+// Cross-format integrated round trips (GeoTIFF -> netCDF -> Zarr v2/v3 -> COG)
+// ============================================================================
+
+#[cfg(all(feature = "netcdf-hdf5", feature = "zarr"))]
+#[test]
+fn cross_format_exact_integer_nodata_round_trips() {
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    for case in ALL_CASES {
+        let label = case.label();
+        let expected_json = match case {
+            Int64Case::Signed { nodata, .. } => json!(nodata),
+            Int64Case::Unsigned { nodata, .. } => json!(nodata),
+        };
+
+        let tif_src = dir.path().join(format!("{label}_src.tif"));
+        std::fs::write(&tif_src, build_tiff_with_exact_nodata(case, false)).unwrap();
+
+        // Lazy chain: GeoTIFF -> netCDF (NC4) -> Zarr v2 -> Zarr v3 -> COG
+        let nc_path = dir.path().join(format!("{label}_lazy.nc"));
+        let z2_path = dir.path().join(format!("{label}_lazy_v2.zarr"));
+        let z3_path = dir.path().join(format!("{label}_lazy_v3.zarr"));
+        let cog_path = dir.path().join(format!("{label}_lazy.cog.tif"));
+
+        let mut lazy_tif = terrio::open_raster_lazy(tif_src.to_str().unwrap()).unwrap();
+        lazy_tif
+            .write(
+                nc_path.to_str().unwrap(),
+                &RasterWriteOptions {
+                    driver: Some(RasterDriver::NetCDF),
+                    creation_options: vec![("FORMAT".into(), "NC4".into())],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let md = terrio::multidim::open(nc_path.to_str().unwrap()).unwrap();
+        let nc_arr = md.root.arrays_recursive().into_iter().find(|a| a.info.name == "Band1").unwrap();
+        assert_eq!(nc_arr.info.attributes.get("_FillValue"), Some(&expected_json));
+
+        let mut lazy_nc = terrio::open_raster_lazy(nc_path.to_str().unwrap()).unwrap();
+        assert_lazy_read_and_masks(&mut lazy_nc, case, "cross-format lazy netcdf");
+        lazy_nc
+            .write(
+                z2_path.to_str().unwrap(),
+                &RasterWriteOptions {
+                    driver: Some(RasterDriver::Zarr),
+                    creation_options: vec![("FORMAT".into(), "ZARR_V2".into())],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let z2_meta: Value = serde_json::from_slice(&std::fs::read(z2_path.join(format!("{label}_lazy_v2/.zarray"))).unwrap()).unwrap();
+        assert_eq!(z2_meta["fill_value"], expected_json);
+
+        let mut lazy_z2 = terrio::open_raster_lazy(z2_path.to_str().unwrap()).unwrap();
+        assert_lazy_read_and_masks(&mut lazy_z2, case, "cross-format lazy zarr v2");
+        lazy_z2
+            .write(
+                z3_path.to_str().unwrap(),
+                &RasterWriteOptions {
+                    driver: Some(RasterDriver::Zarr),
+                    creation_options: vec![("FORMAT".into(), "ZARR_V3".into())],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let z3_meta: Value = serde_json::from_slice(&std::fs::read(z3_path.join(format!("{label}_lazy_v3/zarr.json"))).unwrap()).unwrap();
+        assert_eq!(z3_meta["fill_value"], expected_json);
+
+        let mut lazy_z3 = terrio::open_raster_lazy(z3_path.to_str().unwrap()).unwrap();
+        assert_lazy_read_and_masks(&mut lazy_z3, case, "cross-format lazy zarr v3");
+        lazy_z3.write(cog_path.to_str().unwrap(), &RasterWriteOptions { driver: Some(RasterDriver::Cog), ..Default::default() }).unwrap();
+        assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&cog_path).unwrap()).as_deref(), Some(case.nodata_str().as_str()));
+        assert_lazy_read_and_masks(&mut terrio::open_raster_lazy(cog_path.to_str().unwrap()).unwrap(), case, "cross-format lazy cog");
+
+        // Materialized chain: GeoTIFF -> Zarr v3 -> netCDF (NC4) -> GeoTIFF
+        let mat_z3 = dir.path().join(format!("{label}_mat_v3.zarr"));
+        let mat_nc = dir.path().join(format!("{label}_mat.nc"));
+        let mat_tif = dir.path().join(format!("{label}_mat.tif"));
+
+        let ds_tif = terrio::open_raster(tif_src.to_str().unwrap()).unwrap();
+        terrio::write_raster_dataset(
+            &ds_tif,
+            mat_z3.to_str().unwrap(),
+            &RasterWriteOptions {
+                driver: Some(RasterDriver::Zarr),
+                creation_options: vec![("FORMAT".into(), "ZARR_V3".into())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ds_z3 = terrio::open_raster(mat_z3.to_str().unwrap()).unwrap();
+        terrio::write_raster_dataset(
+            &ds_z3,
+            mat_nc.to_str().unwrap(),
+            &RasterWriteOptions {
+                driver: Some(RasterDriver::NetCDF),
+                creation_options: vec![("FORMAT".into(), "NC4".into())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ds_nc = terrio::open_raster(mat_nc.to_str().unwrap()).unwrap();
+        terrio::write_raster_dataset(&ds_nc, mat_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&mat_tif).unwrap()).as_deref(), Some(case.nodata_str().as_str()));
+        assert_lazy_read_and_masks(
+            &mut terrio::open_raster_lazy(mat_tif.to_str().unwrap()).unwrap(),
+            case,
+            "cross-format materialized tif",
+        );
     }
 }

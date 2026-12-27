@@ -20,6 +20,8 @@ Suites:
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
     integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
+    exact-integer-nodata  exact signed and unsigned 64-bit integer nodata round trips across
+                      GeoTIFF, COG, and Zarr v2/v3 (compare_exact_integer_nodata_with_gdal.py)
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
@@ -1415,6 +1417,41 @@ def suite_integer_nodata_masks(ctx):
     else:
         status, detail = NOT_COMPARED, "needs landsat7.tif"
     suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
+    return suite
+
+
+def suite_exact_integer_nodata(ctx):
+    """Compare exact 64-bit integer nodata round trips and raw typed metadata against GDAL 3.13.3."""
+    suite = Suite(
+        "exact-integer-nodata",
+        "Exact 64-bit integer nodata round trips",
+        "GDAL 3.13.3 + raw TIFF/Zarr metadata",
+        "Signed and unsigned 64-bit integer nodata values whose float64 projections collide with "
+        "adjacent valid pixels (-9223372036854775806, 18446744073709551614, ±(2^53+1)) across "
+        "GeoTIFF, COG, and Zarr v2/v3: raw persisted metadata (TIFF tag 42113 ASCII; Zarr JSON "
+        "integer fill_value), GDAL GetNoDataValueAsInt64/GetNoDataValueAsUInt64, pixel values, "
+        "and GetMaskBand() match exactly. Unsupported GDAL paths (Zarr UInt64 > i64::MAX and "
+        "unavailable GDAL netCDF driver) are reported as not compared and verified natively.",
+    )
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = f"GDAL {version.strip()} + raw TIFF/Zarr metadata"
+    rc, out, err = run(
+        [sys.executable, str(SCRIPTS / "compare_exact_integer_nodata_with_gdal.py"), ctx.data, "--terrio", ctx.terrio, "--json"]
+    )
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out) or f"comparison exited {rc} without JSON"
+        return suite
+    status_map = {"identical": IDENTICAL, "not compared": NOT_COMPARED}
+    for r in results:
+        suite.cases.append(Case(r["group"], r["name"], status_map.get(r["status"], DIFFERS), r.get("detail", "")))
+    if rc and not any(c.status == DIFFERS for c in suite.cases):
+        suite.error = tail(err or out) or f"comparison exited {rc}"
     return suite
 
 
@@ -5692,6 +5729,7 @@ SUITES = OrderedDict(
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
         ("integer-nodata-masks", suite_integer_nodata_masks),
+        ("exact-integer-nodata", suite_exact_integer_nodata),
         ("warp-policy", suite_warp_policy),
         ("warp-matrix", suite_warp_matrix),
         ("benchmark-metadata", suite_benchmark_metadata),
