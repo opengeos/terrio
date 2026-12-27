@@ -425,7 +425,11 @@ JPEG 2000 is decoded and encoded with the Rust port of OpenJPEG, the codec of GD
 driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). A window of a tiled file on
 disk keeps the bytes of a tile it covers in part in the block cache (`TERRIO_CACHEMAX`) for the
 reader's next windows, when they take at most a quarter of the cache and at most 16 MiB, so a
-later window of the reader that shares such a tile does not read it again. Georeferencing comes from
+later window of the reader that shares such a tile does not read it again. A tile written in more
+tile-parts than its headers declare (`TNsot`) is read whole. One case is not found at once: a remote
+file without `TLM` markers whose tiles seem complete, but have another part further on. Looking for
+such parts would cost a request for each, so a window can lack one, without an error, until a later
+read meets it. A local copy of the file is read right. Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
 sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written

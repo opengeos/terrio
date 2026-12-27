@@ -1068,6 +1068,11 @@ impl Drop for Jp2Window {
     }
 }
 
+/// The number of a tile's parts, as `TNsot` holds it: the index gives a tile at most 255.
+fn part_count(parts: &[tile_index::TilePart]) -> u8 {
+    u8::try_from(parts.len()).unwrap_or(u8::MAX)
+}
+
 /// The most bytes of tiles an open file keeps in [`crate::block_cache`], whatever the cache's
 /// size: its least recently used are dropped first. Enough for the tiles that 16 windows of 512 x
 /// 512 spread over a 4096 x 4096 file in tiles of 1024 x 1024 visit (about 21 MB in one band of 16
@@ -1130,7 +1135,9 @@ impl Jp2Window {
         } else {
             None
         };
-        let tile_index = layout.as_ref().map(|l| std::sync::Mutex::new(tile_index::TileIndex::new(l, &inspected.tlm_segments)));
+        // Each header of a remote file can cost a request.
+        let walk = !source.is_remote();
+        let tile_index = layout.as_ref().map(|l| std::sync::Mutex::new(tile_index::TileIndex::new(l, &inspected.tlm_segments, walk)));
         let mut header = header;
         let mut reader = Self {
             referenced: gt.is_some(),
@@ -1220,7 +1227,10 @@ impl Jp2Window {
         let (Some(layout), Some(mutex)) = (&self.layout, &self.tile_index) else {
             return Ok(None);
         };
-        for _ in 0..2 {
+        // At most four passes: one that finds the TLM wrong, one that finds the declared numbers of
+        // tile-parts wrong, one that another read of the file overtakes, and the one that resolves
+        // the tiles.
+        for _ in 0..4 {
             let resolved = {
                 let mut index = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 index.resolve(tile_ids, layout, || self.source.open())?
@@ -1263,8 +1273,24 @@ impl Jp2Window {
             }
             #[cfg(remote)]
             if let StreamSource::Http(reader) = &self.source {
-                let ranges: Vec<(u64, u64)> = resolved.per_tile.iter().flat_map(|parts| parts.iter().map(|p| (p.offset, p.len))).collect();
+                let ranges: Vec<(u64, u64)> = resolved
+                    .per_tile
+                    .iter()
+                    .flat_map(|parts| parts.iter().map(|p| (p.offset, p.len)))
+                    // The next header, looked at below: with the tile-part it follows, not on its own.
+                    .chain(resolved.next_sot.map(|at| (at, 12)))
+                    .collect();
                 reader.prefetch(&ranges)?;
+            }
+            if resolved.next_sot.is_some() {
+                let mut stream = self.source.open()?;
+                if mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).look_past(stream.as_mut(), layout)? {
+                    continue;
+                }
+            }
+            // The index was not locked meanwhile: another read may have found more parts.
+            if !mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).still_gives(tile_ids, &resolved.per_tile) {
+                continue;
             }
             return Ok(Some(resolved.per_tile));
         }
@@ -1308,11 +1334,14 @@ impl Jp2Window {
         if !file {
             return Ok(None);
         }
-        if let Some(kept) = crate::block_cache::get(self.cache_handle, 0, tile) {
+        let Some(len) = parts.iter().try_fold(0u64, |n, p| n.checked_add(p.len)) else { return Ok(None) };
+        // Kept bytes of another length are from before the index found one more part of the tile.
+        if let Some(kept) = crate::block_cache::get(self.cache_handle, 0, tile)
+            && kept.dims.0 as u64 == len
+        {
             return Ok(Some(kept));
         }
         let most = crate::block_cache::max_bytes().min(KEPT_PER_FILE);
-        let Some(len) = parts.iter().try_fold(0u64, |n, p| n.checked_add(p.len)) else { return Ok(None) };
         if len == 0 || len > most / 4 || area == self.tile_area(tile) {
             return Ok(None);
         }
@@ -1320,7 +1349,9 @@ impl Jp2Window {
         let mut stream = self.source.open()?;
         for p in parts {
             stream.seek(SeekFrom::Start(p.offset))?;
+            let start = bytes.len();
             stream.as_mut().take(p.len).read_to_end(&mut bytes)?;
+            tile_index::with_part_count(&mut bytes[start..], 0, part_count(parts));
         }
         // A file shorter than its tile index: read from the file, as without keeping.
         if bytes.len() as u64 != len {
@@ -1336,6 +1367,7 @@ impl Jp2Window {
     fn decode(&self, area: [u32; 4], reduce: u32, tile: Option<(u32, &[tile_index::TilePart])>) -> Result<(usize, usize, RasterData)> {
         if let (Some(layout), Some((id, parts))) = (&self.layout, tile) {
             let kept = self.kept_tile(id, parts, area)?;
+            let count = part_count(parts);
             let whole;
             let (mut stream, parts): (Box<dyn codec::ReadSeek + '_>, &[tile_index::TilePart]) = match kept.as_deref() {
                 Some(crate::block_cache::CachedChunk { samples: tiff::decoder::DecodingResult::U8(bytes), .. }) => {
@@ -1346,13 +1378,12 @@ impl Jp2Window {
                 }
                 _ => (self.source.open()?, parts),
             };
-            if let Some(mut subset) = tile_index::TileSubsetStream::new(stream.as_mut(), self.j2k, layout, parts) {
+            if let Some(mut subset) = tile_index::TileSubsetStream::new(stream.as_mut(), self.j2k, layout, parts, count) {
                 let subset_len = subset.total_len();
                 match codec::decode_area(&mut subset, subset_len, self.j2k, Some(area), reduce, self.alpha, self.preserve_band_order) {
                     Ok(decoded) => return Ok(decoded),
                     Err(Error::InvalidData(_)) if !subset.had_io_error() => {
-                        // Fall back to unfiltered decoding for non-conformant codestreams (such as
-                        // TPsot == TNsot files that OpenJPEG corrects by scanning ahead).
+                        // Fall back to unfiltered decoding for non-conformant codestreams.
                         // Stream I/O errors surface as `Error::Io` from `codec::with_codec` and
                         // also set `subset.had_io_error()`, so they never disable the tile index.
                         self.disable_tile_index();
@@ -3614,7 +3645,7 @@ mod tests {
             codestream_end: cs_eof.len() as u64,
             num_tiles: 2,
         };
-        let mut index_eof = tile_index::TileIndex::new(&layout_eof, &[]);
+        let mut index_eof = tile_index::TileIndex::new(&layout_eof, &[], false);
         let res0 = index_eof.resolve(&[0], &layout_eof, || Ok(Box::new(std::io::Cursor::new(cs_eof.clone())))).unwrap();
         assert!(res0.is_none(), "truncated tile 0 (1 of 2 parts at EOF) must withhold its plan");
         let res1 = index_eof.resolve(&[1], &layout_eof, || Ok(Box::new(std::io::Cursor::new(cs_eof.clone())))).unwrap();
@@ -3632,7 +3663,7 @@ mod tests {
             codestream_end: cs_early_eoc.len() as u64,
             num_tiles: 2,
         };
-        let mut index_eoc = tile_index::TileIndex::new(&layout_eoc, &[]);
+        let mut index_eoc = tile_index::TileIndex::new(&layout_eoc, &[], false);
         let res_eoc = index_eoc.resolve(&[0], &layout_eoc, || Ok(Box::new(std::io::Cursor::new(cs_early_eoc.clone())))).unwrap();
         assert!(res_eoc.is_none(), "tile 0 declaring TNsot=2 with only 1 part before EOC must withhold its plan");
 
@@ -3646,7 +3677,7 @@ mod tests {
             codestream_end: cs_unknown.len() as u64,
             num_tiles: 2,
         };
-        let mut index_unknown = tile_index::TileIndex::new(&layout_unknown, &[]);
+        let mut index_unknown = tile_index::TileIndex::new(&layout_unknown, &[], false);
         let res_unknown = index_unknown.resolve(&[0], &layout_unknown, || Ok(Box::new(std::io::Cursor::new(cs_unknown.clone())))).unwrap();
         let res_unknown = res_unknown.expect("tile with TNsot=0 should resolve once EOC is reached");
         assert_eq!(res_unknown.per_tile[0].len(), 1);
@@ -3714,7 +3745,7 @@ mod tests {
             codestream_end: cs.len() as u64,
             num_tiles,
         };
-        let mut index = tile_index::TileIndex::new(&layout, &[]);
+        let mut index = tile_index::TileIndex::new(&layout, &[], false);
         let mut requested: Vec<u32> = (0..2048).collect();
         requested.extend_from_slice(&[0, 100, 2047]); // duplicates
         let max_read = Arc::new(AtomicU64::new(0));
@@ -3744,7 +3775,7 @@ mod tests {
             codestream_end: cs_tnsot0.len() as u64,
             num_tiles: 2,
         };
-        let mut index0 = tile_index::TileIndex::new(&layout0, &[]);
+        let mut index0 = tile_index::TileIndex::new(&layout0, &[], false);
         let res0 = index0.resolve(&[0, 1], &layout0, || Ok(Box::new(std::io::Cursor::new(cs_tnsot0.clone())))).unwrap().unwrap();
         assert_eq!(res0.per_tile[0].len(), 2, "TNsot=0 tile must stay pending until EOC to collect all parts");
         assert_eq!(res0.per_tile[1].len(), 1);
@@ -3786,6 +3817,326 @@ mod tests {
                 panic!("expected U16 raster data");
             };
             assert_eq!(got.as_slice(), cut_window_u16(&pixels, w, x, y, ww, wh).as_slice());
+        }
+    }
+
+    /// Declares `by` tile-parts fewer than each tile has (one at least), as some writers do.
+    fn lower_tnsot(j2k: &[u8], by: u8) -> Vec<u8> {
+        let (_, parts) = scan_j2k_tile_parts(j2k);
+        let mut out = j2k.to_vec();
+        for &(_, off, _) in &parts {
+            out[off + 11] = out[off + 11].saturating_sub(by).max(1);
+        }
+        out
+    }
+
+    /// 512 x 512 16-bit pixels and their codestream: 16 tiles, each in several tile-parts, one per
+    /// resolution level, tile after tile, without `TLM`.
+    fn multi_part_u16() -> (Vec<i32>, Vec<u8>) {
+        let pixels = noisy_u16_pixels(512, 512);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let j2k = strip_tlm_markers(&codec::encode_with_tiling(512, 512, &comp, false, &opts, Some((128, 128)), Some(b'R')).unwrap());
+        let (_, parts) = scan_j2k_tile_parts(&j2k);
+        assert!(parts.len() >= 3 * 16, "expected three tile-parts per tile or more, got {}", parts.len());
+        assert_eq!(usize::from(j2k[parts[0].1 + 11]) * 16, parts.len());
+        (pixels, j2k)
+    }
+
+    /// Regression test: a tile with more tile-parts than its `SOT` headers declare (`TNsot`) kept
+    /// only the declared ones, and its pixels came back wrong without an error. Every tile-part
+    /// belongs to the tile its `Isot` names, in any order of the tile-parts and with a `TLM`.
+    #[test]
+    fn tile_parts_past_the_declared_number_are_read() {
+        let (pixels, contiguous) = multi_part_u16();
+        let interleaved = interleave_tile_parts(&contiguous);
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for (order, sound) in [("contiguous", &contiguous), ("interleaved", &interleaved)] {
+            // The last declares one for each tile, as a file of whole tiles does.
+            for by in [1u8, 2, u8::MAX] {
+                let low = lower_tnsot(sound, by);
+                cases.push((format!("{order} -{by}"), low.clone()));
+                cases.push((format!("{order} -{by}, Psot 0"), set_last_psot_zero(&low)));
+                cases.push((format!("{order} -{by}, TLM"), j2k_with_tlm(&low, 2, 1, 2)));
+            }
+            // The first tile-part of each tile declares none, the others one too few.
+            let mut mixed = lower_tnsot(sound, 1);
+            for &(_, off, _) in &scan_j2k_tile_parts(sound).1 {
+                if mixed[off + 10] == 0 {
+                    mixed[off + 11] = 0;
+                }
+            }
+            cases.push((format!("{order}, mixed"), mixed));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (label, j2k) in cases {
+            let path = dir.path().join("low.jp2");
+            std::fs::write(&path, wrap_jp2(512, 512, 16, false, &j2k)).unwrap();
+            // Each window is the first read of a file just opened, in part of a tile or whole tiles.
+            for (x, y, w, h) in [(0, 0, 64, 64), (384, 384, 128, 128), (100, 100, 60, 60), (256, 0, 128, 128), (0, 0, 512, 512)] {
+                for source in [StreamSource::Bytes(j2k.clone().into()), StreamSource::File(path.clone())] {
+                    let (reader, _) = Jp2Window::open(source).unwrap();
+                    // Twice, the second from what the reader kept.
+                    for _ in 0..2 {
+                        let RasterData::U16(got) = reader.read_level(0, crate::Window::new(x, y, w, h), &[1]).unwrap() else {
+                            panic!("U16")
+                        };
+                        assert!(got == cut_window_u16(&pixels, 512, x, y, w, h), "{label}: window ({x},{y},{w},{h})");
+                    }
+                    let index = reader.tile_index.as_ref().unwrap().lock().unwrap();
+                    assert!(!index.is_disabled(), "{label}: read through the index");
+                    assert_eq!(index.is_from_tlm(), label.ends_with("TLM"), "{label}: a TLM that lists every part is kept");
+                }
+            }
+        }
+    }
+
+    /// A local file's tile-part headers are read once, at its first window, whether that is part of a
+    /// tile or the whole image, whose tiles take that pass anyway. With `TLM` only those of the
+    /// window's tiles are read, and a file of one tile has no index to fill.
+    #[test]
+    fn a_local_file_is_walked_once() {
+        use std::io::{self, Read, Seek, SeekFrom};
+        use std::sync::{Arc, Mutex};
+
+        /// Keeps the position of each read of a header's 12 bytes.
+        struct Headers(io::Cursor<Arc<[u8]>>, Arc<Mutex<Vec<u64>>>);
+        impl Read for Headers {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if buf.len() == 12 {
+                    self.1.lock().unwrap().push(self.0.position());
+                }
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Headers {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+
+        let (pixels, contiguous) = multi_part_u16();
+        let headers = |j2k: &[u8], first: crate::Window| {
+            let (data, seen): (Arc<[u8]>, _) = (j2k.into(), Arc::new(Mutex::new(Vec::new())));
+            let source = StreamSource::Custom({
+                let seen = seen.clone();
+                Arc::new(move || Ok(Box::new(Headers(io::Cursor::new(data.clone()), seen.clone()))))
+            });
+            let (reader, _) = Jp2Window::open(source).unwrap();
+            let starts: Vec<u64> = scan_j2k_tile_parts(j2k).1.iter().map(|p| p.1 as u64).collect();
+            [first, crate::Window::new(448, 448, 64, 64)].map(|w| {
+                seen.lock().unwrap().clear();
+                let RasterData::U16(got) = reader.read_level(0, w, &[1]).unwrap() else { panic!("U16") };
+                assert!(got == cut_window_u16(&pixels, 512, w.x, w.y, w.width, w.height));
+                seen.lock().unwrap().iter().filter(|at| starts.contains(at)).count()
+            })
+        };
+        let all = scan_j2k_tile_parts(&contiguous).1.len();
+        assert_eq!(headers(&contiguous, crate::Window::new(0, 0, 64, 64)), [all, 0]);
+        assert_eq!(headers(&contiguous, crate::Window::full(512, 512)), [all, 0]);
+        assert_eq!(headers(&j2k_with_tlm(&contiguous, 2, 1, 1), crate::Window::new(0, 0, 64, 64)), [all / 16, all / 16]);
+
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let one = codec::encode_with_tiling(512, 512, &comp, false, &opts, None, None).unwrap();
+        let (reader, _) = Jp2Window::open(StreamSource::Bytes(one.into())).unwrap();
+        assert!(reader.tile_index.is_none());
+    }
+
+    /// In a remote file, which is not walked for it, tiles that declare one tile-part and have more,
+    /// apart from each other, look like sound ones until another tile-part of a finished tile is
+    /// met: from then on every tile is read whole, those already read included.
+    #[cfg(remote)]
+    #[test]
+    fn a_tile_part_met_later_completes_tiles_already_read() {
+        let _guard = crate::http::cache_test_guard();
+        crate::http::clear_cache();
+        let (pixels, contiguous) = multi_part_u16();
+        let (base, _) = crate::http::test_server(lower_tnsot(&interleave_tile_parts(&contiguous), u8::MAX));
+        let mut lazy = crate::open_raster_lazy(&format!("{base}/one.j2k")).unwrap();
+        let mut read = |x, y| {
+            let got = lazy.read_window(crate::Window::new(x, y, 64, 64), &Default::default()).unwrap();
+            got.raster.data_u16().unwrap() == cut_window_u16(&pixels, 512, x, y, 64, 64)
+        };
+        assert!(!read(0, 0), "the limit docs/formats.md states");
+        // The last tile: the tile-part after its first is tile 0's second.
+        assert!(read(448, 448));
+        assert!(read(0, 0));
+    }
+
+    /// A file cut short after a tile's last part gives that tile, also when the scan goes on past
+    /// it because the tiles' parts lie apart, and an error for a tile it cuts.
+    #[test]
+    fn a_file_cut_short_gives_the_tiles_before_the_cut() {
+        let (pixels, contiguous) = multi_part_u16();
+        let j2k = interleave_tile_parts(&contiguous);
+        let (_, parts) = scan_j2k_tile_parts(&j2k);
+        let cut = &j2k[..parts[parts.len() - 5].1 + 100];
+        let (reader, _) = Jp2Window::open(StreamSource::Bytes(cut.into())).unwrap();
+        for _ in 0..2 {
+            let RasterData::U16(got) = reader.read_level(0, crate::Window::new(0, 0, 64, 64), &[1]).unwrap() else { panic!("U16") };
+            assert!(got == cut_window_u16(&pixels, 512, 0, 0, 64, 64));
+            assert!(reader.read_level(0, crate::Window::new(448, 448, 64, 64), &[1]).is_err());
+        }
+    }
+
+    /// Declared numbers of tile-parts cost nothing by themselves, a file whose tile-parts lie apart
+    /// is walked once, and a tile has at most 255 tile-parts, as `TNsot` can count no more.
+    #[test]
+    fn declared_numbers_of_tile_parts_are_claims() {
+        let sot = |isot: u16, tpsot: u8, tnsot: u8| -> Vec<u8> {
+            let mut out = vec![0xff, 0x90, 0, 10];
+            out.extend(isot.to_be_bytes());
+            out.extend(14u32.to_be_bytes());
+            out.extend([tpsot, tnsot, 0xff, 0x93]);
+            out
+        };
+        let resolve = |headers: &[(u16, u8, u8)], tile: u32| {
+            let mut cs: Vec<u8> = headers.iter().flat_map(|&(i, p, n)| sot(i, p, n)).collect();
+            cs.extend([0xff, 0xd9]);
+            let layout = tile_index::CodestreamLayout {
+                jp2_prefix: Vec::new(),
+                main_header: Vec::new(),
+                first_sot: 0,
+                codestream_end: cs.len() as u64,
+                num_tiles: 2,
+            };
+            let mut index = tile_index::TileIndex::new(&layout, &[], false);
+            let mut resolve = || index.resolve(&[tile], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap();
+            resolve()?;
+            let again = index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap();
+            let resolved = index.resolve(&[tile], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap()?;
+            assert!(resolved.next_sot.is_none(), "looked at once");
+            Some((resolved.per_tile[0].len(), again))
+        };
+        // Sound: the header after tile 0 is tile 1's.
+        assert_eq!(resolve(&[(0, 0, 2), (0, 1, 2), (1, 0, 1)], 0), Some((2, false)));
+        // One part more than declared, right after or after another tile's.
+        assert_eq!(resolve(&[(0, 0, 1), (0, 1, 1), (1, 0, 1)], 0), Some((2, true)));
+        assert_eq!(resolve(&[(0, 0, 2), (1, 0, 2), (0, 1, 2), (1, 1, 2), (0, 2, 2)], 0), Some((3, false)));
+        // Declared numbers that differ: the largest has to be there.
+        assert_eq!(resolve(&[(0, 0, 1), (0, 1, 3), (0, 2, 1), (1, 0, 1)], 0), Some((3, true)));
+        assert_eq!(resolve(&[(0, 0, 1), (0, 1, 255), (1, 0, 1)], 0), None);
+        // 255 parts, and one that TPsot cannot number.
+        let mut most: Vec<(u16, u8, u8)> = (0..255).map(|p| (0, p, 1)).collect();
+        assert_eq!(resolve(&most, 0), Some((255, true)));
+        most.push((0, 255, 1));
+        assert_eq!(resolve(&most, 0), None);
+    }
+
+    /// Tile-parts resolved for one read are out of date once another read of the file finds that its
+    /// tiles have more, though the header after them was looked at by then.
+    #[test]
+    fn tile_parts_another_read_finds_are_not_missed() {
+        // Two tiles of two tile-parts each, apart from each other, that declare one.
+        let mut cs = Vec::new();
+        for (isot, tpsot) in [(0u16, 0u8), (1, 0), (0, 1), (1, 1)] {
+            cs.extend([0xff, 0x90, 0, 10]);
+            cs.extend(isot.to_be_bytes());
+            cs.extend(14u32.to_be_bytes());
+            cs.extend([tpsot, 1, 0xff, 0x93]);
+        }
+        cs.extend([0xff, 0xd9]);
+        let layout = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs.len() as u64,
+            num_tiles: 2,
+        };
+        let mut index = tile_index::TileIndex::new(&layout, &[], false);
+        let resolve = |index: &mut tile_index::TileIndex, tile| {
+            index.resolve(&[tile], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap().unwrap().per_tile
+        };
+        let first = resolve(&mut index, 0);
+        assert_eq!(first[0].len(), 1);
+        assert!(index.still_gives(&[0], &first));
+        // The other read meets tile 0's second part, first as the header after its own tile.
+        resolve(&mut index, 1);
+        assert!(index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap());
+        assert!(!index.still_gives(&[0], &first), "the counts are known to be wrong");
+        assert_eq!(resolve(&mut index, 1)[0].len(), 2);
+        assert!(!index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap(), "nothing left to look at");
+        assert!(!index.still_gives(&[0], &first), "a part is missing");
+        let again = resolve(&mut index, 0);
+        assert_eq!(again[0].len(), 2);
+        assert!(index.still_gives(&[0], &again));
+    }
+
+    /// Over HTTP, a tile with more tile-parts than declared is read whole, and a sound file takes
+    /// the requests it took when the declared number ended a tile: looking at the header after a
+    /// tile sends none of its own. A sound file whose tiles lie in pieces between each other is
+    /// walked to its end, once.
+    #[cfg(remote)]
+    #[test]
+    fn http_reads_tile_parts_past_the_declared_number() {
+        let _guard = crate::http::cache_test_guard();
+        let (pixels, contiguous) = multi_part_u16();
+        let interleaved = interleave_tile_parts(&contiguous);
+        let windows = [(0, 0), (200, 200), (448, 448)];
+        let requests = |j2k: &[u8]| -> Vec<usize> {
+            crate::http::clear_cache();
+            let (base, log) = crate::http::test_server(j2k.to_vec());
+            let mut lazy = crate::open_raster_lazy(&format!("{base}/tiles.j2k")).unwrap();
+            let mut counts = vec![log.lock().unwrap().len()];
+            for (x, y) in windows {
+                let before = log.lock().unwrap().len();
+                let got = lazy.read_window(crate::Window::new(x, y, 64, 64), &Default::default()).unwrap();
+                assert!(got.raster.data_u16().unwrap() == cut_window_u16(&pixels, 512, x, y, 64, 64), "window ({x},{y})");
+                counts.push(log.lock().unwrap().len() - before);
+            }
+            counts
+        };
+        // Opening, then each window: as before the header after a tile was looked at.
+        assert_eq!(requests(&contiguous), [1, 1, 15, 7]);
+        assert_eq!(requests(&j2k_with_tlm(&contiguous, 2, 1, 1)), [1, 1, 4, 2]);
+        assert_eq!(requests(&j2k_with_tlm(&interleaved, 2, 1, 1)), [1, 3, 5, 2]);
+        // 1, 7, 10 and 5 when the scan stopped at the declared number.
+        assert_eq!(requests(&interleaved), [1, 22, 0, 0]);
+        for low in [&contiguous, &interleaved].map(|sound| lower_tnsot(sound, 1)) {
+            let counts = requests(&low);
+            assert_eq!(counts[2..], [0, 0], "walked once: {counts:?}");
+        }
+        assert_eq!(requests(&j2k_with_tlm(&lower_tnsot(&contiguous, 1), 2, 1, 1)), [1, 1, 4, 2]);
+        assert_eq!(requests(&j2k_with_tlm(&lower_tnsot(&interleaved, 1), 2, 1, 1)), [1, 3, 5, 2]);
+    }
+
+    /// A damaged extra tile-part (whose `TPsot >= TNsot`, with an invalid `Psot`) proves the file's
+    /// declared counts are wrong even before that part is stored, so `stop_at_damage` must disable
+    /// the index rather than finalizing earlier tiles at their declared counts.
+    #[test]
+    fn damaged_extra_tile_part_disables_index_instead_of_finalizing_other_tiles() {
+        let sot = |isot: u16, psot: u32, tpsot: u8, tnsot: u8| -> Vec<u8> {
+            let mut out = vec![0xff, 0x90, 0, 10];
+            out.extend(isot.to_be_bytes());
+            out.extend(psot.to_be_bytes());
+            out.extend([tpsot, tnsot, 0xff, 0x93]);
+            out
+        };
+        // A0, B0, damaged A1 (Psot < 12), then B1, all declaring TNsot = 1.
+        let mut cs = Vec::new();
+        cs.extend(sot(0, 14, 0, 1));
+        cs.extend(sot(1, 14, 0, 1));
+        cs.extend(sot(0, 4, 1, 1));
+        cs.extend(sot(1, 14, 1, 1));
+        cs.extend([0xff, 0xd9]);
+        let layout = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs.len() as u64,
+            num_tiles: 2,
+        };
+        for walk in [true, false] {
+            let mut index = tile_index::TileIndex::new(&layout, &[], walk);
+            if !walk {
+                let first = index.resolve(&[1], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap().unwrap();
+                assert_eq!(first.per_tile[0].len(), 1);
+                assert!(index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap());
+            }
+            let res = index.resolve(&[1], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap();
+            assert!(res.is_none(), "walk={walk}: damaged extra part must disable the index instead of finalizing tile 1");
+            assert!(index.is_disabled(), "walk={walk}: index must be disabled");
         }
     }
 }
