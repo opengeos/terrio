@@ -706,11 +706,19 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
     monkeypatch.setattr(_ahead._Sequence, "next", told)
     monkeypatch.setattr(_ahead._ReadAhead, "plan", in_order)
 
-    def stats(weighted=False, numpy_weights=False, batch_bytes=None, scheduler="threads"):
+    def settled():
+        # Reads the earlier computation started ahead may still be running on the pool's
+        # threads, and would be recorded as fetched by the one measured.
+        pool = _ahead._AHEAD._pool
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
         terrio.clear_http_cache()
         monkeypatch.setattr(_ahead, "_AHEAD", _ahead._ReadAhead())
         for seen in (fetched, read, ahead, guessed, planned):
             seen.clear()
+
+    def stats(weighted=False, numpy_weights=False, batch_bytes=None, scheduler="threads"):
+        settled()
         ds = txr.open_stac(items, ["red", "nir"], chunks=chunks, masked=True)
         ndvi = (ds.nir - ds.red) / (ds.nir + ds.red)
         weights = None
@@ -718,10 +726,7 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
             w_ds = txr.open_stac([weight_item], ["red"], chunks=chunks, masked=True)
             weights = w_ds.red.isel(time=0, drop=True).astype("float32")
             weights = weights.compute() if numpy_weights else weights
-        terrio.clear_http_cache()
-        monkeypatch.setattr(_ahead, "_AHEAD", _ahead._ReadAhead())
-        for seen in (fetched, read, ahead, guessed, planned):
-            seen.clear()
+        settled()
         with dask.config.set(scheduler=scheduler, num_workers=2):
             out = ndvi.terrio.zonal_stats(
                 zones,
