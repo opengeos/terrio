@@ -275,7 +275,8 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         let mut roots: Vec<Vec<Option<String>>> = Vec::new();
         for (t, topic) in model.topics.iter().enumerate() {
             check_topic(topic)?;
-            let scope = Scope { model, topic: Some(topic) };
+            // Lookups use `orig` so two-part topic-qualified names (`LT.D`) still resolve in imported rounds.
+            let scope = Scope { model: orig, topic: Some(topic) };
             for domain in &topic.domains {
                 let name = names::table(&topic.name, &domain.name)?;
                 if let Some(table) = domain_table(&catalog, scope, domain, name, Some(&topic.name), &model.name)? {
@@ -299,7 +300,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
             let mut layout = associations::layout(model, t, &plan, &roots)?;
             for (k, own) in
-                structures::keys(&catalog, model, topic, &plan, &named, &mut outside, &mut foreign_keys)?.into_iter().enumerate()
+                structures::keys(&catalog, scope, model, &plan, &named, &mut outside, &mut foreign_keys)?.into_iter().enumerate()
             {
                 layout.keys[k].extend(own);
             }
@@ -1019,9 +1020,9 @@ mod tests {
         let lib = (
             "Lib.ili".to_string(),
             b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = DOMAIN C2 = COORD 2000000.000 .. 3000000.000, 1000000.000 .. 2000000.000; \
-              STRUCTURE Leaf = p : C2; END Leaf; STRUCTURE Holder = leaf : Lib.Leaf; END Holder; STRUCTURE Unused = u : TEXT*5; END Unused; \
+              STRUCTURE Leaf = p : C2; q : LT.C3; END Leaf; STRUCTURE Holder = leaf : Lib.Leaf; END Holder; STRUCTURE Unused = u : TEXT*5; END Unused; \
               STRUCTURE UnusedBase = a : TEXT*5; END UnusedBase; STRUCTURE UnusedChild EXTENDS UnusedBase = b : TEXT*5; END UnusedChild; \
-              TOPIC LT = CLASS K = k : TEXT*5; END K; STRUCTURE LS = s : TEXT*5; END LS; END LT; END Lib."
+              TOPIC LT = DOMAIN C3 = COORD 2000000.000 .. 3000000.000, 1000000.000 .. 2000000.000; CLASS K = k : TEXT*5; END K; STRUCTURE LS = s : TEXT*5; END LS; END LT; END Lib."
                 .to_vec(),
         );
         let main = |imports: &str, ty: &str| {
@@ -1030,8 +1031,9 @@ mod tests {
             let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
             import_interlis_ili2db_bytes(xtf.as_bytes(), Some(9377), &[("M.ili".into(), ili.into_bytes()), lib.clone()]).map(|r| r.0)
         };
-        // Written with the model or, after `IMPORTS UNQUALIFIED`, without it: only the structures that are used get a table.
-        for (imports, ty) in [("IMPORTS Lib;", "Lib.Holder"), ("IMPORTS UNQUALIFIED Lib;", "Holder")] {
+        // Written with the model, in a `BAG`, or after `IMPORTS UNQUALIFIED`: only the structures that are used get a table.
+        for (imports, ty) in [("IMPORTS Lib;", "Lib.Holder"), ("IMPORTS Lib;", "BAG OF Lib.Holder"), ("IMPORTS UNQUALIFIED Lib;", "Holder")]
+        {
             let bytes = main(imports, ty).unwrap();
             let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
             let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone());
@@ -1040,17 +1042,21 @@ mod tests {
                 sql_of("leaf").unwrap().contains(",holder_leaf INTEGER NULL") && sql_of("leaf").unwrap().contains(",p POINT NULL"),
                 "{imports}"
             );
-            assert!(
-                rows(&bytes, "gpkg_geometry_columns").contains(&vec![
-                    Value::Text("leaf".into()),
-                    Value::Text("p".into()),
-                    Value::Text("POINT".into()),
-                    Value::Int(9377),
-                    Value::Int(0),
-                    Value::Int(0),
-                ]),
-                "{imports}"
-            );
+            assert!(sql_of("leaf_q").unwrap().contains(",q POINT NULL"), "{imports}");
+            let geoms = rows(&bytes, "gpkg_geometry_columns");
+            for (table, col) in [("leaf", "p"), ("leaf_q", "q")] {
+                assert!(
+                    geoms.contains(&vec![
+                        Value::Text(table.into()),
+                        Value::Text(col.into()),
+                        Value::Text("POINT".into()),
+                        Value::Int(9377),
+                        Value::Int(0),
+                        Value::Int(0),
+                    ]),
+                    "{imports}: {table}.{col}"
+                );
+            }
             assert!(
                 sql_of("unused").is_none()
                     && sql_of("lt_k").is_none()

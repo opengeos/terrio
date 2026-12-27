@@ -88,11 +88,17 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSe
                 continue;
             }
             let Some(fm) = catalog.models.iter().position(|x| x.name == found.model.name) else { continue };
-            if !mains.contains(&m) && fm != m {
-                return Err(unsupported("a structure of another model that uses a structure of a third"));
-            }
-            if mains.contains(&fm) && fm != m {
-                return Err(unsupported("a structure of a main model used by another main model"));
+            if fm != m {
+                if !mains.contains(&m) {
+                    return Err(unsupported(if mains.contains(&fm) {
+                        "a structure of an imported model that uses a structure of a main model"
+                    } else {
+                        "a structure of another model that uses a structure of a third"
+                    }));
+                }
+                if mains.contains(&fm) {
+                    return Err(unsupported("a structure of a main model used by another main model"));
+                }
             }
             let Some(c) = catalog.models[fm].classes.iter().position(|c| c.name == found.class.name) else { continue };
             if used.insert((fm, c)) {
@@ -109,13 +115,14 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSe
 /// structure of another model go to `foreign_keys`, by the model and the place.
 pub(super) fn keys(
     catalog: &Catalog,
+    scope: Scope<'_>,
     model: &Model,
-    topic: &Topic,
     plan: &Plan,
     named: &[String],
     outside: &mut [Vec<Key>],
     foreign_keys: &mut HashMap<(String, usize), Vec<Key>>,
 ) -> Result<Vec<Vec<Key>>> {
+    let topic = scope.topic.expect("a topic");
     let n = topic.classes.len();
     let model_name = model.name.as_str();
     let mut keys: Vec<Vec<Key>> = (0..n).map(|_| Vec::new()).collect();
@@ -124,11 +131,8 @@ pub(super) fn keys(
         // A transient attribute is no column, and `ili2gpkg` writes no reference for it either.
         for attribute in class.attributes.iter().filter(|a| !a.transient) {
             let local = target(topic, model_name, attribute);
-            let other = if local.is_none() && outside_of(model, topic, attribute).is_none() {
-                foreign(catalog, Scope { model, topic: Some(topic) }, attribute)
-            } else {
-                None
-            };
+            let other =
+                if local.is_none() && outside_of(model, topic, attribute).is_none() { foreign(catalog, scope, attribute) } else { None };
             let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)).or(other.as_ref().map(|f| f.1)) else { continue };
             let structures = if local.is_some() { plan.tables_holding(structure) } else { vec![structure] };
             for k in structures {
