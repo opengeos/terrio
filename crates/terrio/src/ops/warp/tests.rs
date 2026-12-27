@@ -5635,6 +5635,74 @@ fn short_edges_imply_scales_above_half() {
     assert!(short > 40_000 && long > 40_000, "{short} short, {long} long");
 }
 
+/// The 64-bit FNV-1a hash of a file's values, as little-endian bytes.
+fn values_hash(path: &str) -> u64 {
+    let ds = crate::open_raster(path).unwrap();
+    let bytes: Vec<u8> = match &ds.raster.data {
+        RasterData::I16(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::F32(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        other => panic!("values of type {:?}", other.data_type()),
+    };
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// The kernel scales of the chunks of a MODIS sinusoidal tile warped to longitudes and latitudes, as
+/// GDAL 3.13.4 prints them (`CPL_DEBUG=WARP`, `gdalwarp -r bilinear`, `-wm 20` and `-wm 2000`):
+/// chunks of the same size have the same scales wherever they are.
+#[test]
+fn chunk_scales_do_not_depend_on_where_the_chunk_is() {
+    let src_srs = SpatialRef::parse("+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs").unwrap();
+    let dst_srs = SpatialRef::from_epsg(4326).unwrap();
+    let src_gt = [-8895604.157333, 231.65635826374987, 0.0, 4447802.078667, 0.0, -231.65635826395834];
+    let dst_gt = [-104.43258313171073, 0.0037763178290107597, 0.0, 39.99999999641088, 0.0, -0.0037763178290107597];
+    let bilinear = Resampling::Bilinear;
+    let rw = RegionWarp::new((4800, 4800), src_gt, &src_srs, &dst_srs, dst_gt, bilinear, 0.125, DataType::I16, vec![Some(-28672.0)], None)
+        .unwrap();
+    let mut ctx = rw.context();
+    (ctx.kernel_version, ctx.grid_invariant) = (KernelVersion::Gdal313, false);
+    for ((dx, dy, dw, dh), expected) in [
+        ((0, 0, 3125, 2648), (0.675550, 0.393430)),
+        ((3125, 0, 3125, 2648), (0.675550, 0.393430)),
+        ((0, 0, 97, 82), (0.718532, 0.359199)),
+        ((781, 0, 781, 1324), (0.695957, 0.372406)),
+        ((1562, 0, 781, 1324), (0.695957, 0.372406)),
+        ((195, 0, 195, 331), (0.713707, 0.361624)),
+        ((4687, 993, 195, 331), (0.713707, 0.361624)),
+    ] {
+        let (x, y) = ctx.scales(&Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: 4800, sh: 4800, raw_w: 4800.0, raw_h: 4800.0 });
+        let close = (x - expected.0).abs() < 1e-6 && (y - expected.1).abs() < 1e-6;
+        assert!(close, "{:?}: {x}, {y}, not {expected:?}", (dx, dy, dw, dh));
+    }
+}
+
+/// The chunk-dependent sampling of a sinusoidal tile that is reduced more than twofold along y
+/// has GDAL's values, at two memory limits that cut it into 9 and into 3 chunks. Reference: hashes
+/// of `gdalwarp -t_srs EPSG:4326 -r bilinear` 3.13.4's output with `-wm 100000` and `-wm 2000`.
+#[test]
+fn chunks_have_gdals_kernels_at_any_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let srs = SpatialRef::parse("+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs").unwrap();
+    let values = (0..300 * 300).map(|i| ((i % 300 * 37 + i / 300 * 91) % 251) as f64 * 100.0).collect();
+    let cfg = RasterConfig { cols: 300, rows: 300, bands: 1, nodata: -28672.0, data_type: DataType::I16, ..Default::default() };
+    let mut source = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+    source.raster.crs = srs.to_crs_info();
+    source.set_geo_transform([-8895604.157333, 231.65635826374987 * 16.0, 0.0, 4447802.078667, 0.0, -231.65635826395834 * 16.0]);
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    for (memory_limit, expected) in [(1e5, 0x83c0_676d_62bb_966c), (2000.0 * 1048576.0, 0x1d6a_d840_52a1_3911)] {
+        let options = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            resampling: Resampling::Bilinear,
+            kernel_version: KernelVersion::Gdal313,
+            grid_invariant: false,
+            memory_limit,
+            ..Default::default()
+        };
+        warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+        assert_eq!(values_hash(&path("out.tif")), expected, "memory limit {memory_limit}");
+    }
+}
+
 /// A grid-invariant row whose pixels all take scales (1, 1), or all take the four-tap kernel,
 /// samples with one kernel at scales (1, 1), giving bit for bit the values of a kernel for
 /// each pixel, for bilinear and cubic under both kernel rules and three output types. The
