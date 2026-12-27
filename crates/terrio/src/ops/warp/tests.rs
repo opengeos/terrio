@@ -5668,6 +5668,8 @@ fn values_hash(path: &str) -> u64 {
     let bytes: Vec<u8> = match &ds.raster.data {
         RasterData::I16(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
         RasterData::F32(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::I64(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::U64(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
         other => panic!("values of type {:?}", other.data_type()),
     };
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
@@ -5792,6 +5794,68 @@ fn a_file_warped_in_its_own_type_has_the_same_values() {
         warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
         assert_eq!(values_hash(&path("out.tif")), expected, "{data_type:?} holes: {holes} {resampling:?} {resolution}");
     }
+}
+
+/// The same for 64-bit integers, some past the ones `f64` holds exactly. The hashes are of the output
+/// before the detour through `f64` was dropped.
+#[test]
+fn a_file_of_64_bit_integers_has_the_same_values() {
+    use DataType::{I64, U64};
+    use Resampling::{Bilinear, Nearest};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let mut got = Vec::new();
+    for data_type in [I64, U64] {
+        for holes in [false, true] {
+            let (cols, rows) = (240i64, 200);
+            let value = |i: i64| {
+                let (c, r) = (i % cols, i / cols);
+                let below = if data_type == I64 { 125 } else { 0 };
+                if holes && (c * 5 + r * 3) % 7 == 0 { 99 } else { ((c * 37 + r * 91) % 251 - below) * (1 << 47) + c * 1001 + r }
+            };
+            let cells = 0..cols * rows;
+            let data = match data_type {
+                I64 => RasterData::I64(cells.map(value).collect()),
+                _ => RasterData::U64(cells.map(|i| value(i) as u64).collect()),
+            };
+            let cfg = RasterConfig {
+                cols: cols as usize,
+                rows: rows as usize,
+                bands: 1,
+                nodata: 99.0,
+                data_type,
+                crs: crate::raster::CrsInfo::from_epsg(32631),
+                ..Default::default()
+            };
+            let mut raster = Raster::from_data(cfg, vec![0.0; (cols * rows) as usize]).unwrap();
+            raster.data = data;
+            let mut source = RasterDataset::new(raster, holes);
+            source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
+            crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+            for resampling in [Nearest, Bilinear] {
+                let options = WarpOptions {
+                    dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                    resolution: Some((0.0004, 0.0004)),
+                    resampling,
+                    kernel_version: KernelVersion::Gdal313,
+                    ..Default::default()
+                };
+                warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+                got.push((data_type, holes, resampling, values_hash(&path("out.tif"))));
+            }
+        }
+    }
+    let expected = [
+        (I64, false, Nearest, 0x08196db58ae45088),
+        (I64, false, Bilinear, 0x365662e842309582),
+        (I64, true, Nearest, 0xa4068e629a8b5c86),
+        (I64, true, Bilinear, 0x336d1aa105677865),
+        (U64, false, Nearest, 0x4d861596a0799abf),
+        (U64, false, Bilinear, 0x89d14c44b7ace405),
+        (U64, true, Nearest, 0x8ac4848724e09f6c),
+        (U64, true, Bilinear, 0xe5fff2b8880331bd),
+    ];
+    assert_eq!(got, expected);
 }
 
 /// The kernel scales of a row are, bit for bit, those of each of its pixels: footprints that are

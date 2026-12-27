@@ -6057,7 +6057,7 @@ impl WarpContext<'_> {
     }
 
     /// [`Self::scales_between`] for a warp of the whole row, which samples no pixel whose centre
-    /// is more than a pixel outside the source ([`Self::source_point`]): those far outside, half of
+    /// is well outside the source ([`Self::source_point`]): those more than two pixels out, half of
     /// a slanted tile's output, are given scales of 1.
     fn sampled_scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> RowScales {
         if self.kernel_version == KernelVersion::Gdal312 || self.longitude_turn().is_some() {
