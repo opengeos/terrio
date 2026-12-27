@@ -2230,11 +2230,12 @@ impl FgbSource {
     /// The features whose bounding box intersects `bbox`, as the eager reader keeps them (through
     /// the index when there is one): found while scanning, without the index.
     fn open(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Self)> {
-        let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-        let file_len = r.get_ref().metadata()?.len();
-        let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
-        r.seek_relative(header.index_size as i64)?;
-        let r = BufReader::with_capacity(1 << 20, Box::new(r) as Box<dyn Read + Send>);
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        // In two reads, without a buffer: the features' would be a second one beside it.
+        let (header_end, layer, header) = read_fgb_header(&mut file, file_len)?;
+        file.seek(SeekFrom::Start(header_end + header.index_size))?;
+        let r = BufReader::with_capacity(1 << 20, Box::new(file) as Box<dyn Read + Send>);
         Ok((layer, Self::new(path, r, header, batch, bbox)))
     }
 
