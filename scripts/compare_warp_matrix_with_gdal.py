@@ -17,12 +17,13 @@ the mode of floating-point values. Where the two differ for one of them, the sou
 overlap with the output pixel is computed here, and terrio must agree with it. Such pixels are
 counted as GDAL's in the report, and any other difference fails.
 
-No data is downloaded.
+Checked against GDAL 3.13.3 and 3.12.1. No data is downloaded.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -240,8 +241,8 @@ def exact_value(values, ok, corners, resampler):
     """Summarizes the source under one output pixel from exact overlaps.
 
     Args:
-        values: The source's pixels.
-        ok: Which are valid.
+        values: The source's pixels, as a list of rows.
+        ok: Which are valid, likewise.
         corners: The output pixel's corners on the source grid, in order around it.
         resampler: An area resampler. ``sum`` takes the quadrilateral of the corners, the others the
             box between the first corner and the opposite one, as GDAL does.
@@ -250,21 +251,27 @@ def exact_value(values, ok, corners, resampler):
         The values that are right, or None when no valid source pixel
         lies under the output pixel.
     """
-    height, width = values.shape
+    height, width = len(values), len(values[0])
     if resampler != "sum":
         (ax, ay), (bx, by) = corners[0], corners[2]
         x0, x1, y0, y1 = min(ax, bx), max(ax, bx), min(ay, by), max(ay, by)
-        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+    else:
+        xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
     pairs = []
-    for row in range(max(0, int(min(ys)) - 1), min(height, int(max(ys)) + 2)):
-        strip = clip(clip(corners, 1, row, 1), 1, row + 1, -1)
-        for col in range(max(0, int(min(xs)) - 1), min(width, int(max(xs)) + 2)):
-            if ok[row, col] and strip:
+    for row in range(max(0, math.floor(y0)), min(height, math.ceil(y1))):
+        tall = min(y1, row + 1) - max(y0, row)
+        strip = clip(clip(corners, 1, row, 1), 1, row + 1, -1) if resampler == "sum" else None
+        for col in range(max(0, math.floor(x0)), min(width, math.ceil(x1))):
+            if not ok[row][col]:
+                continue
+            if resampler == "sum":
                 part = clip(clip(strip, 0, col, 1), 0, col + 1, -1)
                 weight = area(part) if part else 0
-                if weight > 1e-9:
-                    pairs.append((float(values[row, col]), weight))
+            else:
+                weight = tall * (min(x1, col + 1) - max(x0, col))
+            if weight > 1e-9:
+                pairs.append((values[row][col], weight))
     if not pairs:
         return None
     total = sum(w for _, w in pairs)
@@ -284,10 +291,6 @@ def exact_value(values, ok, corners, resampler):
     return []
 
 
-# The most pixels of one case whose exact value is computed, spread evenly over the differences.
-EXACT_PIXELS = 300
-
-
 def unexplained(source, reference, actual, wrong, resampler, limit):
     """Counts the differences where terrio is not what the source's exact overlaps give.
 
@@ -300,7 +303,7 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
         limit: The tolerance for floating-point values.
 
     Returns:
-        ``(unexplained, checked)`` pixels.
+        How many of the differing pixels, all of which are checked, are unexplained.
     """
     band, out = source.GetRasterBand(1), actual.GetRasterBand(1)
     levels = [(band, band.GetMaskBand())]
@@ -310,15 +313,14 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
     nodata = out.GetNoDataValue()
     transformer = gdal.Transformer(source, reference, [])
     pixels = np.argwhere(wrong)
-    pixels = pixels[np.unique(np.linspace(0, len(pixels) - 1, min(len(pixels), EXACT_PIXELS)).astype(int))]
-    corners = [
-        [transformer.TransformPoint(1, float(x + dx), float(y + dy))[1][:2] for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))]
-        for y, x in pixels
-    ]
+    points = [(float(x + dx), float(y + dy)) for y, x in pixels for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))]
+    points = [point[:2] for point in transformer.TransformPoints(1, points)[0]]
+    corners = [points[i : i + 4] for i in range(0, len(points), 4)]
     best = len(pixels)
     # The level read is GDAL's choice, which the pixels that agree confirm: one must explain all.
     for level, level_mask in levels:
-        values, ok = level.ReadAsArray(), level_mask.ReadAsArray() != 0
+        values = level.ReadAsArray().astype("float64").tolist()
+        ok = (level_mask.ReadAsArray() != 0).tolist()
         fx, fy = level.XSize / band.XSize, level.YSize / band.YSize
         bad = 0
         for (y, x), quad in zip(pixels, corners):
@@ -338,7 +340,7 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
                 good = any(abs(got - e) <= limit for e in expected)
             bad += not good
         best = min(best, bad)
-    return best, len(pixels)
+    return best
 
 
 def compare(source, reference, actual, resampler, limit, exact_reference=None):
@@ -386,9 +388,9 @@ def compare(source, reference, actual, resampler, limit, exact_reference=None):
     wrong = (gv != tv) | (difference > limit)
     record["gdal_only"] = 0
     if wrong.any() and resampler in AREA:
-        bad, checked = unexplained(source, reference, actual, wrong, resampler, limit)
+        bad = unexplained(source, reference, actual, wrong, resampler, limit)
         if not bad:
-            record["gdal_only"], record["gdal_only_checked"] = int(wrong.sum()), checked
+            record["gdal_only"] = int(wrong.sum())
             gv, both, difference = np.where(wrong, tv, gv), both & ~wrong, np.where(wrong, 0, difference)
         else:
             record["unexplained"] = bad
@@ -540,8 +542,8 @@ def main():
             print(r)
         exact = [r for r in records if r.get("gdal_only")]
         print(f"{len(records) - len(different)} of {len(records)} cases agree; in {len(exact)} of them, "
-              f"{sum(r['gdal_only'] for r in exact)} pixels differ from GDAL and terrio has the exact "
-              f"overlap at all {sum(r['gdal_only_checked'] for r in exact)} checked")
+              f"{sum(r['gdal_only'] for r in exact)} pixels differ from GDAL and terrio has the "
+              "exact overlap at each")
     return int(bool(different))
 
 

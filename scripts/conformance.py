@@ -1512,7 +1512,7 @@ def classify_warp_matrix(r):
     notes = [detail] if detail else []
     if r.get("gdal_only"):
         notes.append(f"{r['gdal_only']} pixels differ where terrio has the source's exact overlap "
-                     f"({r['gdal_only_checked']} checked) and GDAL does not (#703)")
+                     "and GDAL does not (#703)")
     if r.get("rounding_ties"):
         notes.append(f"{r['rounding_ties']} halves rounded the other way")
     if len(notes) > bool(detail) and status == IDENTICAL:

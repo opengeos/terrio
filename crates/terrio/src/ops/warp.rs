@@ -7611,10 +7611,10 @@ impl SumFootprint {
         let (swf, shf) = (sw as f64, sh as f64);
         let rectangle = (q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0)
             || (q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1);
-        // The window's pixels within the quadrilateral's bounds. An edge of a rectangle that passes
-        // a pixel's edge by no more than rounding does not reach the next pixel, as in the other
-        // area methods: its sliver would make an output pixel beside the source, or over nodata,
-        // a valid 0.
+        // The window's pixels within the quadrilateral's bounds. An edge of a rectangle (or of the
+        // box around an angular footprint) that passes a pixel's edge by no more than rounding does
+        // not reach the next pixel, as in the other area methods: its sliver would make an output
+        // pixel beside the source, or over nodata, a valid 0.
         const EPS: f64 = 1e-10;
         let within = |lo: f64, hi: f64, size: f64| {
             let e = if rectangle && hi - lo > 2.0 * EPS { EPS } else { 0.0 };
