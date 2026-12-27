@@ -375,7 +375,8 @@ impl Drop for WarpProgressScope {
 /// `max`, `med`, `q1`, `q3`, `sum`), `srcNodata` and `dstNodata` (a number, one per band, or
 /// `"none"`), `srcAlpha` and `dstAlpha` (`"auto"`, `"none"`, `"last"`, boolean, or 1-based band
 /// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cutlineAllTouched` (keep
-/// every pixel the cutline touches, not only those whose centre it covers), `cropToCutline`, `et`
+/// every pixel the cutline touches, not only those whose centre it covers; with `cropToCutline`
+/// and no explicit resolution, crop tolerance can omit barely touched neighbors), `cropToCutline`, `et`
 /// (the approximate transformer's error in pixels, 0.125 by default), `copyMetadata` (`false` leaves
 /// out the sources' metadata items, band descriptions and units) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
