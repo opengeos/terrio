@@ -2095,8 +2095,9 @@ The `warp-matrix` suite compares `warp` and `translate` with GDAL on small synth
 crosses the 14 resamplers with six source geotransforms (north-up, south-up, mirrored, rotated,
 turned by 90 degrees, non-square), seven kinds of pixels (integer and floating-point types with
 nodata, NaN, a dataset mask or an alpha band) and six output grids. It also covers sources with an
-external `.ovr`, VRTs over a source with nodata, resampled reads, and the area resamplers on 0.1 m
-pixels, whose edges rounding moves by more than GDAL allows. No data is downloaded:
+external `.ovr`, VRTs, resampled reads of whole rasters and fractional windows, and the area
+resamplers on 0.1 m pixels, whose edges rounding moves by more than GDAL allows. No data is
+downloaded:
 
 ```sh
 python scripts/conformance.py ../terrio-data --only warp-matrix --strict
@@ -2105,11 +2106,12 @@ python scripts/compare_warp_matrix_with_gdal.py --only "rotated float32-nodata"
 
 Integers, and resamplers that pick a source value, must agree exactly (a value halfway between two
 integers may round either way), and other floating-point values within 1e-3. GDAL's area resamplers
-misweigh or invent some pixels (see [Intentional divergences](gdal.md#intentional-divergences-from-gdal)).
-Wherever one of them differs from terrio, the script computes the source's exact overlap with the
-output pixel's footprint (for resamplers other than `sum`, the box between two opposite corners, as
-in GDAL), and terrio must agree with it at every such pixel. The report counts them. Two combinations are left out: `sum` from overviews, which
-`sum-overviews` covers, and `translate` of rasters that are not north-up, which terrio refuses.
+misweigh or invent some pixels (see [Intentional
+divergences](gdal.md#intentional-divergences-from-gdal)). Wherever one of them differs from terrio,
+the script computes the source's exact overlap with the output pixel's footprint (for resamplers
+other than `sum`, the box between two opposite corners, as in GDAL), and terrio must agree with it
+at every such pixel. The report counts them. `sum` from overviews is left out: `sum-overviews`
+covers it.
 
 ## Benchmark mismatch regressions
 

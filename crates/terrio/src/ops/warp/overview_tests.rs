@@ -136,7 +136,7 @@ fn make_byte_dataset(w: usize, h: usize, gt: [f64; 6], epsg: u32, bands: &[&[u8]
     }
     let srs = SpatialRef::from_epsg(epsg).unwrap();
     let grid = Grid { width: w, height: h, geo_transform: gt };
-    let mut ds = output_dataset(grid, RasterData::U8(pixels), bands.len(), None, &srs).unwrap();
+    let mut ds = crate::ops::build_affine_raster_data(grid, RasterData::U8(pixels), bands.len(), None, &srs).unwrap();
     ds.band_metadata =
         color_interps.iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
     ds
@@ -442,7 +442,7 @@ fn float_rgba_alpha_uses_gdal_255_scale() {
     let make_f32 = |bands: &[&[f32]], interps: &[&str]| {
         let data: Vec<f32> = bands.iter().flat_map(|b| b.iter().copied()).collect();
         let grid = Grid { width: 2, height: 2, geo_transform: gt };
-        let mut ds = output_dataset(grid, RasterData::F32(data), bands.len(), None, &srs).unwrap();
+        let mut ds = crate::ops::build_affine_raster_data(grid, RasterData::F32(data), bands.len(), None, &srs).unwrap();
         ds.band_metadata = interps.iter().map(|&ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() }).collect();
         ds
     };
@@ -485,7 +485,7 @@ fn uint16_nbits12_alpha_scales_to_4095() {
         data.extend_from_slice(&[0u16; 4]);
         data.extend_from_slice(alpha);
         let grid = Grid { width: 2, height: 2, geo_transform: gt };
-        let mut ds = output_dataset(grid, RasterData::U16(data), 4, None, &srs).unwrap();
+        let mut ds = crate::ops::build_affine_raster_data(grid, RasterData::U16(data), 4, None, &srs).unwrap();
         ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
             .into_iter()
             .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
@@ -643,7 +643,7 @@ fn center_density_uses_1e9_threshold_before_write_threshold() {
         data.extend_from_slice(&b0);
         data.extend_from_slice(&a);
         let grid = Grid { width: 4, height: 4, geo_transform: gt };
-        let mut ds = output_dataset(grid, RasterData::F32(data), 2, None, &srs).unwrap();
+        let mut ds = crate::ops::build_affine_raster_data(grid, RasterData::F32(data), 2, None, &srs).unwrap();
         ds.band_metadata =
             ["Gray", "Alpha"].into_iter().map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() }).collect();
         ds
@@ -746,7 +746,7 @@ fn sum_alpha_compositing_strips_and_cutline_match_gdal() {
     assert_eq!(as_u8(&sum_opaque), &[200, 255]);
 
     // 2. Per-band resampled density in `sum` (GDAL 3.13.3: [200.0, 162.54903, 255.0] and fresh [200.0, 200.0, 159.0]).
-    let mut bg_f = output_dataset(
+    let mut bg_f = crate::ops::build_affine_raster_data(
         Grid { width: 1, height: 1, geo_transform: [0.0, 2.0, 0.0, 0.0, 0.0, -1.0] },
         RasterData::F32(vec![100.0, 100.0, 255.0]),
         3,
@@ -758,7 +758,7 @@ fn sum_alpha_compositing_strips_and_cutline_match_gdal() {
         .into_iter()
         .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
         .collect();
-    let mut fg_f = output_dataset(
+    let mut fg_f = crate::ops::build_affine_raster_data(
         Grid { width: 2, height: 1, geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0] },
         RasterData::F32(vec![99.0, 200.0, 100.0, 100.0, 64.0, 255.0]),
         3,
@@ -1489,7 +1489,7 @@ fn full_width_overview_does_not_reuse_packed_base_nbits() {
         let base_grid = Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] };
         let mut base_data = vec![1000u16; 16];
         base_data.extend_from_slice(&[4095u16; 16]);
-        let mut base = output_dataset(base_grid, RasterData::U16(base_data), 2, None, &srs).unwrap();
+        let mut base = crate::ops::build_affine_raster_data(base_grid, RasterData::U16(base_data), 2, None, &srs).unwrap();
         base.band_metadata =
             ["Gray", "Alpha"].into_iter().map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() }).collect();
         let base_opts = crate::RasterWriteOptions { creation_options: vec![("NBITS".into(), "12".into())], ..Default::default() };
@@ -1498,7 +1498,7 @@ fn full_width_overview_does_not_reuse_packed_base_nbits() {
         let ovr_grid = Grid { width: 2, height: 2, geo_transform: [0.0, 2.0, 0.0, 4.0, 0.0, -2.0] };
         let mut ovr_data = vec![1000u16; 4];
         ovr_data.extend_from_slice(&[2048u16; 4]);
-        let mut ovr = output_dataset(ovr_grid, RasterData::U16(ovr_data), 2, None, &srs).unwrap();
+        let mut ovr = crate::ops::build_affine_raster_data(ovr_grid, RasterData::U16(ovr_data), 2, None, &srs).unwrap();
         ovr.band_metadata = base.band_metadata.clone();
         let ovr_opts = crate::RasterWriteOptions {
             driver: Some(crate::formats::RasterDriver::GTiff),
@@ -1580,7 +1580,9 @@ fn warp_to_path_trimmed_and_non_streamed_destination_nbits() {
         data.extend_from_slice(&[0u16; 4]);
         data.extend_from_slice(&[0u16; 4]);
         data.extend_from_slice(alpha);
-        let mut ds = output_dataset(Grid { width: 2, height: 2, geo_transform: gt }, RasterData::U16(data), 4, None, &srs).unwrap();
+        let mut ds =
+            crate::ops::build_affine_raster_data(Grid { width: 2, height: 2, geo_transform: gt }, RasterData::U16(data), 4, None, &srs)
+                .unwrap();
         ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
             .into_iter()
             .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
@@ -1656,7 +1658,7 @@ fn sum_excludes_below_threshold_density_from_both_accumulators() {
     }
     let srs = SpatialRef::from_epsg(3857).unwrap();
     let make = |a0: f32, a1: f32| {
-        let mut ds = output_dataset(
+        let mut ds = crate::ops::build_affine_raster_data(
             Grid { width: 2, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] },
             RasterData::F32(vec![50.0, 80.0, a0, a1]),
             2,
@@ -1681,7 +1683,7 @@ fn sum_excludes_below_threshold_density_from_both_accumulators() {
     // the below-threshold cell in the bottom strip is excluded from both accumulators.
     let dir = tempfile::tempdir().unwrap();
     let strip_path = dir.path().join("sum_threshold_strip.tif");
-    let mut strip_ds = output_dataset(
+    let mut strip_ds = crate::ops::build_affine_raster_data(
         Grid { width: 2, height: 2, geo_transform: [0.0, 1.0, 0.0, 2.0, 0.0, -1.0] },
         RasterData::F32(vec![10.0, 20.0, 30.0, 80.0, 255.0, 255.0, 128.0, 1e-7]),
         2,
@@ -1737,7 +1739,7 @@ fn non_alpha_cutline_unified_src_nodata_no_matches_gdal() {
     data.extend_from_slice(&[100u8; 64]);
     data.extend_from_slice(&[120u8; 64]);
     data.extend_from_slice(&[140u8; 64]);
-    let src = output_dataset(grid, RasterData::U8(data), 3, None, &srs).unwrap();
+    let src = crate::ops::build_affine_raster_data(grid, RasterData::U8(data), 3, None, &srs).unwrap();
     let expected_b0 = [0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 100, 0, 0, 0, 0];
     for resampling in [Resampling::Bilinear, Resampling::Cubic] {
         let out = warp(
@@ -1768,7 +1770,7 @@ fn non_alpha_cutline_unified_src_nodata_no_matches_gdal() {
     pb_data.extend_from_slice(&b0);
     pb_data.extend_from_slice(&[120u8; 64]);
     pb_data.extend_from_slice(&[140u8; 64]);
-    let pb_src = output_dataset(grid, RasterData::U8(pb_data), 3, None, &srs).unwrap();
+    let pb_src = crate::ops::build_affine_raster_data(grid, RasterData::U8(pb_data), 3, None, &srs).unwrap();
     let expected_pb0 = [0, 0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 0, 0, 0, 0];
     let expected_pb1 = [0, 0, 0, 0, 120, 120, 120, 120, 120, 120, 120, 120, 0, 0, 0, 0];
     let expected_pb2 = [0, 0, 0, 0, 140, 140, 140, 140, 140, 140, 140, 140, 0, 0, 0, 0];
@@ -1803,7 +1805,8 @@ fn warp_onto_preserves_untouched_dst_alpha() {
     // Pixel 0: fully transparent source -> destination untouched ([42.0, 0.5] preserved).
     // Pixel 1: half-opaque source -> destination blended and alpha re-encoded from updated density.
     // Pixel 2: opaque source -> destination replaced and alpha encoded to 255.0.
-    let mut src = output_dataset(grid, RasterData::F32(vec![99.0, 100.0, 200.0, 0.0, 127.5, 255.0]), 2, None, &srs).unwrap();
+    let mut src =
+        crate::ops::build_affine_raster_data(grid, RasterData::F32(vec![99.0, 100.0, 200.0, 0.0, 127.5, 255.0]), 2, None, &srs).unwrap();
     src.band_metadata =
         ["Gray", "Alpha"].into_iter().map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() }).collect();
     let initial = RasterData::F32(vec![42.0, 42.0, 42.0, 0.5, 0.5, 0.5]);
@@ -1852,7 +1855,7 @@ fn density_interpolation_excludes_below_threshold_source_taps() {
     // 1/4 of the value (100.0) and lowers interpolated density to 0.75 (blending to 75.0 over
     // an opaque 0.0 destination).
     let make_2x2 = |a1: f32| {
-        let mut ds = output_dataset(
+        let mut ds = crate::ops::build_affine_raster_data(
             Grid { width: 2, height: 2, geo_transform: [0.0, 1.0, 0.0, 2.0, 0.0, -1.0] },
             RasterData::F32(vec![50.0, 250.0, 50.0, 250.0, 255.0, a1, 255.0, a1]),
             2,
@@ -1883,7 +1886,7 @@ fn density_interpolation_excludes_below_threshold_source_taps() {
         for _ in 0..4 {
             data.extend_from_slice(&[255.0, 255.0, a2, 255.0]);
         }
-        let mut ds = output_dataset(
+        let mut ds = crate::ops::build_affine_raster_data(
             Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] },
             RasterData::F32(data),
             2,
@@ -1923,9 +1926,14 @@ fn density_interpolation_excludes_below_threshold_source_taps() {
 fn direct_cubic_u8_path_preserves_sequential_tap_accumulation() {
     let srs = SpatialRef::from_epsg(3857).unwrap();
     let data = vec![1u8, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1];
-    let src =
-        output_dataset(Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] }, RasterData::U8(data), 1, None, &srs)
-            .unwrap();
+    let src = crate::ops::build_affine_raster_data(
+        Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] },
+        RasterData::U8(data),
+        1,
+        None,
+        &srs,
+    )
+    .unwrap();
     // Destination pixel center maps to source (1.5 + 1/31, 2.0), where the 16 cubic taps
     // cancel to ~0.5: sequential tap accumulation evaluates slightly below 0.5 (rounding to 0),
     // whereas 2D factored row-then-col accumulation evaluates slightly above 0.5 (rounding to 1).

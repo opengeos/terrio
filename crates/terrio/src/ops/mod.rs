@@ -820,6 +820,32 @@ pub(crate) fn derived(ds: &RasterDataset, data: RasterData, nbands: usize) -> Re
     Ok(out.unreferenced_as(ds))
 }
 
+/// [`build_raster_data`] on a grid of any geotransform: south-up, mirrored and rotated ones too.
+pub(crate) fn build_affine_raster_data(
+    grid: Grid,
+    data: RasterData,
+    nbands: usize,
+    nodata: Option<f64>,
+    srs: &SpatialRef,
+) -> Result<RasterDataset> {
+    let (stored, gt) = stored_grid(grid);
+    let mut ds = build_raster_data(stored, data, nbands, nodata, srs)?;
+    if let Some(gt) = gt {
+        ds.set_geo_transform(gt);
+    }
+    Ok(ds)
+}
+
+/// `grid` with a north-up geotransform, as rasters are built, and its own geotransform when it
+/// is not north-up, to set on the raster after.
+pub(crate) fn stored_grid(grid: Grid) -> (Grid, Option<[f64; 6]>) {
+    if crate::is_north_up(&grid.geo_transform) {
+        (grid, None)
+    } else {
+        (Grid { geo_transform: [0.0, 1.0, 0.0, grid.height as f64, 0.0, -1.0], ..grid }, Some(grid.geo_transform))
+    }
+}
+
 /// Builds a raster dataset from its values (`nbands` bands, band after band), of their type.
 pub(crate) fn build_raster_data(
     grid: Grid,

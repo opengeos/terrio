@@ -501,11 +501,9 @@ def main():
                     for r in RESAMPLERS[:-1]:
                         cases.append((f"overview-warp x{factor} {affine_name} {kind} {r}", "warp", source,
                                       ["-te", xmin, ymin, xmax, ymax, "-ts", *size], kind, r))
-                    # `terrio translate` refuses rasters that are not north-up.
-                    if affine_name == "north-up":
-                        for r in READ_RESAMPLERS:
-                            cases.append((f"overview-read x{factor} {affine_name} {kind} {r}", "translate", source,
-                                          ["-outsize", *size], kind, r))
+                    for r in READ_RESAMPLERS:
+                        cases.append((f"overview-read x{factor} {affine_name} {kind} {r}", "translate", source,
+                                      ["-outsize", *size], kind, r))
         for kind in ("byte-nodata", "float32-nodata"):
             dtype, nodata, _ = KINDS[kind]
             source = tmp / f"north-up-{kind}.tif"
@@ -525,13 +523,27 @@ def main():
                     cases.append((f"vrt-warp {name} {r}", "warp", vrt, grids(AFFINES["north-up"])["coarser"], kind, r))
                 for r in READ_RESAMPLERS:
                     cases.append((f"vrt-read {name} {r}", "translate", vrt, ["-outsize", 23, 19], kind, r))
-        for affine_name in ("north-up", "non-square"):
+        for affine_name in AFFINES:
             for kind in KINDS:
                 source = tmp / f"{affine_name}-{kind}.tif"
                 for label, size in {"half": (32, 24), "coarser": (23, 19), "finer": (150, 101)}.items():
                     for r in READ_RESAMPLERS:
                         cases.append((f"read {label} {affine_name} {kind} {r}", "translate", source,
                                       ["-outsize", *size], kind, r))
+        window = ["-srcwin", 2.5, 1.25, 51.5, 40.5, "-outsize", 23, 19]
+        for affine_name in AFFINES:
+            for kind in ("byte-nodata", "float32-nodata"):
+                source = tmp / f"{affine_name}-{kind}.tif"
+                for r in READ_RESAMPLERS:
+                    cases.append((f"read window {affine_name} {kind} {r}", "translate", source, window, kind, r))
+        for affine_name in ("south-up", "mirrored", "rotated"):
+            vrt = tmp / f"copy-{affine_name}.vrt"
+            gdal.Translate(str(vrt), str(tmp / f"{affine_name}-float32-nodata.tif"), format="VRT").FlushCache()
+            for r in READ_RESAMPLERS:
+                cases.append((f"vrt-read {affine_name} {r}", "translate", vrt, window, "float32-nodata", r))
+            for r in RESAMPLERS:
+                cases.append((f"vrt-warp {affine_name} {r}", "warp", vrt, grids(AFFINES[affine_name])["coarser"],
+                              "float32-nodata", r))
         cases = [c for c in cases if args.only in c[0]]
         if not cases:
             parser.error(f"no case's name contains {args.only!r}")

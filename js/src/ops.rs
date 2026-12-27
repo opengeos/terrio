@@ -569,7 +569,8 @@ struct TranslateArgs {
 ///
 /// Options: `bands` (numbered from 1), `ot`, `srcwin` (`[colOff, rowOff, width, height]`),
 /// `projwin` (`[ulx, uly, lrx, lry]`), `projwinSrs`, `outsize` (`[width, height]`, pixels or
-/// percentages such as `"50%"`; 0 keeps the aspect ratio), `tr`, `resampling`, `scale` (`true`,
+/// percentages such as `"50%"`; 0 keeps the aspect ratio), `tr` (`[xres, yres]`, `xres` negative for a
+/// raster mirrored east to west), `resampling`, `scale` (`true`,
 /// `[srcMin, srcMax]` or `[srcMin, srcMax, dstMin, dstMax]`), `exponent`, `aNodata` (a number,
 /// `"nan"`, `"inf"`, `"-inf"` or `"none"`), `aSrs`, `aUllr`, `overview` (the stored resolution to read, as `gdal_translate
 /// -ovr`: `"AUTO"`, the default, `"AUTO-n"`, `"NONE"` or a level from 0). Inputs the lazy reader

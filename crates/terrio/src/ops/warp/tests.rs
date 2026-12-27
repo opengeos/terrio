@@ -5559,7 +5559,7 @@ fn windows_without_invalid_pixels_sample_as_masked_ones() {
         let hole = |i: usize| holes && i % w < 20 && i > n / 2 && i.is_multiple_of(4);
         let mut pixels: Vec<u8> = (0..n).map(|i| if hole(i) && i.is_multiple_of(8) { 0 } else { ((i * 37) % 251 + 1) as u8 }).collect();
         pixels.extend((0..n).map(|i| if hole(i) { 0 } else { ((i * 91) % 251 + 1) as u8 }));
-        output_dataset(grid, RasterData::U8(pixels), 2, None, &srs).unwrap()
+        crate::ops::build_affine_raster_data(grid, RasterData::U8(pixels), 2, None, &srs).unwrap()
     };
     let (pair_clean, pair_hole) = (band_pair(false), band_pair(true));
     let cutline = Cutline {
@@ -6048,7 +6048,8 @@ fn unit_scale_rows_sample_as_per_pixel_kernels() {
             }
         }));
         let grid = Grid { width: 97, height: 83, geo_transform: [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0] };
-        let mut ds = output_dataset(grid, RasterData::U8(pixels), 2, None, &SpatialRef::from_epsg(32631).unwrap()).unwrap();
+        let mut ds =
+            crate::ops::build_affine_raster_data(grid, RasterData::U8(pixels), 2, None, &SpatialRef::from_epsg(32631).unwrap()).unwrap();
         ds.band_metadata =
             ["Gray", "Alpha"].iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
         ds
@@ -6819,7 +6820,8 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
 
     let mut data_1 = plane(10.0);
     data_1.extend(plane(20.0));
-    let mut ds_1 = output_dataset(grid, RasterData::F32(data_1), 2, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
+    let mut ds_1 =
+        crate::ops::build_affine_raster_data(grid, RasterData::F32(data_1), 2, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
     ds_1.complex = true;
     ds_1.band_metadata = vec![crate::BandMetadata {
         description: Some("phase_a".into()),
@@ -6875,7 +6877,8 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
     data_2.extend(plane(20.0));
     data_2.extend(plane(30.0));
     data_2.extend(plane(40.0));
-    let mut ds_2 = output_dataset(grid, RasterData::F32(data_2), 4, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
+    let mut ds_2 =
+        crate::ops::build_affine_raster_data(grid, RasterData::F32(data_2), 4, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
     ds_2.complex = true;
     ds_2.band_metadata = vec![
         crate::BandMetadata {
