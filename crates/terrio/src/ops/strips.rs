@@ -266,7 +266,8 @@ impl StripWriter {
     }
 
     /// [`StripWriter::create_copying`], also reporting `reader_extra_elem` extra bytes per output
-    /// sample held by the caller's reader while converting or scaling the next strip.
+    /// sample held by the caller's reader while converting or scaling the next strip. No strip is `queued`
+    /// when the memory limit asks for strips in turn.
     pub(crate) fn create_copying_with_reader_extra(
         header: &RasterDataset,
         path: &str,
@@ -461,8 +462,8 @@ impl StripWriter {
         self.send(level, data, rows, mask)
     }
 
-    /// Waits until the writer's thread has written the strips given, and holds none of them: for a writer that
-    /// queues none, whose caller would else read the next strip beside the last.
+    /// Waits until the writer's thread is done with the strips given (a COG's may still have rows of tiles being
+    /// compressed): for a writer that queues none, whose caller would else read the next strip beside the last.
     pub(crate) fn settle(&mut self) -> Result<()> {
         match self.inner {
             // The thread takes this one, of no rows, once it is done with the last.

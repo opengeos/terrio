@@ -630,12 +630,12 @@ fn translate_pixels(
         }
     };
     let retained = crate::dataset::fallible::len(&[n, bands.len().saturating_sub(1), out_type.size_bytes()], "translated bands")?;
+    let small_integer = matches!(out_type, DataType::U8 | DataType::I8 | DataType::U16 | DataType::I16 | DataType::U32 | DataType::I32);
     for (k, &b) in bands.iter().enumerate() {
         if in_place {
             // Converted as the copy below converts them. That changes no integer of 32 bits or less, which the
-            // compiler does not see: 34 instructions per pixel to store the same value.
-            use DataType::{I8, I16, I32, U8, U16, U32};
-            if matches!(out_type, U8 | I8 | U16 | I16 | U32 | I32) {
+            // compiler does not see.
+            if small_integer {
                 continue;
             }
             crate::pixel::with_data!(&mut out, v => {
@@ -1044,13 +1044,7 @@ fn write_lazy_keeping(
     let start = read.read.window.map_or(0.0, |w| w.1);
     let block = if read.copy { src.row_alignment().filter(|h| start % *h as f64 == 0.0) } else { None };
     let block = super::strips::bounded_alignment(ow, read.read.bands.len(), 8, block);
-    // Half as many bytes for a copy, which takes about the same time.
-    let rows = rows_per_strip
-        .unwrap_or_else(|| match read.copy {
-            true => super::strips::strip_rows_of_blocks(ow, read.read.bands.len(), 8, block, None),
-            false => super::strips::strip_rows(ow, read.read.bands.len(), 8, block),
-        })
-        .clamp(1, oh);
+    let rows = rows_per_strip.unwrap_or_else(|| rows_of_strips(src, read.copy, ow, read.read.bands.len(), block)).clamp(1, oh);
     let copy = if as_is { src.overviews_to_copy_in_rows(path, options)? } else { None };
     let copy = copy.or_else(|| {
         let sizes: Vec<_> = levels.iter().map(|l| l.0).collect();
@@ -1119,6 +1113,18 @@ fn write_lazy_keeping(
         }
     }
     out.finish().map(|()| None)
+}
+
+/// The rows of the strips of `width` pixels and `bands` bands that `src` is read in, in multiples of `block`. A
+/// copy of local files takes half as many bytes, in about the same time; one of a remote file would take up to
+/// twice the requests.
+fn rows_of_strips(src: &LazyRaster, copy: bool, width: usize, bands: usize, block: Option<usize>) -> usize {
+    let local = |paths: Vec<String>| !paths.is_empty() && paths.iter().all(|path| std::path::Path::new(path).is_file());
+    if copy && src.input_paths().is_ok_and(local) {
+        super::strips::strip_rows_of_blocks(width, bands, 8, block, None)
+    } else {
+        super::strips::strip_rows(width, bands, 8, block)
+    }
 }
 
 /// [`write_lazy_keeping`] of an output that is not kept.
@@ -3700,6 +3706,24 @@ mod tests {
                 assert_eq!(in_place.geo_transform(), copy.geo_transform());
             }
         }
+    }
+
+    /// A copy of a local file takes strips of half the bytes; one of a remote file does not, which would ask for
+    /// its blocks in more requests, nor does an output that is resampled.
+    #[cfg(remote)]
+    #[test]
+    fn copies_of_local_files_take_smaller_strips() {
+        let _http = crate::http::cache_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tif");
+        let path = path.to_str().unwrap();
+        crate::write_raster_dataset(&ds(16, 16), path, &crate::RasterWriteOptions::default()).unwrap();
+        let (url, _) = crate::http::tests::serve(std::fs::read(path).unwrap(), crate::http::tests::Mode::Ranges);
+        let whole = crate::ops::strips::strip_rows(1024, 1, 8, Some(16));
+        let half = crate::ops::strips::strip_rows_of_blocks(1024, 1, 8, Some(16), None);
+        let rows = |path: &str, copy: bool| rows_of_strips(&LazyRaster::open(path).unwrap(), copy, 1024, 1, Some(16));
+        assert_eq!((rows(path, true), rows(path, false)), (half, whole));
+        assert_eq!(rows(&url, true), whole);
     }
 
     /// The pixels of the integer types that are left as they are, not converted, are those of a copy.
