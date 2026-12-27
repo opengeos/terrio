@@ -271,10 +271,11 @@ impl TileIndex {
         Ok(Some(ResolvedTiles { per_tile, unverified, next_sot }))
     }
 
-    /// Ends the scan at a tile-part of `tile` that cannot be indexed. The index is of no use then,
-    /// except when the scan was past the tiles asked for, only looking for more parts of them than
-    /// declared, and met none: the tiles that have all they declare are as good as before, and any
-    /// other is left to the decoder of the whole codestream.
+    /// Ends the scan at a tile-part of `tile` that cannot be indexed. In a scan that goes only as far
+    /// as the declared counts, or once a tile was found to have more parts than it declares, the
+    /// index is of no use then. In one that goes on to `EOC` and has met no such tile, the tiles
+    /// before the damage that have all they declare are kept, as a scan that ended at them would
+    /// have given them, and any other is left to the decoder of the whole codestream.
     fn stop_at_damage(&mut self, tile: Option<u32>) {
         if self.counts_hold || self.tiles.values().any(|e| e.expected_parts.is_some_and(|n| e.parts.len() > n as usize)) {
             self.disabled = true;
