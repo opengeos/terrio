@@ -1,5 +1,5 @@
 # case peak_small_MiB peak_large_MiB: written by tests/memory_scaling.rs
-warp 16.4 187.8
+warp 12.9 163.6
 zarr 4.8 70.4
 calc 9.1 103.2
 contour 9.5 61.3

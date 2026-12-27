@@ -6537,11 +6537,11 @@ impl WarpContext<'_> {
             } else {
                 0.0
             };
-            // Without masks or per-pixel outputs besides the bands, a point inside the window on
-            // the first try needs none of the general loop's checks: `source_point` would return
-            // it unchanged (no retry, no longitude shift) and no validity test applies, so it is
-            // sampled here as the general loop samples it, with its own scales where it has them.
-            // The centre's validity is tested, and the written pixels are recorded, here too.
+            // Without shared masks, alpha, density or tests over all bands, a point inside the window
+            // on the first try needs few of the general loop's checks: `source_point` would return
+            // it unchanged (no retry, no longitude shift), so it is sampled here as the general loop
+            // samples it, with its own scales where it has them. The centre's validity is tested,
+            // and the written pixels are recorded, here too.
             // `warp_chunk` takes the validity planes from most windows without invalid pixels (not
             // from those of area-based methods, nor those with a negative zero): without planes,
             // `unified_center` tests nothing.
