@@ -632,7 +632,12 @@ fn translate_pixels(
     let retained = crate::dataset::fallible::len(&[n, bands.len().saturating_sub(1), out_type.size_bytes()], "translated bands")?;
     for (k, &b) in bands.iter().enumerate() {
         if in_place {
-            // Converted as the copy below converts them.
+            // Converted as the copy below converts them. That changes no integer of 32 bits or less, which the
+            // compiler does not see: 34 instructions per pixel to store the same value.
+            use DataType::{I8, I16, I32, U8, U16, U32};
+            if matches!(out_type, U8 | I8 | U16 | I16 | U32 | I32) {
+                continue;
+            }
             crate::pixel::with_data!(&mut out, v => {
                 crate::par::chunks_mut(&mut v[k * n..(k + 1) * n], crate::par::chunk_len(n, 1 << 16), |_, chunk| {
                     chunk.iter_mut().for_each(|x| *x = convert_value(crate::pixel::Pixel::to_f64(*x), out_type) as _);
@@ -3685,6 +3690,32 @@ mod tests {
                 assert_eq!(in_place.band_nodata, copy.band_nodata);
                 assert_eq!(in_place.geo_transform(), copy.geo_transform());
             }
+        }
+    }
+
+    /// The pixels of the integer types that are left as they are, not converted, are those of a copy.
+    #[test]
+    fn translate_in_place_keeps_small_integers_as_a_copy() {
+        let samples = [
+            (DataType::U8, RasterData::U8((0..=u8::MAX).collect())),
+            (DataType::I8, RasterData::I8((i8::MIN..=i8::MAX).collect())),
+            (DataType::U16, RasterData::U16((0..=u16::MAX).collect())),
+            (DataType::I16, RasterData::I16((i16::MIN..=i16::MAX).collect())),
+            (DataType::U32, RasterData::U32((0..256).map(|i| u32::MAX / 255 * i).collect())),
+            (DataType::I32, RasterData::I32((0..256).map(|i| i32::MIN.wrapping_add_unsigned(u32::MAX / 255 * i)).collect())),
+        ];
+        for (data_type, data) in samples {
+            let mut d = ds(1, 1);
+            d.raster.bands = 1;
+            d.raster.cols = 256;
+            d.raster.rows = data.len() / 256;
+            d.raster.data_type = data_type;
+            d.raster.data = data;
+            let o = TranslateOptions::default();
+            let (copy, in_place) = (translate(&d, &o).unwrap(), translate_owned(d.clone(), &o).unwrap());
+            // Exact: these types' values are all whole numbers of `f64`.
+            let values = in_place.raster.data.to_f64_vec();
+            assert!(values == copy.raster.data.to_f64_vec() && values == d.raster.data.to_f64_vec(), "{data_type:?}");
         }
     }
 
