@@ -1364,6 +1364,14 @@ mod tests {
         assert!(!sql_in(bytes, "t_r").unwrap().contains("UNIQUE"));
         let bytes = main("ASSOCIATION R = x (EXTERNAL) -- {0..1} Lib.LT.Base; y -- {0..*} C; n : TEXT*5; END R;").unwrap();
         assert!(sql_in(bytes, "t_r").unwrap().contains("UNIQUE (y)"));
+        // The same rule holds for a role to another topic of the same model: no `UNIQUE` on the cross-topic role.
+        let two_topics = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
+            TOPIC T1 = CLASS A = a : TEXT*5; END A; END T1; \
+            TOPIC T2 = DEPENDS ON T1; CLASS B = b : TEXT*5; END B; \
+            ASSOCIATION R = x -- {0..1} B; y (EXTERNAL) -- {0..*} T1.A; n : TEXT*5; END R; END T2; END M.";
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T2 BID="b"/></DATASECTION></TRANSFER>"#;
+        let bytes = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), two_topics.to_vec())]).unwrap().0;
+        assert!(!sql_in(bytes, "t2_r").unwrap().contains("UNIQUE"));
         // A role that is not external is refused with a model-level message; unsupported foreign targets are refused.
         let e = main("ASSOCIATION R = x -- {0..*} C; y -- {0..1} Lib.LT.Base; END R;").unwrap_err().to_string();
         assert!(e.contains("another model") && e.contains("EXTERNAL"), "{e}");
@@ -1372,6 +1380,7 @@ mod tests {
             "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.LT.Parent; END R;",
             "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.LT.WithOid; END R;",
             "ASSOCIATION R = x -- {0..*} C; y (EXTERNAL) -- {0..1} Lib.Derived.Base; END R;",
+            "CLASS Sub EXTENDS Lib.Derived.Base = END Sub;",
         ] {
             let e = main(body).unwrap_err().to_string();
             assert!(e.contains("not supported yet"), "{body}: {e}");
