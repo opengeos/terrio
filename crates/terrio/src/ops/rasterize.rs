@@ -1130,6 +1130,9 @@ struct Parts {
 impl Parts {
     fn push(&mut self, coords: impl Iterator<Item = (f64, f64)>) {
         let before = self.x.len();
+        let count = coords.size_hint().0;
+        self.x.reserve(count);
+        self.y.reserve(count);
         for (x, y) in coords {
             self.x.push(x);
             self.y.push(y);
@@ -1144,11 +1147,12 @@ impl Parts {
         }
         let open = r.first().zip(r.last()).is_some_and(|(a, b)| a.x != b.x || a.y != b.y);
         let closing = open.then(|| (r[0].x, r[0].y));
-        let mut coords: Vec<(f64, f64)> = r.iter().map(|c| (c.x, c.y)).chain(closing).collect();
-        if !is_clockwise(r) {
-            coords.reverse();
+        let coords = r.iter().map(|c| (c.x, c.y)).chain(closing);
+        if is_clockwise(r) {
+            self.push(coords);
+        } else {
+            self.push(coords.rev());
         }
-        self.push(coords.into_iter());
     }
 }
 
@@ -1941,6 +1945,27 @@ mod tests {
             let result = rasterize(&layers, &options).unwrap();
             assert_eq!(pixels(&result)[0], nodata);
             assert_eq!(result.nodata(), Some(nodata));
+        }
+    }
+
+    /// A ring's points are listed clockwise and closed, whichever way it turns and whether or not it is closed.
+    #[test]
+    fn rings_are_listed_clockwise_and_closed() {
+        let clockwise = [(0.0, 0.0), (0.0, 2.0), (3.0, 2.0), (3.0, 0.0)];
+        let mut other = clockwise;
+        other.reverse();
+        let ring = |points: &[(f64, f64)]| points.iter().map(|&(x, y)| crate::vector::Coord::xy(x, y)).collect::<Vec<_>>();
+        for open in [clockwise, other] {
+            let list = |points: &[(f64, f64)]| {
+                let mut p = Parts::default();
+                p.push_ring(&ring(points));
+                assert_eq!(p.sizes, [5]);
+                p.x.into_iter().zip(p.y).collect::<Vec<_>>()
+            };
+            let points = list(&open);
+            assert_eq!(list(&[&open[..], &open[..1]].concat()), points);
+            assert_eq!(points[0], points[4]);
+            assert!(is_clockwise(&ring(&points)) && open.iter().all(|p| points.contains(p)), "{points:?}");
         }
     }
 
