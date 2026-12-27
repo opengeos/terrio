@@ -46,6 +46,7 @@ fn hard_link_outputs_are_refused_where_they_would_destroy_the_source() {
         ("enhance --config", "a.tif", "l.txt", &["enhance", "a.tif", "--equalize", "--config", "l.txt"], Some("the config output must not be the input")),
         ("enhance raster", "a.tif", "l.tif", &["enhance", "a.tif", "--equalize", "l.tif"], Some("the output must not be the input")),
         ("pixel-info raster", "a.tif", "l.csv", &["pixel-info", "a.tif", "1", "1", "-o", "l.csv"], Some(output)),
+        ("pixel-info selector-named link", "a.tif", r#"NETCDF:"other.nc":Band1"#, &["pixel-info", "a.tif", "1", "1", "-o", r#"NETCDF:"other.nc":Band1"#], Some(output)),
         ("pixel-info dataset", "p.geojson", "l.geojson", &["pixel-info", "a.tif", "--position-dataset", "p.geojson", "-o", "l.geojson"], Some(output)),
         ("export-schema", "p.geojson", "l.json", &["export-schema", "p.geojson", "-o", "l.json", "--overwrite"], Some(output)),
         // Kept: read whole first, or written by a temporary file and renamed.

@@ -816,7 +816,7 @@ fn source_input_paths_inner(path: &str, include_sidecars: bool) -> Result<Vec<St
 }
 
 // Parse the filename once for both relative-reference resolution and overwrite inventory.
-// Zarr's unquoted form denotes an entire store; quoted forms may select an array.
+// Zarr's unquoted form may denote a store or `store:/array`; quoted forms split at the closing quote.
 pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>> {
     if let Some(parts) = crate::drivers::hdf4_name_parts(name) {
         return Ok(Some(parts));
@@ -827,7 +827,15 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
             let (file, suffix) = if let Some(quoted) = rest.strip_prefix('"') {
                 quoted.split_once('"').ok_or_else(|| invalid("unterminated source filename"))?
             } else if prefix == "ZARR:" {
-                (rest, "")
+                if matches!(
+                    crate::vfs::Location::parse(rest),
+                    crate::vfs::Location::Local(p) if crate::vfs::is_existing_zarr_store(&p)
+                ) {
+                    (rest, "")
+                } else {
+                    let (store, _) = crate::vfs::split_unquoted_zarr(rest);
+                    (store, &rest[store.len()..])
+                }
             } else {
                 let (file, _) = rest.rsplit_once(':').ok_or_else(|| invalid("subdataset has no variable"))?;
                 (file, &rest[file.len()..])

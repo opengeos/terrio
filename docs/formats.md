@@ -766,8 +766,8 @@ decoding the file whole; pass an explicit subdataset name to use range reads). V
 uncompressed or compressed with deflate, szip, skipping Huffman, n-bit, run lengths or, in images,
 IMCOMP; not from JPEG images or from files beside the one opened, and tables (`Vdata`) are not read
 as vector layers. One read may cover up to 1,048,576 chunks, written or not (a file holds at most
-65,535); a larger window is read in parts. Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and
-MYD11A2 granules, every cell against GDAL 3.13.4.
+65,535); a larger window is refused, so read it in smaller parts. Checked on MOD13A1, MYD13Q1,
+MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
 
 A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
 link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a
