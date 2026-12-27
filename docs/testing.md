@@ -2091,6 +2091,25 @@ Terrio's direct sinc evaluation. A 40×30 USGS case showed a maximum 2.54 m
 difference; the fractional-origin rotated cases above agree exactly. This is
 separate from the 3.13 scale change and is not claimed as pixel-identical parity.
 
+The `warp-matrix` suite compares `warp` and `translate` with GDAL on small synthetic rasters. It
+crosses the 14 resamplers with six source geotransforms (north-up, south-up, mirrored, rotated,
+turned by 90 degrees, non-square), seven kinds of pixels (integer and floating-point types with
+nodata, NaN, a dataset mask or an alpha band) and six output grids. It also covers sources with an
+external `.ovr`, VRTs over a source with nodata, and resampled reads. No data is downloaded:
+
+```sh
+python scripts/conformance.py ../terrio-data --only warp-matrix --strict
+python scripts/compare_warp_matrix_with_gdal.py --only "rotated float32-nodata"
+```
+
+Integers, and resamplers that pick a source value, must agree exactly (a value halfway between two
+integers may round either way), and other floating-point values within 1e-3. GDAL's area resamplers
+misweigh or invent some pixels (see [Intentional divergences](gdal.md#intentional-divergences-from-gdal)).
+Where one of them differs from terrio, the script computes the source's exact overlap with the output
+pixel, for up to 300 such pixels of a case, and terrio must agree with it. The report counts these
+pixels, and the case fails otherwise. Two combinations are left out: `sum` from overviews, which
+`sum-overviews` covers, and `translate` of rasters that are not north-up, which terrio refuses.
+
 ## Benchmark mismatch regressions
 
 The `benchmark-metadata` conformance suite compares real SRTM Zarr output, a

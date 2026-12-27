@@ -51,6 +51,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "ops",
             "windows",
             "warp-grid",
+            "warp-matrix",
             "longitude-period",
             "overviews",
             "translate-overviews",

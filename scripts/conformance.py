@@ -35,6 +35,8 @@ Suites:
     cog-copy-overviews  COG written from a GeoTIFF with overviews vs gdal_translate -of COG, which
                       copies them (compare_cog_copy_overviews_with_gdal.py)
     warp-grid         aligned warp tiles and windows on real terrain
+    warp-matrix       every resampler over synthetic geotransforms, nodata, masks, overviews and grids
+                      vs gdalwarp and gdal_translate (compare_warp_matrix_with_gdal.py)
     sum-overviews     extensive sum estimates and exact NONE controls vs GDAL
     cog-area-matched  area-matched COG overviews read and validated by GDAL, beside GDAL's
                       average and nearest (compare_cog_area_matched_with_gdal.py)
@@ -1494,6 +1496,41 @@ def suite_warp_policy(ctx):
         "Real USGS DEM clips marked PixelIsPoint: GTiff/COG translations and projected/rotated "
         "warps preserve raster type, CRS, transform, nodata and masks. Nearest is exact; "
         "interpolated Float32 values allow 0.002 m.", 2,
+    )
+
+
+def classify_warp_matrix(r):
+    """Classifies a case of the warp matrix, which may hold pixels that only GDAL has wrong.
+
+    Args:
+        r: One result.
+
+    Returns:
+        A ``(status, detail)`` tuple.
+    """
+    status, detail = classify_raster(r)
+    notes = [detail] if detail else []
+    if r.get("gdal_only"):
+        notes.append(f"{r['gdal_only']} pixels differ where terrio has the source's exact overlap "
+                     f"({r['gdal_only_checked']} checked) and GDAL does not (#703)")
+    if r.get("rounding_ties"):
+        notes.append(f"{r['rounding_ties']} halves rounded the other way")
+    if len(notes) > bool(detail) and status == IDENTICAL:
+        status = TOLERANCE
+    return status, "; ".join(notes)
+
+
+def suite_warp_matrix(ctx):
+    """Every resampler over synthetic sources of each geotransform, pixel kind and output grid."""
+    return suite_json_ops(
+        ctx, "warp-matrix", "compare_warp_matrix_with_gdal.py", "Warp and resampled-read matrix",
+        "`gdalwarp`, `gdal_translate`",
+        "Synthetic sources: north-up, south-up, mirrored, rotated, quarter-turn and non-square grids; "
+        "nodata, NaN, dataset masks and alpha; external `.ovr`; VRT nodata. Size, type, CRS, "
+        "geotransform, nodata and valid pixels must match. Values are exact for integers and for "
+        "resamplers that pick a source value; other floating-point values allow 1e-3. Where an area "
+        "resampler differs from GDAL, terrio must have the exact overlap of the source (#703).",
+        2, classify=classify_warp_matrix,
     )
 
 
@@ -5654,6 +5691,7 @@ SUITES = OrderedDict(
         ("raster-masks", suite_raster_masks),
         ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
+        ("warp-matrix", suite_warp_matrix),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
         ("catalogs", suite_catalogs),

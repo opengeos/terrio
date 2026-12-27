@@ -2249,6 +2249,31 @@ fn area_methods_leave_output_pixels_beside_the_source_alone() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A `sum` leaves an output pixel alone when its footprint passes the edge of a valid source pixel
+/// by rounding only, as the other area methods do: 0.37 m output pixels from 6.63 m down, the
+/// first of which ends 1e-13 m past 7 m, over a source whose first 7 rows are nodata.
+#[test]
+fn sum_ignores_a_sliver_of_rounding_past_a_source_edge() {
+    let mut ds = raster(4, 12, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], 32610, |_, r| if r < 7 { -1.0 } else { 90.0 });
+    ds.raster.nodata = -1.0;
+    let top = 7.0 - 0.37 + 1e-13;
+    for (resampling, second) in [(Resampling::Sum, 90.0 * 0.37), (Resampling::Average, 90.0)] {
+        let o = WarpOptions {
+            dst_transform: Some([0.0, 1.0, 0.0, -top, 0.0, -0.37]),
+            size: Some((4, 2)),
+            resampling,
+            src_nodata: Nodata::Values(vec![-1.0]),
+            dst_nodata: Nodata::Values(vec![-1.0]),
+            output_type: Some(DataType::F64),
+            error_threshold: 0.0,
+            ..Default::default()
+        };
+        let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec();
+        assert_eq!(got[..4], [-1.0; 4], "{resampling:?}");
+        assert!(got[4..].iter().all(|v| (v - second).abs() < 1e-9), "{resampling:?}: {got:?}");
+    }
+}
+
 /// An output pixel with a corner that cannot be transformed is left alone by every area
 /// method, and one whose footprint on the source grid has no width still takes the source
 /// pixel under it. Under 10-degree pixels of longitude and latitude, over a source in an
