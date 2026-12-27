@@ -5126,7 +5126,9 @@ impl CogWriter {
                     .iter()
                     .fold(1, |n: usize, &d| n.saturating_mul(d)),
                 crate::usable_memory(),
-            ),
+            )
+            // No more than there are threads to go on to them.
+            .min(crate::par::threads_hint()),
             #[cfg(not(target_family = "wasm"))]
             blocks_here: false,
             write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
