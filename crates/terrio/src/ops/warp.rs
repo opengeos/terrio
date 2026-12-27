@@ -6839,6 +6839,8 @@ impl WarpContext<'_> {
         let (w, h) = (self.src_w as f64, self.src_h as f64);
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(c, r)| apply_gt(&self.t.src_gt, c, r));
         // An output grid's origin far from the source rounds more than the source's coordinates.
+        // In another CRS its size says nothing in source pixels; what the change of CRS gives is
+        // rounded as the source's coordinates are.
         let origin = self.t.ct.is_none().then_some((self.t.dst_gt[0], self.t.dst_gt[3]));
         let (x, y) = corners.into_iter().chain(origin).fold((0.0f64, 0.0f64), |(x, y), p| (x.max(p.0.abs()), y.max(p.1.abs())));
         let g = &self.t.src_inv;
@@ -7104,7 +7106,8 @@ impl WarpContext<'_> {
         }
         let mut xs = polygon.map(|p| p.0);
         let moves = self.footprint_moves(&mut xs, (x + 0.5, y + 0.5));
-        // Match the existing area-kernel boundary tolerance. Equivalent longitude
+        // Match the existing area-kernel boundary tolerance: a corner that close to a pixel's
+        // edge cannot be told from one on it, so the areas are no less exact. Equivalent longitude
         // numberings must not create vanishing overlaps in a neighboring source cell.
         let tolerance = self.area_tolerance();
         let snap = |v: f64| if (v - v.round()).abs() <= tolerance { v.round() } else { v };
@@ -7575,6 +7578,7 @@ struct SumFootprint {
     shares: Shares,
     /// A share no larger than this may be a sliver of rounding. A `sum` adds it, so that the total
     /// is kept, but an output pixel holding no other stays invalid; the other methods skip it.
+    /// 0 when the footprint is too small to tell ([`sliver_area`]).
     sliver: f64,
     /// The footprint's part on the other side of the source's longitude cut, a whole turn of
     /// longitude along x, in the same rows ([`WarpContext::footprint_moves`]).
@@ -7864,7 +7868,7 @@ impl Default for CornerBatch {
 /// to `(k + 1) * SUM_CORNER_BATCH` of the whole output grid, whatever the chunk that needs them.
 const SUM_CORNER_BATCH: usize = 512;
 
-/// The least [`WarpContext::area_tolerance`], in source pixels: GDAL's.
+/// The least [`WarpContext::area_tolerance`], in source pixels: GDAL 3.13.3's.
 const AREA_TOLERANCE: f64 = 1e-10;
 
 /// The part of `tolerance` that a footprint of `length` source pixels along an axis allows: one so
@@ -7876,14 +7880,16 @@ fn edge_tolerance(length: f64, tolerance: f64) -> f64 {
 /// About the largest area that a footprint can have inside a source pixel it only reaches by
 /// `tolerance`: a strip that wide along the footprint or the pixel, whichever is shorter. The
 /// footprint is the polygon `q`, within bounds `width` by `height`. 0 for one so small or thin
-/// that such a strip is a large part of it. It is found for each output pixel, without a root.
+/// that such a strip is a large part of it: its slivers cannot be told from the parts that
+/// count, and count as well. Found for each output pixel, so without a root.
 #[inline]
 fn sliver_area(q: &[(f64, f64)], (width, height): (f64, f64), tolerance: f64) -> f64 {
     // From the first corner: far from the origin, the products would cancel.
     let from = |p: &(f64, f64)| (p.0 - q[0].0, p.1 - q[0].1);
     let twice: f64 = q[1..].windows(2).map(|p| (from(&p[0]), from(&p[1]))).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
-    let sliver = tolerance * (width + height).min(std::f64::consts::SQRT_2);
-    if twice.abs() > 16.0 * sliver { sliver } else { 0.0 }
+    // The whole length tells how thin the footprint is: one over many pixels has a small part in each.
+    let length = width + height;
+    if twice.abs() > 16.0 * tolerance * length { tolerance * length.min(std::f64::consts::SQRT_2) } else { 0.0 }
 }
 
 /// The length of the interval `[lo, hi]` inside pixel `p`, `[p, p + 1]`.

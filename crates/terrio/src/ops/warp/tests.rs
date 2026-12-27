@@ -2276,6 +2276,28 @@ fn sum_ignores_a_sliver_of_rounding_past_a_source_edge() {
     }
 }
 
+/// A `sum` over a footprint too thin to tell from rounding keeps what it holds: 128 source pixels
+/// long and 2^-36 high, inside one row of ones, it sums to its area, north-up and slightly
+/// turned (its height at 2^-30 there, for the turn to stay in the row).
+#[test]
+fn a_sum_over_a_long_thin_output_pixel_is_its_area() {
+    let ds = raster(128, 2, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], 32610, |_, _| 1.0);
+    for (height, turn) in [(2f64.powi(-36), 0.0), (2f64.powi(-30), 1e-3)] {
+        let o = WarpOptions {
+            dst_transform: Some([0.0, 128.0, 0.0, -0.25, turn, -height]),
+            size: Some((1, 1)),
+            resampling: Resampling::Sum,
+            dst_nodata: Nodata::Values(vec![-1.0]),
+            output_type: Some(DataType::F64),
+            error_threshold: 0.0,
+            ..Default::default()
+        };
+        let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec()[0];
+        let area = 128.0 * height;
+        assert!((got / area - 1.0).abs() < 1e-3, "height {height}, turn {turn}: {got}, not {area}");
+    }
+}
+
 /// An output grid 7 times finer than the source, its lines on the source's, fills exactly the
 /// valid source pixels, by every area method: with 0.1 m pixels at UTM coordinates, rounding
 /// moves the output pixels' edges by more than 1e-10 of a source pixel, onto the pixels beside

@@ -246,7 +246,7 @@ def area(polygon):
     return abs(sum(u[0] * v[1] - v[0] * u[1] for u, v in pairs)) / 2
 
 
-def exact_value(values, ok, corners, resampler):
+def exact_value(values, ok, corners, resampler, least):
     """Summarizes the source under one output pixel from exact overlaps.
 
     Args:
@@ -255,6 +255,7 @@ def exact_value(values, ok, corners, resampler):
         corners: The output pixel's corners on the source grid, in order around it.
         resampler: An area resampler. ``sum`` takes the quadrilateral of the corners, the others the
             box between the first corner and the opposite one, as GDAL does.
+        least: The overlap, in source pixels, that rounding of the corners can give.
 
     Returns:
         The values that are right, or None when no valid source pixel
@@ -279,8 +280,7 @@ def exact_value(values, ok, corners, resampler):
                 weight = area(part) if part else 0
             else:
                 weight = tall * (min(x1, col + 1) - max(x0, col))
-            # Less is the rounding of the corners: up to about 2e-8 for the fine sources.
-            if weight > 1e-7:
+            if weight > least:
                 pairs.append((values[row][col], weight))
     if not pairs:
         return None
@@ -326,6 +326,9 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
     # Neither nodata, a mask nor an alpha band marks this output's invalid pixels.
     unmarked = out.GetMaskFlags() == gdal.GMF_ALL_VALID
     transformer = gdal.Transformer(source, reference, [])
+    # The corners are rounded by up to about 2e-8 of a pixel of the fine sources.
+    transform = source.GetGeoTransform()
+    least = 1e-7 if math.hypot(transform[1], transform[4]) < 1 else 1e-9
 
     def count_bad(pixels, values, ok, scale):
         """How many of the pixels are not what one level of the source gives."""
@@ -333,7 +336,7 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
         points = [(p[0] * scale[0], p[1] * scale[1]) for p in transformer.TransformPoints(1, points)[0]]
         bad = 0
         for i, (y, x) in enumerate(pixels):
-            expected = exact_value(values, ok, points[4 * i : 4 * i + 4], resampler)
+            expected = exact_value(values, ok, points[4 * i : 4 * i + 4], resampler, least)
             got = float(result[y, x])
             if expected is None:
                 # Left as the output began: invalid, or 0 where nothing marks invalid pixels.
