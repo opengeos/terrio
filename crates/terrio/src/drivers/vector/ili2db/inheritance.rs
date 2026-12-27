@@ -9,6 +9,9 @@
 //! `newClass` and the classes under it are `superClass`. A structure follows the same rules, and an attribute that has it as its
 //! type does not make it referenced.
 
+use std::collections::HashMap;
+
+use super::foreign::Base;
 use super::{Result, unsupported};
 use crate::Error;
 use crate::drivers::vector::ili::Topic;
@@ -34,6 +37,8 @@ impl Kind {
 pub(super) struct Plan {
     pub kinds: Vec<Kind>,
     pub parents: Vec<Option<usize>>,
+    /// For a class that extends one of another topic or model: that base as `Model.Topic.Class`, and its table.
+    pub foreign: Vec<Option<(String, String)>>,
 }
 
 /// The classes whose attributes are columns of the table of the `newClass` at `root`: the abstract
@@ -45,9 +50,10 @@ pub(super) struct Group {
 
 impl Plan {
     /// `referenced[i]` tells whether a role of an association points to the class `i` of the topic.
-    pub(super) fn of(topic: &Topic, model: &str, referenced: &[bool]) -> Result<Plan> {
+    pub(super) fn of(topic: &Topic, model: &str, referenced: &[bool], bases: &HashMap<String, &Base>) -> Result<Plan> {
         let classes = &topic.classes;
         let mut parents = Vec::new();
+        let mut foreign = Vec::new();
         for class in classes {
             if class.extended || class.has_oid {
                 return Err(unsupported(format_args!("EXTENDED classes and OID AS ({})", class.name)));
@@ -61,6 +67,12 @@ impl Plan {
                         .find_map(|p| base.strip_prefix(p.as_str()))
                         .unwrap_or(base);
                     let found = classes.iter().position(|c| c.name == name);
+                    // The class of another topic or model that it extends has the table: it is the root, with no class above it here.
+                    if let (None, Some(b)) = (found, bases.get(&class.name)) {
+                        foreign.push(Some((b.ili.clone(), b.table.clone())));
+                        parents.push(None);
+                        continue;
+                    }
                     let found = found.ok_or_else(|| unsupported(format_args!("a base class outside its topic ({base})")))?;
                     if classes[found].is_structure != class.is_structure {
                         let (of, kind) = if class.is_structure { ("structure", "class") } else { ("class", "structure") };
@@ -70,6 +82,7 @@ impl Plan {
                 }
             };
             parents.push(parent);
+            foreign.push(None);
         }
         // A cycle would make the walks below go on forever, and nothing else on this path refuses one.
         if (0..classes.len()).any(|i| std::iter::successors(Some(i), |&c| parents[c]).take(classes.len() + 1).count() > classes.len()) {
@@ -101,12 +114,13 @@ impl Plan {
                 }
                 _ if class.is_abstract && referenced[i] => Kind::New,
                 _ if class.is_abstract => Kind::Sub,
+                None if foreign[i].is_some() => Kind::Super,
                 None => Kind::New,
                 Some(p) if classes[p].is_abstract && !referenced[p] => Kind::New,
                 Some(_) => Kind::Super,
             });
         }
-        let plan = Plan { kinds, parents };
+        let plan = Plan { kinds, parents, foreign };
         // `ili2c` refuses an abstract class that nothing concrete extends, in a topic that is not abstract.
         for (i, class) in classes.iter().enumerate().filter(|(_, c)| c.is_abstract) {
             if !(0..classes.len()).any(|j| !classes[j].is_abstract && plan.descends(j, i)) {
@@ -126,11 +140,13 @@ impl Plan {
 
     /// The table that holds the objects of `class`, given the names of the tables of the classes of the topic.
     pub(super) fn table_of(&self, class: usize, tables: &[String]) -> String {
-        tables[self.root_of(class)].clone()
+        let root = self.root_of(class);
+        self.foreign[root].as_ref().map_or_else(|| tables[root].clone(), |f| f.1.clone())
     }
 
+    /// The class whose table holds `class`: itself, or the first above it that has one, or whose base is of another topic.
     fn root_of(&self, mut class: usize) -> usize {
-        while self.kinds[class] == Kind::Super {
+        while self.kinds[class] == Kind::Super && self.parents[class].is_some() {
             class = self.parents[class].expect("a class that has a concrete base class");
         }
         class
