@@ -285,11 +285,19 @@ impl Resampling {
     }
 }
 
+/// The file that a subdataset is in, by its name, or the path as it is.
+fn file_of(path: &std::path::Path) -> &std::path::Path {
+    let parts = path.to_str().and_then(|name| vrt::subdataset_parts(name).ok().flatten());
+    parts.map_or(path, |(_, file, _)| std::path::Path::new(file))
+}
+
 /// Whether two paths are the same existing file, under any name: a symbolic link or a hard link
 /// to it too (the same device and inode on Unix, the same volume and file index on Windows;
-/// elsewhere, the same canonical path). A path that does not exist is not the same file as any.
+/// elsewhere, the same canonical path). The name of a subdataset (`HDF4_SDS:UNKNOWN:"a.hdf":0`,
+/// `NETCDF:"a.nc":v`) stands for the file it is in. A path that does not exist is not the same file
+/// as any.
 pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>) -> bool {
-    let (a, b) = (a.as_ref(), b.as_ref());
+    let (a, b) = (file_of(a.as_ref()), file_of(b.as_ref()));
     #[cfg(unix)]
     if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
         use std::os::unix::fs::MetadataExt;
@@ -961,6 +969,11 @@ mod tests {
         let hard = d.join("hard.txt");
         std::fs::hard_link(&file, &hard).unwrap();
         assert!(same_file(&file, &hard));
+        let text = file.to_str().unwrap();
+        for name in [format!("HDF4_SDS:UNKNOWN:\"{text}\":0"), format!("NETCDF:\"{text}\":v"), format!("HDF5:\"{text}\"://v")] {
+            assert!(same_file(&name, &hard) && same_file(&hard, &name), "{name}");
+            assert!(!same_file(&name, &copy) && !same_file(&name, &missing), "{name}");
+        }
         #[cfg(unix)]
         {
             let soft = d.join("soft.txt");

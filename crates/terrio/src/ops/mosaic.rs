@@ -320,7 +320,7 @@ fn src_dst_window(ds: &RasterDataset, we: f64, ns: f64, ext: (f64, f64, f64, f64
 /// The path to write in a VRT, relative to the VRT's directory when inside it.
 pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) {
     let Some(dir) = vrt_dir else { return (absolute(path), false) };
-    if let Some((prefix, file, suffix)) = crate::drivers::hdf4_name_parts(path) {
+    if let Ok(Some((prefix, file, suffix))) = super::vrt::subdataset_parts(path) {
         let (file, relative) = source_path(file, vrt_dir);
         return (format!("{prefix}\"{file}\"{suffix}"), relative);
     }
@@ -334,7 +334,7 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
 
 fn absolute(path: &str) -> String {
     // The file is what is somewhere, not the name of a subdataset of it.
-    if let Some((prefix, file, suffix)) = crate::drivers::hdf4_name_parts(path) {
+    if let Ok(Some((prefix, file, suffix))) = super::vrt::subdataset_parts(path) {
         return format!("{prefix}\"{}\"{suffix}", absolute(file));
     }
     // A URL or a `/vsi` path is no path of the working directory, and would lose a slash of its `//`.
@@ -785,6 +785,21 @@ mod tests {
         let mut data = vec![value; 16];
         data[0] = -1.0;
         RasterDataset::new(Raster::from_data(cfg, data).unwrap(), true)
+    }
+
+    /// The file in the name of a subdataset is what a VRT finds from where it is.
+    #[test]
+    fn source_paths_of_subdatasets_are_those_of_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        for (prefix, suffix) in [("NETCDF:", ":v"), ("HDF5:", "://g/v"), ("HDF4_SDS:UNKNOWN:", ":0"), ("ZARR:", ":/v")] {
+            let named = |file: &str| format!("{prefix}\"{file}\"{suffix}");
+            let inside = source_path(&named(&at("a.nc")), Some(dir.path()));
+            assert_eq!(inside, (named("a.nc"), true));
+            let outside = source_path(&named(&at("a.nc")), Some(&dir.path().join("vrts")));
+            assert_eq!(outside, (named(&at("a.nc")), false));
+            assert_eq!(source_path(&named("https://example.com/a.nc"), Some(dir.path())), (named("https://example.com/a.nc"), false));
+        }
     }
 
     #[test]
