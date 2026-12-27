@@ -639,11 +639,14 @@ fn netcdf_rasters_of(path: &str) -> Result<Vec<(String, RasterDataset)>> {
     Ok(out)
 }
 
-/// Writes a raster with one of terrio's own drivers, declaring `nodata`, with the format's
-/// compression and creation options when it has a choice. `None` when none of them handles the format.
+/// Writes a raster with one of terrio's own drivers, declaring `nodata` (and optional exact
+/// 64-bit integer nodata when `r` holds 64-bit integers), with the format's compression and
+/// creation options when it has a choice. `None` when none of them handles the format.
+#[allow(unused_variables)]
 pub(crate) fn write(
     r: &Raster,
     nodata: Option<f64>,
+    integer_nodata: Option<i128>,
     path: &str,
     driver: RasterDriver,
     options: &crate::RasterWriteOptions,

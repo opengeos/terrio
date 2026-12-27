@@ -3445,6 +3445,7 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     let raster = crate::pixel::raster_from_data(cfg, data)?;
     let has_nodata = tags.nodata.is_some();
     let mut ds = crate::RasterDataset::with_driver(raster, crate::formats::RasterDriver::GTiff, has_nodata);
+    ds.integer_nodata = tags.integer_nodata;
     ds.complex = complex;
     ds.set_sample_bits(stored_bits);
     ds.band_metadata = tags.band_properties.clone();
@@ -3458,6 +3459,12 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
             .map(|r| {
                 let b = r / parts + 1;
                 tags.band_nodata.iter().find(|(i, _)| *i == b).map(|(_, v)| *v).or(tags.nodata)
+            })
+            .collect();
+        ds.band_integer_nodata = (0..samples)
+            .map(|r| {
+                let b = r / parts + 1;
+                if tags.band_nodata.iter().any(|(i, _)| *i == b) { None } else { tags.integer_nodata }
             })
             .collect();
         ds.has_nodata = ds.band_nodata[0].is_some();

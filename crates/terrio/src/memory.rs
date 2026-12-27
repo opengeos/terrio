@@ -1141,6 +1141,7 @@ pub(crate) mod codec {
                     ))
                 })?;
                 // Complex bands as complex samples, as the file writer stores them.
+                opts.integer_nodata = crate::dataset::exact_nodata(ds.integer_nodata(), opts.nodata);
                 opts.complex = ds.complex;
                 opts.band_nodata = ds.resolved_band_nodata();
                 encode(&ds.raster, &opts)

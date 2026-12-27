@@ -642,7 +642,7 @@ impl Tiff {
             return Ok(None);
         }
         // Compressions only wbraster encodes are written whole.
-        let Some(mut opts) = TiffOptions::from_write_options(options, cog, crate::dataset::tiff_nodata(header))? else { return Ok(None) };
+        let Some(mut opts) = TiffOptions::from_dataset(options, cog, header)? else { return Ok(None) };
         // Copying a source's overviews, or area-matched overviews, need the whole raster, as
         // `cog_rows` requires.
         if cog && (opts.source_overviews.is_some() || opts.cog_area_matched.is_some()) {

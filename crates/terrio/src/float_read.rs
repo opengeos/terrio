@@ -231,7 +231,10 @@ impl LazyRaster {
         let sources: Vec<_> = (0..bands.len())
             .map(|k| {
                 let (read, _, start) = at(k);
-                let integer_nodata = mask.is_none().then(|| self.band_integer_nodata(bands[k], options.overview)).flatten();
+                let integer_nodata = mask
+                    .is_none()
+                    .then(|| crate::dataset::exact_nodata(self.band_integer_nodata(bands[k], options.overview), nodata[k]))
+                    .flatten();
                 Band::new(&reads[read].raster.data, start, window.width, nodata[k], integer_nodata, scales[k])
             })
             .collect();
@@ -302,7 +305,7 @@ impl RasterDataset {
             .iter()
             .map(|&b| {
                 let scale = if options.unscale { scale_offset(self, b) } else { None };
-                Band::new(&r.data, (b - 1) * n + first, r.cols, self.band_nodata(b), None, scale)
+                Band::new(&r.data, (b - 1) * n + first, r.cols, self.band_nodata(b), self.band_integer_nodata(b), scale)
             })
             .collect();
         convert(&sources, (window.width, window.height), None, bands_last)

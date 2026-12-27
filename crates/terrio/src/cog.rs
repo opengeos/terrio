@@ -1868,8 +1868,12 @@ impl LazyRaster {
         let tiff = match &self.inner {
             Inner::Tiff(tiff) => tiff,
             // A shared handle asks the raster it shares.
-            Inner::Source(_, source) => return source.band_integer_nodata(band, overview),
-            Inner::Memory(_) => return None,
+            Inner::Source(ds, source) => {
+                return source
+                    .band_integer_nodata(band, overview)
+                    .or_else(|| overview.is_none().then(|| ds.band_integer_nodata(band)).flatten());
+            }
+            Inner::Memory(ds) => return ds.band_integer_nodata(band),
         };
         let tags = tiff.tags_at_level(overview.map_or(0, |i| i + 1));
         if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
@@ -2471,6 +2475,8 @@ impl LazyRaster {
                 driver: ds.driver,
                 has_nodata: ds.has_nodata,
                 band_nodata: ds.band_nodata.clone(),
+                integer_nodata: ds.integer_nodata,
+                band_integer_nodata: ds.band_integer_nodata.clone(),
                 band_metadata: ds.band_metadata.clone(),
                 gcps: ds.gcps.clone(),
                 affine: ds.affine,
@@ -2504,6 +2510,7 @@ impl LazyRaster {
         let first_nodata = ds.band_nodata.first().copied().flatten();
         ds.has_nodata = first_nodata.is_some();
         ds.raster.nodata = first_nodata.unwrap_or(-9999.);
+        self.apply_integer_nodata(&mut ds, &(1..=self.band_count()).collect::<Vec<_>>(), None);
         ds.set_geo_transform(self.geo_transform());
         ds.geotransform_present = Some(self.geotransform_present());
         if let Inner::Tiff(t) = &self.inner {
@@ -3346,6 +3353,7 @@ impl LazyRaster {
         let gcp = |pixel: f64, line: f64| (pixel * lw as f64 / full_cols - x, line * lh as f64 / full_rows - y);
         let whole = options.overview.is_none() && window == Window::full(lw, lh);
         let mut dataset = self.window_dataset(&bands, band_nodata, data, (window.width, window.height), geo_transform, gcp, whole)?;
+        self.apply_integer_nodata(&mut dataset, &bands, options.overview);
         if options.overview.is_some() && !dataset.complex {
             if let Some(&first_band) = bands.first() {
                 dataset.color_table = self.level_band_color_table(first_band, options.overview)?.to_vec();
@@ -3642,6 +3650,21 @@ impl LazyRaster {
             }
         }
         Ok(ds)
+    }
+
+    pub(crate) fn apply_integer_nodata(&self, ds: &mut RasterDataset, bands: &[usize], overview: Option<usize>) {
+        if !matches!(ds.raster.data_type, DataType::I64 | DataType::U64) {
+            return;
+        }
+        let values: Vec<Option<i128>> = bands
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| crate::dataset::exact_nodata(self.band_integer_nodata(b, overview), ds.band_nodata(i + 1)))
+            .collect();
+        if values.iter().any(Option::is_some) {
+            ds.integer_nodata = values.first().copied().flatten();
+            ds.band_integer_nodata = values;
+        }
     }
 
     /// Whether a window of the raster reads only the parts of it the window covers and gives the

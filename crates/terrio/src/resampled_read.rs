@@ -794,6 +794,7 @@ impl LazyRaster {
             None
         };
         let mut dataset = self.window_dataset(&read.bands, nodata, data, read.buf, geo_transform, gcp, whole)?;
+        self.apply_integer_nodata(&mut dataset, &read.bands, read.fixed.flatten());
         if let Some(colors) = colors {
             dataset.color_table = colors;
         }
@@ -1999,13 +2000,7 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
     out
 }
 
-/// The exact Int64/UInt64 nodata `native` when it is the value the float `nodata` was rounded
-/// from, else `None`. A GeoTIFF's float nodata is its integer tag as `f64`, so they agree when
-/// both come from one tag; a float value inherited from elsewhere (a `.ovr` level of a non-TIFF
-/// base takes the base's per-band nodata) keeps the float comparison.
-fn exact_nodata(native: Option<i128>, nodata: Option<f64>) -> Option<i128> {
-    native.filter(|&v| nodata == Some(v as f64))
-}
+use crate::dataset::exact_nodata;
 
 /// The mask GDAL's `GDALNoDataMaskBand` gives band `band` (of `n` values) of a buffer: 0 where
 /// the value is the nodata value, else 255; `None` when the nodata value is not one of the

@@ -275,41 +275,6 @@ fn geotiff_reader_and_synthesized_masks_preserve_exact_values_and_distinguish_ad
 }
 
 #[test]
-fn geotiff_materialized_paths_lose_exact_mask_distinction() {
-    // Baseline defect characterization:
-    // - `RasterDataset::read_window_f64` passes `None` for `integer_nodata` (float_read.rs:321),
-    //   and `open_whole` / `LazyRaster::open_whole` materialize into `Inner::Memory(RasterDataset)`.
-    // - Casting the projected f64 (`nodata_f64()`) back to i64/u64 saturates `-9223372036854775808.0`
-    //   to `i64::MIN`, `2^64` to `u64::MAX`, and `2^53` to `2^53`, so pixel 0 (the true nodata) stays
-    //   valid while pixel 1 (the adjacent valid integer) is wrongly masked!
-    let dir = tempfile::tempdir().unwrap();
-    for case in ALL_CASES {
-        let bytes = build_tiff_with_exact_nodata(case, false);
-        let path = dir.path().join(format!("{}.tif", case.label()));
-        std::fs::write(&path, &bytes).unwrap();
-        let path_str = path.to_str().unwrap();
-
-        let ds = terrio::open_raster(path_str).unwrap();
-        let f64_vals = ds.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
-        assert!(!f64_vals[0].is_nan(), "{}: baseline RasterDataset::read_window_f64 leaves nodata pixel 0 unmasked", case.label());
-        assert!(f64_vals[1].is_nan(), "{}: baseline RasterDataset::read_window_f64 masks adjacent valid pixel 1", case.label());
-
-        let mut whole = LazyRaster::open_whole(path_str).unwrap();
-        let mask = whole.read_band_mask(1, Window::full(4, 1), None).unwrap();
-        assert_eq!(mask, [255, 0, 255, 255], "{}: baseline open_whole inverts nodata/adjacent mask", case.label());
-
-        let mut mem_whole = terrio::memory::open_raster_whole_bytes(bytes, "whole.tif").unwrap();
-        assert_eq!(
-            mem_whole.read_band_mask(1, Window::full(4, 1), None).unwrap(),
-            [255, 0, 255, 255],
-            "{}: baseline open_raster_whole_bytes inverts nodata/adjacent mask",
-            case.label()
-        );
-    }
-}
-
-#[test]
-#[ignore = "Materialized GeoTIFF paths (RasterDataset::read_window_f64, open_whole, open_raster_whole_bytes) drop exact integer nodata — fails with: cargo test -p terrio --test exact_integer_nodata geotiff_materialized_exact_masks_target -- --ignored"]
 fn geotiff_materialized_exact_masks_target() {
     let dir = tempfile::tempdir().unwrap();
     for case in ALL_CASES {
@@ -320,17 +285,29 @@ fn geotiff_materialized_exact_masks_target() {
 
         let ds = terrio::open_raster(path_str).unwrap();
         let f64_vals = ds.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
-        assert!(f64_vals[0].is_nan() && !f64_vals[1].is_nan() && f64_vals[2].is_nan() && f64_vals[3] == 10.0);
+        assert!(f64_vals[0].is_nan(), "{}: pixel 0 should be NaN", case.label());
+        assert_eq!(f64_vals[1], case.adjacent_f64(), "{}: adjacent pixel 1", case.label());
+        assert!(f64_vals[2].is_nan(), "{}: pixel 2 should be NaN", case.label());
+        assert_eq!(f64_vals[3], 10.0, "{}: pixel 3", case.label());
 
         let mut whole = LazyRaster::open_whole(path_str).unwrap();
         assert_eq!(whole.read_band_mask(1, Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+        assert_lazy_read_and_masks(&mut whole, case, "geotiff open_whole");
+
+        let mut whole_fn = match terrio::open_whole(path_str).unwrap() {
+            WholeDataset::Raster(r) => *r,
+            _ => panic!("expected raster"),
+        };
+        assert_lazy_read_and_masks(&mut whole_fn, case, "geotiff terrio::open_whole");
+
+        let mut mem_whole = terrio::memory::open_raster_whole_bytes(bytes, "whole.tif").unwrap();
+        assert_lazy_read_and_masks(&mut mem_whole, case, "geotiff open_raster_whole_bytes");
     }
 }
 
 #[test]
-fn geotiff_lazy_write_and_dataset_write_baseline_failures() {
+fn geotiff_exact_roundtrip_target() {
     let dir = tempfile::tempdir().unwrap();
-    let mut failures = Vec::new();
     for case in ALL_CASES {
         let src_bytes = build_tiff_with_exact_nodata(case, false);
         let src_path = dir.path().join(format!("src_{}.tif", case.label()));
@@ -343,73 +320,83 @@ fn geotiff_lazy_write_and_dataset_write_baseline_failures() {
             let opts = RasterWriteOptions { driver: Some(driver), ..Default::default() };
             lazy.write(dst.to_str().unwrap(), &opts).unwrap();
             let written_bytes = std::fs::read(&dst).unwrap();
-            let tag = read_tiff_gdal_nodata_tag(&written_bytes);
+            assert_eq!(read_tiff_gdal_nodata_tag(&written_bytes).as_deref(), Some(case.nodata_str().as_str()));
+            assert!(!dir.path().join(format!("lazy_{}.{ext}.aux.xml", case.label())).exists());
             let mut reopened = terrio::open_raster_lazy(dst.to_str().unwrap()).unwrap();
-            let mask = reopened.read_band_mask(1, Window::full(4, 1), None).unwrap();
-            if tag.as_deref() != Some(case.nodata_str().as_str()) || mask != [0, 255, 0, 255] {
-                failures.push(format!("LazyRaster::write({driver:?}, {}): tag={tag:?}, mask={mask:?}", case.label()));
-            }
+            assert_lazy_read_and_masks(&mut reopened, case, &format!("geotiff LazyRaster::write({driver:?})"));
         }
 
-        // 2. Materialized open_raster -> write_raster_dataset / write_raster / memory::write_raster_bytes / GeoTiffWriter
+        // 2. Materialized open_raster -> write_raster_dataset (GTiff & COG) / memory::write_raster_bytes / GeoTiffWriter
         let ds = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
-        let dst_ds = dir.path().join(format!("ds_{}.tif", case.label()));
-        terrio::write_raster_dataset(&ds, dst_ds.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-        let tag_ds = read_tiff_gdal_nodata_tag(&std::fs::read(&dst_ds).unwrap());
-        let mask_ds = terrio::open_raster_lazy(dst_ds.to_str().unwrap()).unwrap().read_band_mask(1, Window::full(4, 1), None).unwrap();
-        if tag_ds.as_deref() != Some(case.nodata_str().as_str()) || mask_ds != [0, 255, 0, 255] {
-            failures.push(format!("write_raster_dataset({}): tag={tag_ds:?}, mask={mask_ds:?}", case.label()));
-        }
-
-        let dst_r = dir.path().join(format!("raster_{}.tif", case.label()));
-        terrio::write_raster(&ds.raster, dst_r.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-        let tag_r = read_tiff_gdal_nodata_tag(&std::fs::read(&dst_r).unwrap());
-        if tag_r.as_deref() != Some(case.nodata_str().as_str()) {
-            failures.push(format!("write_raster({}): tag={tag_r:?}", case.label()));
+        for (ext, driver) in [("tif", RasterDriver::GTiff), ("cog.tif", RasterDriver::Cog)] {
+            let dst_ds = dir.path().join(format!("ds_{}.{ext}", case.label()));
+            let opts = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            terrio::write_raster_dataset(&ds, dst_ds.to_str().unwrap(), &opts).unwrap();
+            let written = std::fs::read(&dst_ds).unwrap();
+            assert_eq!(read_tiff_gdal_nodata_tag(&written).as_deref(), Some(case.nodata_str().as_str()));
+            assert!(!dir.path().join(format!("ds_{}.{ext}.aux.xml", case.label())).exists());
+            let mut reopened_ds = terrio::open_raster_lazy(dst_ds.to_str().unwrap()).unwrap();
+            assert_lazy_read_and_masks(&mut reopened_ds, case, &format!("geotiff write_raster_dataset({driver:?})"));
         }
 
         let mem_bytes = terrio::memory::write_raster_bytes(&ds, "out.tif", &RasterWriteOptions::default()).unwrap();
-        let tag_mem = read_tiff_gdal_nodata_tag(&mem_bytes);
-        if tag_mem.as_deref() != Some(case.nodata_str().as_str()) {
-            failures.push(format!("memory::write_raster_bytes({}): tag={tag_mem:?}", case.label()));
+        assert_eq!(read_tiff_gdal_nodata_tag(&mem_bytes).as_deref(), Some(case.nodata_str().as_str()));
+        let mut reopened_mem = LazyRaster::from_tiff_bytes(mem_bytes).unwrap().unwrap();
+        assert_lazy_read_and_masks(&mut reopened_mem, case, "geotiff write_raster_bytes");
+
+        for (ext, driver) in [("tif", RasterDriver::GTiff), ("cog.tif", RasterDriver::Cog)] {
+            let dst_gw = dir.path().join(format!("gw_{}.{ext}", case.label()));
+            let opts = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            let mut gw = GeoTiffWriter::create(dst_gw.to_str().unwrap(), &ds, &opts).unwrap();
+            gw.write_rows(&ds.raster.data, 1, None).unwrap();
+            gw.finish().unwrap();
+            assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&dst_gw).unwrap()).as_deref(), Some(case.nodata_str().as_str()));
+            let mut reopened_gw = terrio::open_raster_lazy(dst_gw.to_str().unwrap()).unwrap();
+            assert_lazy_read_and_masks(&mut reopened_gw, case, &format!("geotiff GeoTiffWriter({driver:?})"));
         }
 
-        let dst_gw = dir.path().join(format!("gw_{}.tif", case.label()));
-        let mut gw = GeoTiffWriter::create(dst_gw.to_str().unwrap(), &ds, &RasterWriteOptions::default()).unwrap();
-        gw.write_rows(&ds.raster.data, 1, None).unwrap();
-        gw.finish().unwrap();
-        let tag_gw = read_tiff_gdal_nodata_tag(&std::fs::read(&dst_gw).unwrap());
-        if tag_gw.as_deref() != Some(case.nodata_str().as_str()) {
-            failures.push(format!("GeoTiffWriter({}): tag={tag_gw:?}", case.label()));
-        }
+        // `write_raster(&ds.raster, ...)` takes only `&Raster` (whose `nodata` is `f64`), so it
+        // still formats from the projected `f64`.
+        let dst_r = dir.path().join(format!("raster_{}.tif", case.label()));
+        terrio::write_raster(&ds.raster, dst_r.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        let tag_r = read_tiff_gdal_nodata_tag(&std::fs::read(&dst_r).unwrap());
+        assert_ne!(tag_r.as_deref(), Some(case.nodata_str().as_str()));
     }
-    // Every baseline case fails because gtiff_write::format_nodata_for converts from f64.
-    assert_eq!(failures.len(), ALL_CASES.len() * 6, "unexpected baseline passes: {failures:?}");
 }
 
 #[test]
-#[ignore = "GeoTIFF writer formats GDAL_NODATA via f64, rounding -9223372036854775806i64, 18446744073709551614u64, and 2^53+1 — fails with: cargo test -p terrio --test exact_integer_nodata geotiff_exact_roundtrip_target -- --ignored"]
-fn geotiff_exact_roundtrip_target() {
+fn geotiff_pam_and_explicit_mask_precedence_with_exact_integer_nodata() {
     let dir = tempfile::tempdir().unwrap();
-    for case in ALL_CASES {
-        let src_bytes = build_tiff_with_exact_nodata(case, false);
-        let src_path = dir.path().join(format!("src_{}.tif", case.label()));
-        std::fs::write(&src_path, &src_bytes).unwrap();
+    let case = Int64Case::Unsigned { label: "pos_2p53_plus_1_u64", nodata: TWO_53_PLUS_1_U64, adjacent: TWO_53_U64 };
+    let bytes = build_tiff_with_exact_nodata(case, false);
+    let path = dir.path().join("override.tif");
+    std::fs::write(&path, &bytes).unwrap();
+    let path_str = path.to_str().unwrap();
 
-        let mut lazy = terrio::open_raster_lazy(src_path.to_str().unwrap()).unwrap();
-        let dst = dir.path().join(format!("lazy_{}.tif", case.label()));
-        lazy.write(dst.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-        assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&dst).unwrap()).as_deref(), Some(case.nodata_str().as_str()));
-        let mut reopened = terrio::open_raster_lazy(dst.to_str().unwrap()).unwrap();
-        assert_eq!(reopened.read_band_mask(1, Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+    // PAM sidecar overrides band 1 to 2^53 (same f64 projection as 2^53 + 1!): both materialized
+    // and lazy paths must mask pixel 1 (2^53) instead of pixel 0/2 (2^53 + 1).
+    let pam = format!("<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>{TWO_53_U64}</NoDataValue></PAMRasterBand></PAMDataset>");
+    std::fs::write(format!("{path_str}.aux.xml"), pam).unwrap();
+    let ds = terrio::open_raster(path_str).unwrap();
+    let f64_ds = ds.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
+    assert!(!f64_ds[0].is_nan() && f64_ds[1].is_nan() && !f64_ds[2].is_nan() && f64_ds[3] == 10.0);
+    let mut whole = LazyRaster::open_whole(path_str).unwrap();
+    assert_eq!(whole.read_band_mask(1, Window::full(4, 1), None).unwrap(), [255, 0, 255, 255]);
 
-        let ds = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
-        let dst_ds = dir.path().join(format!("ds_{}.tif", case.label()));
-        terrio::write_raster_dataset(&ds, dst_ds.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-        assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&dst_ds).unwrap()).as_deref(), Some(case.nodata_str().as_str()));
-        let mut reopened_ds = terrio::open_raster_lazy(dst_ds.to_str().unwrap()).unwrap();
-        assert_eq!(reopened_ds.read_band_mask(1, Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+    // Explicit per-dataset mask takes precedence over both TIFF nodata and PAM nodata.
+    {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+        let mut enc = TiffEncoder::new(std::fs::File::create(format!("{path_str}.msk")).unwrap()).unwrap();
+        let mut mask = enc.new_image::<colortype::Gray8>(4, 1).unwrap();
+        mask.encoder()
+            .write_tag(Tag::Unknown(42112), "<GDALMetadata><Item name=\"INTERNAL_MASK_FLAGS_1\">2</Item></GDALMetadata>")
+            .unwrap();
+        mask.write_data(&[255u8, 255, 0, 255]).unwrap();
     }
+    let mut whole_masked = LazyRaster::open_whole(path_str).unwrap();
+    assert!(whole_masked.has_mask());
+    assert_eq!(whole_masked.read_band_mask(1, Window::full(4, 1), None).unwrap(), [255, 255, 0, 255]);
 }
 
 // ============================================================================

@@ -38,6 +38,14 @@ pub struct RasterDataset {
     /// has_nodata/raster.nodata, including explicit None. Clear or update this vector when
     /// changing the shared nodata fields.
     pub band_nodata: Vec<Option<f64>>,
+    /// Exact 64-bit integer nodata when the declared nodata is a 64-bit signed or unsigned integer
+    /// (preserving values whose `f64` projection rounds). Used when `band_integer_nodata` and
+    /// [`Self::band_nodata`] are empty, and only when `(v as f64) == nodata`.
+    pub(crate) integer_nodata: Option<i128>,
+    /// Per-band exact 64-bit integer nodata in band order, parallel to [`Self::band_nodata`].
+    /// When non-empty, each entry applies only when its `f64` projection matches
+    /// [`Self::band_nodata`].
+    pub(crate) band_integer_nodata: Vec<Option<i128>>,
     /// Descriptive band properties (description, metadata, colour interpretation), in band order;
     /// empty entries use driver defaults.
     pub band_metadata: Vec<BandMetadata>,
@@ -177,6 +185,10 @@ impl Geolocation {
 pub(crate) struct RasterProfile {
     /// Per-band nodata values in band order (empty when shared nodata applies).
     pub(crate) band_nodata: Vec<Option<f64>>,
+    /// Dataset-wide exact 64-bit integer nodata (when shared nodata applies).
+    pub(crate) integer_nodata: Option<i128>,
+    /// Per-band exact 64-bit integer nodata values in band order.
+    pub(crate) band_integer_nodata: Vec<Option<i128>>,
     /// Per-band descriptive metadata (description, metadata items, color interpretation, color table).
     pub(crate) band_metadata: Vec<BandMetadata>,
     /// Ground control points in the raster CRS.
@@ -203,6 +215,12 @@ impl RasterProfile {
         } else {
             bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_nodata.get(i).copied().flatten())).collect()
         };
+        let band_integer_nodata = if self.band_integer_nodata.is_empty() {
+            Vec::new()
+        } else {
+            bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_integer_nodata.get(i).copied().flatten())).collect()
+        };
+        let integer_nodata = if self.band_nodata.is_empty() { self.integer_nodata } else { None };
         let mut band_metadata = if self.band_metadata.is_empty() {
             Vec::new()
         } else {
@@ -233,7 +251,16 @@ impl RasterProfile {
             }
         }
         let metadata_domains = selected_nbits(&self.metadata_domains, bands);
-        Self { band_nodata, band_metadata, gcps: self.gcps.clone(), complex: false, metadata_domains, color_table }
+        Self {
+            band_nodata,
+            integer_nodata,
+            band_integer_nodata,
+            band_metadata,
+            gcps: self.gcps.clone(),
+            complex: false,
+            metadata_domains,
+            color_table,
+        }
     }
 
     /// Derives metadata for a 1-based real/imaginary band subset of a complex dataset.
@@ -253,6 +280,8 @@ impl RasterProfile {
         let metadata_domains = selected_nbits(&self.metadata_domains, bands);
         Self {
             band_nodata: self.band_nodata.clone(),
+            integer_nodata: self.integer_nodata,
+            band_integer_nodata: self.band_integer_nodata.clone(),
             band_metadata,
             gcps: self.gcps.clone(),
             complex,
@@ -285,6 +314,8 @@ impl RasterProfile {
         ds.metadata_domains = self.metadata_domains;
         ds.gcps = self.gcps;
         ds.band_nodata = self.band_nodata;
+        ds.integer_nodata = self.integer_nodata;
+        ds.band_integer_nodata = self.band_integer_nodata;
     }
 }
 
@@ -308,6 +339,8 @@ impl RasterDataset {
     pub(crate) fn profile(&self) -> RasterProfile {
         RasterProfile {
             band_nodata: self.band_nodata.clone(),
+            integer_nodata: self.integer_nodata,
+            band_integer_nodata: self.band_integer_nodata.clone(),
             band_metadata: self.band_metadata.clone(),
             gcps: self.gcps.clone(),
             complex: self.complex,
@@ -401,6 +434,8 @@ impl RasterDataset {
             driver,
             has_nodata,
             band_nodata: Vec::new(),
+            integer_nodata: None,
+            band_integer_nodata: Vec::new(),
             band_metadata: Vec::new(),
             gcps: Vec::new(),
             affine: None,
@@ -504,6 +539,59 @@ impl RasterDataset {
     pub fn nodata(&self) -> Option<f64> {
         self.band_nodata.first().copied().unwrap_or_else(|| self.has_nodata.then_some(self.raster.nodata))
     }
+
+    /// Exact 64-bit integer nodata for 1-based `band`, if the band's declared nodata is backed
+    /// by an exact `i64`/`u64` value matching its `f64` projection.
+    pub fn band_integer_nodata(&self, band: usize) -> Option<i128> {
+        if band == 0
+            || band > self.raster.bands
+            || !matches!(self.raster.data_type, crate::raster::DataType::I64 | crate::raster::DataType::U64)
+        {
+            return None;
+        }
+        let native = if !self.band_integer_nodata.is_empty() {
+            self.band_integer_nodata.get(band - 1).copied().flatten()
+        } else if self.band_nodata.is_empty() {
+            self.integer_nodata
+        } else {
+            None
+        };
+        exact_nodata(native, self.band_nodata(band))
+    }
+
+    /// Exact 64-bit integer nodata for the first band, matching [`Self::nodata`].
+    pub fn integer_nodata(&self) -> Option<i128> {
+        if self.raster.bands == 0 {
+            matches!(self.raster.data_type, crate::raster::DataType::I64 | crate::raster::DataType::U64)
+                .then(|| exact_nodata(self.integer_nodata, self.nodata()))
+                .flatten()
+        } else {
+            self.band_integer_nodata(1)
+        }
+    }
+
+    /// Sets a dataset-wide exact 64-bit integer nodata value, updating `has_nodata` and
+    /// `raster.nodata` and clearing any per-band overrides.
+    pub fn set_integer_nodata(&mut self, value: Option<i128>) {
+        self.integer_nodata = value;
+        self.band_integer_nodata.clear();
+        self.band_nodata.clear();
+        match value {
+            Some(v) => {
+                self.has_nodata = true;
+                self.raster.nodata = v as f64;
+            }
+            None => {
+                self.has_nodata = false;
+            }
+        }
+    }
+}
+
+/// The exact Int64/UInt64 nodata `native` when it is the value the float `nodata` was rounded
+/// from, else `None`.
+pub(crate) fn exact_nodata(native: Option<i128>, nodata: Option<f64>) -> Option<i128> {
+    native.filter(|&v| nodata == Some(v as f64))
 }
 
 /// Whether a geotransform is north-up: no rotation, a positive pixel width and a negative pixel
@@ -2691,7 +2779,8 @@ pub fn read_gcps(path: &str) -> Result<Vec<Gcp>> {
 
 /// Writes a raster, declaring its nodata value.
 pub fn write_raster(raster: &Raster, path: &str, options: &RasterWriteOptions) -> Result<()> {
-    write_raster_with_nodata(raster, Some(raster.nodata), &[], false, path, options, None)
+    let nodata = WriteNodata { float: Some(raster.nodata), integer: None, bands: &[], sidecar: None };
+    write_raster_with_nodata(raster, nodata, false, path, options)
 }
 
 /// Writes a raster dataset, declaring a nodata value only when the dataset has one.
@@ -2725,6 +2814,8 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     let options = options.inherited_from(ds, driver);
     let pam = needs_nodata_pam(ds) && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
     let tag = if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_nodata(ds) } else { ds.nodata() };
+    let int_tag =
+        if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_integer_nodata(ds) } else { ds.integer_nodata() };
     let values = if ds.band_nodata.is_empty() { vec![ds.nodata(); ds.raster.bands] } else { ds.band_nodata.clone() };
     let resolved_band_nodata = ds.resolved_band_nodata();
     let tiff = matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
@@ -2733,6 +2824,10 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     if tiff && (pam || has_categories || band1_ct.is_some()) {
         refuse_remote_sidecar(path)?;
     }
+    let mut aux = std::ffi::OsString::from(path);
+    aux.push(".aux.xml");
+    let aux_exists = tiff && crate::memfs::exists(Path::new(&aux));
+    let sparse_sidecar = (pam || aux_exists).then_some(values.as_slice());
     // A GeoTIFF or COG written over a file replaces its `.aux.xml` sidecar too (GDAL deletes it);
     // one beside no file is kept and updated.
     let replacing = tiff && Path::new(path).exists();
@@ -2743,7 +2838,8 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
         // The temporary name tells no format.
         let options = RasterWriteOptions { driver, ..options };
         let temporary = staged.path().to_str().unwrap_or(path);
-        write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, temporary, &options, Some(&values))?;
+        let write_nd = WriteNodata { float: tag, integer: int_tag, bands: &resolved_band_nodata, sidecar: sparse_sidecar };
+        write_raster_with_nodata(&ds.raster, write_nd, ds.complex, temporary, &options)?;
         let nodata_pam = pam.then_some(values.as_slice());
         let xml = if pam || has_categories || band1_ct.is_some() {
             let old = crate::drivers::common::read_pam_bytes(Path::new(&format!("{path}.aux.xml")), true)?;
@@ -2760,11 +2856,10 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
         }
         return Ok(());
     }
-    write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
+    let write_nd = WriteNodata { float: tag, integer: int_tag, bands: &resolved_band_nodata, sidecar: sparse_sidecar };
+    write_raster_with_nodata(&ds.raster, write_nd, ds.complex, path, &options)?;
     if tiff {
-        let mut aux = std::ffi::OsString::from(path);
-        aux.push(".aux.xml");
-        let orphan = !replacing && crate::memfs::exists(Path::new(&aux));
+        let orphan = !replacing && aux_exists;
         if pam || orphan || has_categories || band1_ct.is_some() {
             let nodata_pam = (pam || orphan).then_some(values.as_slice());
             crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata), band1_ct, replacing)?;
@@ -2818,6 +2913,12 @@ pub(crate) fn tiff_pam_band1_color_table<'a>(ds: &'a RasterDataset, options: &Ra
 /// TIFF's shared nodata tag cannot be overridden to "no nodata" by PAM.
 pub(crate) fn tiff_nodata(ds: &RasterDataset) -> Option<f64> {
     if (1..=ds.raster.bands).any(|band| ds.band_nodata(band).is_none()) { None } else { ds.nodata() }
+}
+
+/// Exact 64-bit integer nodata to emit in TIFF's shared `GDAL_NODATA` tag when [`tiff_nodata`]
+/// emits one.
+pub(crate) fn tiff_integer_nodata(ds: &RasterDataset) -> Option<i128> {
+    tiff_nodata(ds).and_then(|_| ds.integer_nodata())
 }
 
 /// TIFF nodata that needs a PAM override to retain its per-band or raw Float32 value.
@@ -2910,18 +3011,25 @@ pub(crate) fn remove_stale_mask(path: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WriteNodata<'a> {
+    float: Option<f64>,
+    integer: Option<i128>,
+    bands: &'a [Option<f64>],
+    sidecar: Option<&'a [Option<f64>]>,
+}
+
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
 /// GeoTIFF's `.aux.xml`; `None` when the sidecar already there is kept (see
 /// `TiffOptions::sparse_unless_sidecar_differs`).
 fn write_raster_with_nodata(
     raster: &Raster,
-    nodata: Option<f64>,
-    band_nodata: &[Option<f64>],
+    nodata: WriteNodata<'_>,
     complex: bool,
     path: &str,
     options: &RasterWriteOptions,
-    sidecar: Option<&[Option<f64>]>,
 ) -> Result<()> {
+    let WriteNodata { float: nodata, integer: integer_nodata, bands: band_nodata, sidecar } = nodata;
     let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
     // Object stores take Zarr stores, object by object, and GeoTIFFs, each sent whole.
     let to_stores = matches!(driver, Some(RasterDriver::Zarr | RasterDriver::GTiff | RasterDriver::Cog));
@@ -2973,6 +3081,7 @@ fn write_raster_with_nodata(
                 "unknown compression '{other}' (NONE, LZW, DEFLATE, ZSTD, PACKBITS, LERC, LERC_DEFLATE, LERC_ZSTD, JXL, JPEG, WEBP)"
             )));
         };
+        opts.integer_nodata = integer_nodata;
         let area_matched = if opts.cog {
             opts.cog_area_matched.is_some()
         } else {
@@ -3032,7 +3141,7 @@ fn write_raster_with_nodata(
         }
         _ => raster,
     };
-    if let Some(result) = crate::drivers::write(raster, nodata, path, driver, options) {
+    if let Some(result) = crate::drivers::write(raster, nodata, integer_nodata, path, driver, options) {
         return result;
     }
     // Formats terrio reads but cannot write itself.
