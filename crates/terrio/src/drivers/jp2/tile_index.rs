@@ -224,6 +224,14 @@ impl TileIndex {
         Ok(!self.counts_hold)
     }
 
+    /// Whether [`TileIndex::resolve`] would still give `per_tile` for `tile_ids`: `false` when
+    /// another read has since found more tile-parts, or that there can be more.
+    pub(super) fn still_gives(&self, tile_ids: &[u32], per_tile: &[Vec<TilePart>]) -> bool {
+        !self.disabled
+            && (self.eof || self.counts_hold)
+            && tile_ids.iter().zip(per_tile).all(|(id, parts)| self.tiles.get(id).is_some_and(|e| e.parts.len() == parts.len()))
+    }
+
     /// Resolves the tile-part spans for every tile in `tile_ids`, scanning `SOT` markers on
     /// `open_stream` only as far as needed to complete those tiles.
     pub(super) fn resolve(

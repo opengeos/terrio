@@ -1227,9 +1227,10 @@ impl Jp2Window {
         let (Some(layout), Some(mutex)) = (&self.layout, &self.tile_index) else {
             return Ok(None);
         };
-        // At most three passes: one that finds the TLM wrong, one that finds the declared numbers of
-        // tile-parts wrong, and the one that resolves the tiles.
-        for _ in 0..3 {
+        // At most four passes: one that finds the TLM wrong, one that finds the declared numbers of
+        // tile-parts wrong, one that another read of the file overtakes, and the one that resolves
+        // the tiles.
+        for _ in 0..4 {
             let resolved = {
                 let mut index = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 index.resolve(tile_ids, layout, || self.source.open())?
@@ -1286,6 +1287,10 @@ impl Jp2Window {
                 if mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).look_past(stream.as_mut(), layout)? {
                     continue;
                 }
+            }
+            // The index was not locked meanwhile: another read may have found more parts.
+            if !mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).still_gives(tile_ids, &resolved.per_tile) {
+                continue;
             }
             return Ok(Some(resolved.per_tile));
         }
@@ -4017,6 +4022,45 @@ mod tests {
         assert_eq!(resolve(&most, 0), Some((255, true)));
         most.push((0, 255, 1));
         assert_eq!(resolve(&most, 0), None);
+    }
+
+    /// Tile-parts resolved for one read are out of date once another read of the file finds that its
+    /// tiles have more, though the header after them was looked at by then.
+    #[test]
+    fn tile_parts_another_read_finds_are_not_missed() {
+        // Two tiles of two tile-parts each, apart from each other, that declare one.
+        let mut cs = Vec::new();
+        for (isot, tpsot) in [(0u16, 0u8), (1, 0), (0, 1), (1, 1)] {
+            cs.extend([0xff, 0x90, 0, 10]);
+            cs.extend(isot.to_be_bytes());
+            cs.extend(14u32.to_be_bytes());
+            cs.extend([tpsot, 1, 0xff, 0x93]);
+        }
+        cs.extend([0xff, 0xd9]);
+        let layout = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs.len() as u64,
+            num_tiles: 2,
+        };
+        let mut index = tile_index::TileIndex::new(&layout, &[], false);
+        let resolve = |index: &mut tile_index::TileIndex, tile| {
+            index.resolve(&[tile], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap().unwrap().per_tile
+        };
+        let first = resolve(&mut index, 0);
+        assert_eq!(first[0].len(), 1);
+        assert!(index.still_gives(&[0], &first));
+        // The other read meets tile 0's second part, first as the header after its own tile.
+        resolve(&mut index, 1);
+        assert!(index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap());
+        assert!(!index.still_gives(&[0], &first), "the counts are known to be wrong");
+        assert_eq!(resolve(&mut index, 1)[0].len(), 2);
+        assert!(!index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap(), "nothing left to look at");
+        assert!(!index.still_gives(&[0], &first), "a part is missing");
+        let again = resolve(&mut index, 0);
+        assert_eq!(again[0].len(), 2);
+        assert!(index.still_gives(&[0], &again));
     }
 
     /// Over HTTP, a tile with more tile-parts than declared is read whole, and a sound file takes
