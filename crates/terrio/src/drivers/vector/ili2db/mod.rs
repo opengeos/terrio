@@ -17,7 +17,7 @@ mod structures;
 mod system;
 mod tables;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use self::associations::Step;
 use self::inheritance::{Kind, Plan};
@@ -211,22 +211,39 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
     let mut deferred = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
-    for &at in &mains {
+    // The structures of the imported models that the main ones use are written after them, as the last topic of their model.
+    let used_foreign = structures::used_foreign(&catalog, &mains);
+    let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
+    let rounds: Vec<(usize, bool)> = mains
+        .iter()
+        .map(|&at| (at, false))
+        .chain(used_foreign.iter().map(|&(m, _)| m).filter(|m| !mains.contains(m)).collect::<BTreeSet<_>>().into_iter().map(|m| (m, true)))
+        .collect();
+    for (at, imported) in rounds {
         // The structures outside a topic are handled as those of a topic with no name, the last: the classes of the other
         // topics that use them have named their tables by then.
         let owned;
-        if catalog.models[at].classes.iter().any(|c| c.extends.is_some()) {
-            return Err(unsupported("a structure outside a topic in an inheritance"));
-        }
         let model = if catalog.models[at].classes.is_empty() {
             &catalog.models[at]
         } else {
             let mut with = catalog.models[at].clone();
+            if imported {
+                let mut place = 0;
+                with.classes.retain(|_| {
+                    place += 1;
+                    used_foreign.contains(&(at, place - 1))
+                });
+                with.topics.clear();
+            }
             with.topics.push(Topic { name: String::new(), classes: with.classes.clone(), ..Topic::default() });
             owned = with;
             &owned
         };
-        for domain in &model.domains {
+        // The domains of an imported model that the tables use get a table below.
+        if model.classes.iter().any(|c| c.extends.is_some()) {
+            return Err(unsupported("a structure outside a topic in an inheritance"));
+        }
+        for domain in model.domains.iter().filter(|_| !imported) {
             let scope = Scope { model, topic: None };
             let name = names::model_table(&domain.name)?;
             if let Some(table) = domain_table(&catalog, scope, domain, name, None, &model.name)? {
@@ -235,7 +252,15 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             }
         }
         let referenced = associations::referenced(model)?;
-        let mut outside: Vec<Vec<associations::Key>> = (0..model.classes.len()).map(|_| Vec::new()).collect();
+        let mut outside: Vec<Vec<associations::Key>> = model
+            .classes
+            .iter()
+            .map(|c| {
+                foreign_keys
+                    .remove(&(model.name.clone(), catalog.models[at].classes.iter().position(|x| x.name == c.name).unwrap_or(0)))
+                    .unwrap_or_default()
+            })
+            .collect();
         // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
         let mut roots: Vec<Vec<Option<String>>> = Vec::new();
         for (t, topic) in model.topics.iter().enumerate() {
@@ -263,7 +288,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             }
             roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
             let mut layout = associations::layout(model, t, &plan, &roots)?;
-            for (k, own) in structures::keys(model, topic, &plan, &named, &mut outside)?.into_iter().enumerate() {
+            for (k, own) in
+                structures::keys(&catalog, model, topic, &plan, &named, &mut outside, &mut foreign_keys)?.into_iter().enumerate()
+            {
                 layout.keys[k].extend(own);
             }
             if topic.name.is_empty() {
@@ -330,6 +357,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 tables.push(table);
             }
         }
+    }
+    if !foreign_keys.is_empty() {
+        return Err(unsupported("a structure of another model used by a structure of a third, or by a main model"));
     }
     // The domains of the imported models that the tables use get a table too; the others do not.
     let used_domains: HashSet<&str> = tables
@@ -581,7 +611,10 @@ fn class_table(
             continue;
         }
         // An attribute typed by a structure is a column of the structure's table, not of this one.
-        if structures::target(topic, model, attribute).is_some() || structures::outside_of(at.model, topic, attribute).is_some() {
+        if structures::target(topic, model, attribute).is_some()
+            || structures::outside_of(at.model, topic, attribute).is_some()
+            || structures::foreign(catalog, at, attribute).is_some()
+        {
             continue;
         }
         if structure && attribute.name.eq_ignore_ascii_case("t_seq") {
@@ -969,6 +1002,36 @@ mod tests {
         );
         let e = import_interlis_ili2db_bytes(repeated_xtf.as_bytes(), None, &[model_a, model_b]).err().unwrap().to_string();
         assert!(e.contains("not supported yet"), "repeated model-level structure: {e}");
+    }
+
+    #[test]
+    fn ili2db_writes_the_structures_of_another_model_as_ili2gpkg() {
+        let lib = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = DOMAIN C2 = COORD 2000000.000 .. 3000000.000, 1000000.000 .. 2000000.000; \
+              STRUCTURE Leaf = p : C2; END Leaf; STRUCTURE Holder = leaf : Lib.Leaf; END Holder; STRUCTURE Unused = u : TEXT*5; END Unused; \
+              TOPIC LT = CLASS K = k : TEXT*5; END K; END LT; END Lib."
+                .to_vec(),
+        );
+        let main = |imports: &str, ty: &str| {
+            let ili =
+                format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} TOPIC T = CLASS C = a : {ty}; END C; END T; END M.");
+            let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+            import_interlis_ili2db_bytes(xtf.as_bytes(), Some(9377), &[("M.ili".into(), ili.into_bytes()), lib.clone()]).map(|r| r.0)
+        };
+        // Written with the model or, after `IMPORTS UNQUALIFIED`, without it: only the structures that are used get a table.
+        for (imports, ty) in [("IMPORTS Lib;", "Lib.Holder"), ("IMPORTS UNQUALIFIED Lib;", "Holder")] {
+            let schema = Db::new(main(imports, ty).unwrap()).unwrap().schema().unwrap();
+            let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone());
+            assert!(sql_of("holder").unwrap().contains(",t_c_a INTEGER NULL CONSTRAINT holder_t_c_a_fkey REFERENCES t_c"), "{imports}");
+            assert!(sql_of("leaf").unwrap().contains(",holder_leaf INTEGER NULL") && sql_of("leaf").unwrap().contains(",p "), "{imports}");
+            assert!(sql_of("unused").is_none() && sql_of("lt_k").is_none(), "{imports}");
+        }
+        // A structure of a model that was not imported, or one of the topic of another model, is refused.
+        for (imports, ty) in [("", "Lib.Holder"), ("IMPORTS Lib;", "Lib.LT.K")] {
+            let e = main(imports, ty).unwrap_err().to_string();
+            assert!(e.contains("not supported yet"), "{ty}: {e}");
+        }
     }
 
     #[test]
