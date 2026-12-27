@@ -124,6 +124,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 | Metadata items of `warp` and `raster-clip` | Leaves out dataset `STATISTICS_*` items, a GeoTIFF's `TIFFTAG_*` items, those that PCRaster, GRIB and netCDF files are written by (a bounding-box clip keeps the GRIB ones), the `.prj` text of text grids and the `BAND_<n>#*` items of netCDF and GRIB bands, and keeps the band's unit in a bounding-box clip | `gdalwarp` and `gdal raster clip` copy dataset `STATISTICS_*` items; a bounding box smaller than the raster loses the unit | N/A | The statistics describe the source's pixels, not the output's; see [the CLI guide](cli.md) |
 | Antimeridian `transform_bounds` | Expands wrapping geographic longitude bounds to full `[-180, 180]` (in target angular units) | Can produce wrapped or split intervals depending on densification | Densify manually if an inverted `min_x > max_x` box is wanted | Guarantees valid `min_x <= max_x` bounding boxes for spatial queries and clipping |
 | `translate` whole-image `average`/`rms`/`mode` | Reads the translated window whole before aggregating | `gdal_translate` reads swaths/blocks independently, which can shift edge pixels | N/A (matches rasterio) | Avoids block-boundary artifacts in downsampled outputs |
+| `mosaic` of tiles that are resampled and reach past the output's last column or row by part of a pixel | Uses the whole tile, which ends past the output's edge | `gdalbuildvrt` cuts the tile at the output's edge (the output's size is a rounded number of pixels) and rounds the cut to whole source pixels when it is read, which scales the tile slightly | N/A | Every pixel is taken from its own place in the tile. With nearest neighbour, about one pixel in a thousand was that of a neighbour in GDAL's output, for a tile with pixels 0.7 times as large as the other's (GDAL 3.13.4) |
 | Invalid or lossy PROJJSON export/import | Refuses CRSs it would misdescribe (auxiliary spheres `+R_A`/`+R_C`, non-finite parameters, dynamic CRSs without epoch, unsupported parameters) | PROJ may drop unknown parameters or approximate lossy forms | Use WKT or an authority code when round-tripping full definitions | Prevents silent coordinate corruption during serialization |
 | Legacy GeoKey fallbacks | Reads `ProjScaleAtCenterGeoKey` on Stereographic when `ProjScaleAtNatOriginGeoKey` is absent, and `ProjStdParallel1GeoKey` on Polar Stereographic without an origin latitude | libgeotiff uses `k=1` for Stereographic and `lat_ts=0` at north pole for Polar Stereographic | Write standard `ProjScaleAtNatOriginGeoKey` and `ProjNatOriginLatGeoKey` | Preserves compatibility with files written by earlier terrio releases and third-party writers |
 | Vector tile (MBTiles / PMTiles) omitted FIDs | Assigns deterministic sequential feature IDs when MVT features omit `id` | OGR assigns 0-based or driver-specific synthetic FIDs | Include explicit feature IDs in source tiles | Deterministic feature iteration across streaming reads |
@@ -133,7 +134,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 
 ## The optional GDAL backend
 
-For the long tail of formats (HDF4, NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),
+For the long tail of formats (NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),
 terrio can hand files to GDAL. The backend is a cargo feature, `gdal`, off by default: it adds
 a C dependency, and builds need GDAL 3.4 or later installed where `pkg-config` (or
 `GDAL_HOME`) finds it.
@@ -161,7 +162,7 @@ With the feature enabled:
   for fallback. GDAL's own resource refusals are reported as such.
 - A `GDAL:` prefix forces GDAL, even for formats terrio reads itself: `terrio info GDAL:dem.tif`,
   or `--driver gdal` on `terrio info` and `terrio convert`.
-- GDAL's dataset names work as they are: `HDF4_SDS:UNKNOWN:"file.hdf":0`, and with a `GDAL:`
+- GDAL's dataset names work as they are: `NITF_IM:0:file.ntf`, and with a `GDAL:`
   prefix those terrio reads itself (`GDAL:HDF5:"file.h5"://group/dataset`,
   `GDAL:NETCDF:"file.nc":variable`). A container of subdatasets opens
   its first one and lists the others as `SUBDATASET_N_NAME` metadata, as `gdalinfo` does.

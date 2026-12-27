@@ -279,7 +279,7 @@ impl PansharpenVrt {
     /// GeoTIFF/COG sources open by header; formats without window readers may load at open.
     pub fn from_paths(pan: &str, spectral: &[(String, usize)], options: &PansharpenOptions) -> Result<Self> {
         let persistent = |name: &str| -> Result<String> {
-            if ["NETCDF:", "HDF5:", "ZARR:", "GPKG:"]
+            if ["NETCDF:", "HDF5:", "HDF4_EOS:", "HDF4_SDS:", "HDF4_GR:", "ZARR:", "GPKG:"]
                 .iter()
                 .any(|prefix| name.get(..prefix.len()).is_some_and(|v| v.eq_ignore_ascii_case(prefix)))
             {

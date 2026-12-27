@@ -177,13 +177,13 @@ Datasets can also be opened from bytes and written to bytes (`terrio::memory`), 
 already in memory and for WebAssembly, which has no file system.
 
 An optional GDAL backend (the `gdal` cargo feature, off by default, and a C dependency)
-opens what terrio has no driver for (HDF4, NITF and the rest of GDAL's formats)
-into the same data model, and writes rasters with GDAL's drivers: `terrio::open("GDAL:file.hdf")`,
+opens what terrio has no driver for (NITF, KEA and the rest of GDAL's formats)
+into the same data model, and writes rasters with GDAL's drivers: `terrio::open("GDAL:file.ntf")`,
 `terrio info --driver gdal`, or a plain path when terrio's own drivers cannot open it.
 
 Every driver is on by default; each family of them is a cargo feature that can be turned off,
 for a smaller dependency tree and WebAssembly module: `cad` (DWG and DXF), `xlsx`, `parquet`, `remote` (URLs and object
-storage), `netcdf-hdf5`, `sqlite` (GeoPackage), `tiles` (MBTiles, PMTiles, MVT), `avif`, `zarr`,
+storage), `netcdf-hdf5`, `hdf4`, `sqlite` (GeoPackage), `tiles` (MBTiles, PMTiles, MVT), `avif`, `zarr`,
 `jp2`, `grib`, `flatgeobuf`, `osm`, `pointcloud`, `lerc`, `jxl`, `webp`, `crs-fallback` (wbprojection), `vector-ops` (`geo`, `rstar`, `spade`), `lzma` and `hecras` (HEC-RAS geometry and
 plan HDF files). GeoTIFF and COG, the plain raster
 and vector formats, the CRS engine and the raster operations are always built; planar vector

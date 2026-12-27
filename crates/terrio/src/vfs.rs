@@ -2154,7 +2154,7 @@ pub(crate) fn split_unquoted_zarr(rest: &str) -> (&str, Option<&str>) {
 }
 
 /// Resolves a local path for a reader that a language binding reopens later (or the local backing
-/// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`,
+/// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `HDF4_EOS:`, `ZARR:`, `GPKG:`,
 /// `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or `item.json!asset`, or the archive of a member of a
 /// local zip file) to an absolute path so spare readers opened after a working-directory change
 /// still target the same dataset; remote URLs and other `/vsi` paths are kept as given.
@@ -2208,6 +2208,12 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
             }
             return (path.to_owned(), !is_relative_local(file));
         }
+    } else if let Some((prefix, file, selector)) = crate::drivers::hdf4_name_parts(path) {
+        return match absolutize_local(file) {
+            Some(abs) if abs.contains('"') => (path.to_owned(), false),
+            Some(abs) => (format!("{prefix}\"{abs}\"{selector}"), true),
+            None => (path.to_owned(), !is_relative_local(file)),
+        };
     } else if let Some(name) = trimmed.get(..9).filter(|p| p.eq_ignore_ascii_case("ICECHUNK:")).map(|_| &trimmed[9..]) {
         let (repository, revision) = name.rfind('?').map_or((name, ""), |at| name.split_at(at));
         return match absolutize_local(repository) {

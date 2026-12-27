@@ -644,7 +644,7 @@ jobs:
           CC_wasm32_unknown_unknown: "false"
         run: >-
           cargo build -p terrio --target wasm32-unknown-unknown --no-default-features
-          --features geotiff,cad,parquet,remote,avif,netcdf-hdf5,osm,lzma,flatgeobuf,jp2,lerc,webp,crs-fallback,vector-ops,pointcloud,tiles,zarr,sqlite,grib,hecras
+          --features geotiff,cad,parquet,remote,avif,netcdf-hdf5,hdf4,osm,lzma,flatgeobuf,jp2,lerc,webp,crs-fallback,vector-ops,pointcloud,tiles,zarr,sqlite,grib,hecras
       - name: The default command-line build without a C toolchain
         env:
           CC: "false"

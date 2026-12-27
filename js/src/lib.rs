@@ -104,6 +104,7 @@ const FEATURES: &[(&str, bool)] = &[
     ("lerc", cfg!(feature = "lerc")),
     ("lzma", cfg!(feature = "lzma")),
     ("netcdf-hdf5", cfg!(feature = "netcdf-hdf5")),
+    ("hdf4", cfg!(feature = "hdf4")),
     ("osm", cfg!(feature = "osm")),
     ("parquet", cfg!(feature = "parquet")),
     ("pointcloud", cfg!(feature = "pointcloud")),

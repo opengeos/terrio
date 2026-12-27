@@ -75,6 +75,9 @@ pub enum RasterDriver {
     NetCDF,
     /// HDF5 (read only): its datasets as subdatasets, as GDAL's HDF5 driver reads them.
     HDF5,
+    /// HDF4 (read only): the grids and swaths of HDF-EOS2 files, such as MODIS products, scientific
+    /// datasets and raster images as subdatasets, as GDAL's HDF4 driver reads them.
+    HDF4,
     /// GRIB editions 1 and 2, as GDAL's GRIB driver reads them: a band per message. GRIB2 is
     /// written as GDAL writes it, with simple packing or IEEE floating point; through GDAL in
     /// builds with the `gdal` feature and without `grib`.
@@ -241,6 +244,7 @@ impl RasterDriver {
         Self::SRTMHGT,
         Self::NetCDF,
         Self::HDF5,
+        Self::HDF4,
         Self::GRIB,
         Self::VRT,
         Self::GTI,
@@ -280,6 +284,9 @@ impl RasterDriver {
             Self::SRTMHGT => ("SRTMHGT", "SRTMHGT File Format", &["hgt"], true, true),
             Self::NetCDF => ("netCDF", "Network Common Data Format", &["nc", "nc4", "cdf"], true, true),
             Self::HDF5 => ("HDF5", "Hierarchical Data Format Release 5", &["h5", "hdf5", "he5"], true, false),
+            // No extension of its own: `.hdf` files hold HDF4, HDF5 or HEC-RAS data, which their first
+            // bytes tell.
+            Self::HDF4 => ("HDF4", "Hierarchical Data Format Release 4", &[], true, false),
             // Written by terrio's GRIB2 writer, or through GDAL in builds with the `gdal` feature
             // and without `grib`.
             Self::GRIB => ("GRIB", "GRIdded Binary (.grb, .grb2)", &["grb", "grb2", "grib", "grib2"], true, true),
@@ -303,6 +310,8 @@ impl RasterDriver {
             Self::WEBP => ("webp", cfg!(feature = "webp")),
             Self::Zarr => ("zarr", cfg!(feature = "zarr")),
             Self::NetCDF | Self::HDF5 => ("netcdf-hdf5", cfg!(feature = "netcdf-hdf5")),
+            // Read by GDAL in builds with the GDAL backend without terrio's driver.
+            Self::HDF4 => ("hdf4", cfg!(feature = "hdf4") || cfg!(feature = "gdal")),
             Self::MBTiles | Self::PMTiles => ("tiles", cfg!(feature = "tiles")),
             // Read and written by GDAL in builds with the GDAL backend without terrio's driver.
             Self::GRIB => ("grib", cfg!(feature = "grib") || cfg!(feature = "gdal")),
@@ -336,6 +345,7 @@ impl RasterDriver {
             "geopackage" => Some(Self::GPKG),
             "nc" | "netcdf4" => Some(Self::NetCDF),
             "hdf5image" => Some(Self::HDF5),
+            "hdf4image" => Some(Self::HDF4),
             "grib2" | "grb" | "grb2" => Some(Self::GRIB),
             _ => None,
         };
@@ -878,6 +888,9 @@ fn named_drivers(trimmed: &str) -> Named {
         ("ICECHUNK:", "ZARR"),
         ("NETCDF:", "NETCDF"),
         ("HDF5:", "HDF5"),
+        ("HDF4_EOS:", "HDF4"),
+        ("HDF4_SDS:", "HDF4"),
+        ("HDF4_GR:", "HDF4"),
         ("GPKG:", "GPKG"),
         ("GDAL:", "GDAL"),
         ("MEM:", "MEM"),
@@ -1126,7 +1139,8 @@ fn read_as_raster(name: &str) -> bool {
 /// The formats [`sniff`] names that terrio reads as rasters under names of theirs (a GeoPackage's
 /// or an MBTiles archive's SQLite header, a PMTiles archive's, a STAC document's).
 #[cfg(remote)]
-const RASTER_CONTENT: &[&str] = &["GTIFF", "JP2", "PNG", "JPEG", "WEBP", "GRIB", "NETCDF", "HDF5", "GPKG", "PMTILES", "VRT", "STAC"];
+const RASTER_CONTENT: &[&str] =
+    &["GTIFF", "JP2", "PNG", "JPEG", "WEBP", "GRIB", "NETCDF", "HDF5", "HDF4", "GPKG", "PMTILES", "VRT", "STAC"];
 
 /// The formats [`sniff`] names that terrio reads as vectors under names of theirs.
 #[cfg(remote)]
@@ -1152,6 +1166,9 @@ const VECTOR_CONTENT: &[&str] = &[
 pub(crate) fn read_under_own_names(format: &str, generic: bool) -> bool {
     RASTER_CONTENT.contains(&format) || (generic && VECTOR_CONTENT.contains(&format))
 }
+
+/// The first bytes of an HDF4 file.
+pub(crate) const HDF4_SIGNATURE: &[u8] = &[0x0e, 0x03, 0x13, 0x01];
 
 /// The format a file's first bytes show, as an upper-case driver name.
 pub fn sniff(head: &[u8]) -> Option<&'static str> {
@@ -1179,6 +1196,9 @@ pub fn sniff(head: &[u8]) -> Option<&'static str> {
     }
     if starts(b"\x89HDF\r\n\x1a\n") {
         return Some("HDF5");
+    }
+    if starts(HDF4_SIGNATURE) {
+        return Some("HDF4");
     }
     if starts(b"SQLite format 3\0") {
         return Some("GPKG");

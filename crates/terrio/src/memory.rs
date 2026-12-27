@@ -354,6 +354,11 @@ fn open_bytes_of_kind(bytes: Vec<u8>, name: &str, kind: Option<Kind>) -> Result<
 fn open_masked_bytes(bytes: Vec<u8>, name: &str, kind: Option<Kind>, mask: Option<&mut Option<Vec<u8>>>) -> Result<Dataset> {
     #[cfg(not(target_family = "wasm"))]
     {
+        // A file on disk would lose which subdataset the name asks for.
+        #[cfg(feature = "hdf4")]
+        if crate::drivers::hdf4::shows_hdf4(&bytes) && crate::drivers::hdf4::parse_subdataset(name).is_some() {
+            return open_raster_lazy_bytes(bytes, name)?.read().map(Dataset::Raster);
+        }
         let (_dir, path) = native::spill(&bytes, name)?;
         crate::formats::check_allowed(&path, kind)?;
         check_vector_archive_filename(&bytes, name)?;
@@ -441,6 +446,12 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
     #[cfg(feature = "jp2")]
     if crate::drivers::jp2::is_jpeg2000(&bytes) {
         return crate::drivers::jp2::open_lazy_bytes(bytes);
+    }
+    #[cfg(feature = "hdf4")]
+    if crate::drivers::hdf4::shows_hdf4(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::HDF4, name)?;
+        let (file, selected) = crate::drivers::hdf4::parse_subdataset(name).map_or((name.to_string(), None), |(f, s)| (f, Some(s)));
+        return crate::drivers::hdf4::open_lazy_bytes(bytes, &file, selected.as_ref());
     }
     #[cfg(feature = "grib")]
     if crate::drivers::grib::is_grib_bytes(&bytes) {
@@ -848,6 +859,19 @@ pub(crate) mod codec {
         {
             return Err(Error::disabled("netcdf-hdf5"));
         }
+        #[cfg(not(feature = "hdf4"))]
+        if bytes.starts_with(crate::formats::HDF4_SIGNATURE) || crate::drivers::hdf4_name_parts(name).is_some() {
+            return Err(Error::disabled("hdf4"));
+        }
+        #[cfg(feature = "hdf4")]
+        if let Some((file, selected)) = crate::drivers::hdf4::parse_subdataset(name) {
+            return crate::drivers::hdf4::open_lazy_bytes(bytes, &file, Some(&selected))?.read().map(Dataset::Raster);
+        }
+        #[cfg(feature = "hdf4")]
+        if crate::drivers::hdf4::shows_hdf4(&bytes) {
+            crate::drivers::check_recognised(RasterDriver::HDF4, name)?;
+            return crate::drivers::hdf4::open_lazy_bytes(bytes, name, None)?.read().map(Dataset::Raster);
+        }
         #[cfg(feature = "netcdf-hdf5")]
         if let Some((file, dataset)) = crate::drivers::hdf5::parse_subdataset(name) {
             return crate::drivers::hdf5::read_bytes(bytes, &file, Some(&dataset)).map(Dataset::Raster);
@@ -947,7 +971,7 @@ pub(crate) mod codec {
         let Some(layers) = crate::drivers::vector::read_bytes(bytes, name, driver, options)? else {
             return Err(Error::Unsupported(format!(
                 "the {} format cannot be read from memory in this build (in memory: GeoTIFF, AAIGrid, GeoPackage, JPEG 2000, GRIB, netCDF, \
-                 HDF5, Zarr in zip archives, GeoJSON, TopoJSON, FlatGeobuf, CSV, GeoParquet, KML, KMZ, GML, GPX, OSM PBF, and \
+                 HDF5, HDF4, Zarr in zip archives, GeoJSON, TopoJSON, FlatGeobuf, CSV, GeoParquet, KML, KMZ, GML, GPX, OSM PBF, and \
                  Shapefile and MapInfo in zip archives)",
                 driver.name()
             )));

@@ -256,8 +256,9 @@ impl VirtualRaster {
             crate::ops::overview::OverviewSelection::None => "NONE".into(),
             crate::ops::overview::OverviewSelection::Level(level) => level.to_string(),
         };
-        let subdataset =
-            ["NETCDF:", "HDF5:", "ZARR:", "GPKG:"].iter().any(|p| source.get(..p.len()).is_some_and(|v| v.eq_ignore_ascii_case(p)));
+        let subdataset = ["NETCDF:", "HDF5:", "HDF4_EOS:", "HDF4_SDS:", "HDF4_GR:", "ZARR:", "GPKG:"]
+            .iter()
+            .any(|p| source.get(..p.len()).is_some_and(|v| v.eq_ignore_ascii_case(p)));
         let source = if subdataset {
             resolve_reference(&std::env::current_dir()?.join("__vrt__.vrt").to_string_lossy(), source, true)
         } else if crate::vfs::Location::parse(source).is_local() {
@@ -817,6 +818,9 @@ fn source_input_paths_inner(path: &str, include_sidecars: bool) -> Result<Vec<St
 // Parse the filename once for both relative-reference resolution and overwrite inventory.
 // Zarr's unquoted form denotes an entire store; quoted forms may select an array.
 pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>> {
+    if let Some(parts) = crate::drivers::hdf4_name_parts(name) {
+        return Ok(Some(parts));
+    }
     for prefix in ["NETCDF:", "HDF5:", "ZARR:", "GPKG:"] {
         if name.get(..prefix.len()).is_some_and(|v| v.eq_ignore_ascii_case(prefix)) {
             let rest = &name[prefix.len()..];

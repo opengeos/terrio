@@ -1,0 +1,449 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! Reads the files in `tests/data/hdf4`, whose `.tsv` files say what HDF4's own library reads in
+//! them, damaged copies of them, and files made here.
+
+use super::array::Wanted;
+use super::model::{Kind, Model};
+use super::source::{Error, Result, Source, check_ends};
+use super::values::Type;
+use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::Mutex;
+
+const FILES: [&str; 7] = ["hdf4_data", "hdf4_old", "hdf4_tables", "hdf4_colours", "hdf4_images", "hdf4_szip", "eos"];
+
+fn load(name: &str) -> Vec<u8> {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4").join(name)).unwrap()
+}
+
+fn hdf(name: &str) -> Vec<u8> {
+    load(&format!("{name}.hdf"))
+}
+
+/// Numbers in a fixed sequence that looks random.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit.max(1) as u64) as usize
+    }
+}
+
+/// The dimensions of a variable in the order the library reads them: the points of an image have
+/// their colours together.
+fn order(model: &Model, variable: usize) -> Vec<usize> {
+    let variable = &model.variables[variable];
+    let mut order: Vec<usize> = (0..variable.array.shape.len()).collect();
+    if matches!(variable.kind, Kind::Image(_)) {
+        order.sort_by_key(|&d| ["rows", "columns", "colours"].iter().position(|n| *n == variable.dimensions[d].name));
+    }
+    order
+}
+
+/// The bytes of a window's numbers on a little-endian machine, in the library's order.
+fn window(model: &Model, src: &dyn Source, variable: usize, start: &[usize], count: &[usize]) -> Result<Vec<u8>> {
+    let mut to = vec![0; count.len()];
+    let mut step = 1;
+    for d in order(model, variable).into_iter().rev() {
+        to[d] = step;
+        step *= count[d];
+    }
+    let wanted = Wanted { start, count, to: &to };
+    let variable = &model.variables[variable];
+    macro_rules! read {
+        ($($name:pat => $number:ty),*) => {
+            match variable.datatype {
+                $($name => {
+                    let values: Vec<$number> = variable.array.read(&model.directory, src, &wanted, None, None)?;
+                    values.iter().flat_map(|n| n.to_le_bytes()).collect()
+                })*
+            }
+        };
+    }
+    Ok(read!(Type::Char | Type::UChar | Type::U8 => u8, Type::I8 => i8, Type::I16 => i16, Type::U16 => u16, Type::I32 => i32,
+        Type::U32 => u32, Type::I64 => i64, Type::U64 => u64, Type::F32 => f32, Type::F64 => f64))
+}
+
+fn whole(model: &Model, src: &dyn Source, variable: usize) -> Result<Vec<u8>> {
+    let shape = &model.variables[variable].array.shape;
+    window(model, src, variable, &vec![0; shape.len()], shape)
+}
+
+fn find(model: &Model, name: &str) -> usize {
+    model.variables.iter().position(|v| v.name == name).unwrap_or_else(|| panic!("no {name}"))
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+#[test]
+fn values_are_those_the_library_reads() {
+    let mut count = 0;
+    for name in FILES {
+        let data = hdf(name);
+        let model = Model::open(&data).unwrap();
+        assert_eq!(model.notes, [""; 0], "{name}");
+        // The scales of dimensions without a name aren't kept.
+        for line in String::from_utf8(load(&format!("{name}.tsv"))).unwrap().lines().filter(|l| !l.starts_with("fakeDim")) {
+            let [path, shape, hash] = line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+            let n = find(&model, path.rsplit('/').next().unwrap());
+            let mut found: Vec<usize> = order(&model, n).iter().map(|&d| model.variables[n].array.shape[d]).collect();
+            if matches!(model.variables[n].kind, Kind::Image(_)) && found[2] == 1 {
+                found.pop();
+            }
+            assert_eq!(found.iter().map(usize::to_string).collect::<Vec<_>>().join(","), shape, "{name} {path}");
+            assert_eq!(format!("{:016x}", fnv(&whole(&model, &data, n).unwrap())), hash, "{name} {path}");
+            count += 1;
+        }
+    }
+    assert_eq!(count, 51);
+}
+
+#[test]
+fn windows_are_parts_of_the_whole() {
+    let mut random = Random(77);
+    for name in FILES {
+        let data = hdf(name);
+        let model = Model::open(&data).unwrap();
+        for (n, variable) in model.variables.iter().enumerate() {
+            let shape = &variable.array.shape;
+            let (all, size) = (whole(&model, &data, n).unwrap(), variable.datatype.size());
+            for _ in 0..30 {
+                let start: Vec<usize> = shape.iter().map(|&n| random.below(n)).collect();
+                let count: Vec<usize> = shape.iter().zip(&start).map(|(n, start)| 1 + random.below(n - start)).collect();
+                let mut wanted = Vec::new();
+                for n in 0..count.iter().product::<usize>() {
+                    let (mut rest, mut at, mut stride) = (n, 0, 1);
+                    for d in order(&model, find(&model, &variable.name)).into_iter().rev() {
+                        at += (start[d] + rest % count[d]) * stride;
+                        rest /= count[d];
+                        stride *= shape[d];
+                    }
+                    wanted.extend_from_slice(&all[at * size..][..size]);
+                }
+                assert!(window(&model, &data, n, &start, &count).unwrap() == wanted, "{name} {} {start:?} {count:?}", variable.name);
+            }
+        }
+    }
+}
+
+/// The value of an attribute as text.
+fn said(attributes: &[super::Attribute], name: &str) -> String {
+    attributes.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("no {name}")).listed()
+}
+
+#[test]
+fn attributes_and_missing_values() {
+    let model = Model::open(&hdf("hdf4_data")).unwrap();
+    assert_eq!(said(&model.attributes, "title"), "small");
+    let packed = &model.variables[find(&model, "packed")];
+    assert_eq!(packed.dimensions.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["lat", "lon"]);
+
+    let model = Model::open(&hdf("hdf4_old")).unwrap();
+    let old = &model.variables[find(&model, "Data-Set-2")];
+    assert_eq!(["long_name", "units", "format", "coordsys"].map(|n| said(&old.attributes, n)), ["Old label", "K", "F7.2", "polar"]);
+
+    let data = hdf("hdf4_images");
+    let model = Model::open(&data).unwrap();
+    assert_eq!(said(&model.attributes, "campaign"), "summer");
+    let empty = find(&model, "empty");
+    // One value for each colour.
+    assert_eq!(said(&model.variables[empty].attributes, "FillValue"), "-1, 300, 7");
+    let colours = window(&model, &data, empty, &[1, 2, 1], &[1, 2, 2]).unwrap();
+    assert_eq!(colours, [300_i16, 7, 300, 7].map(i16::to_le_bytes).as_flattened());
+}
+
+#[test]
+fn a_group_of_images_without_a_class() {
+    let mut data = hdf("hdf4_images");
+    // Its name and then its class, each after its length.
+    let both = b"\0\x06RIG0.0\0\x06RIG0.0";
+    let at = data.windows(both.len()).position(|w| w == both).unwrap();
+    // The version is found from the back, so what is left over in between does no harm.
+    data[at + 8..at + 16].fill(0);
+    let model = Model::open(&data).unwrap();
+    assert_eq!(said(&model.attributes, "campaign"), "summer");
+}
+
+#[test]
+fn values_in_another_file_are_not_read() {
+    let data = hdf("hdf4_outside");
+    let model = Model::open(&data).unwrap();
+    let outside = find(&model, "outside");
+    for result in [model.variables[outside].array.body.supported(), whole(&model, &data, outside).map(drop)] {
+        assert!(matches!(result, Err(Error::Unsupported(why)) if why.contains("hdf4_outside.dat")));
+    }
+}
+
+/// A file whose ranges are fetched when they are first read, or all together when it is told of
+/// them: how often that is, and the bytes.
+struct Remote {
+    bytes: Vec<u8>,
+    held: Mutex<Vec<Range<u64>>>,
+    fetched: Mutex<(usize, u64)>,
+}
+
+impl Remote {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, held: Mutex::default(), fetched: Mutex::default() }
+    }
+
+    fn fetch(&self, ranges: &[Range<u64>]) {
+        let missing: Vec<_> = ranges.iter().filter(|r| !self.holds(r)).cloned().collect();
+        if !missing.is_empty() {
+            let mut fetched = self.fetched.lock().unwrap();
+            *fetched = (fetched.0 + 1, fetched.1 + missing.iter().map(|r| r.end - r.start).sum::<u64>());
+            self.held.lock().unwrap().extend(missing);
+        }
+    }
+
+    /// The round trips since the last time, and the bytes.
+    fn fetched(&self) -> (usize, u64) {
+        std::mem::take(&mut *self.fetched.lock().unwrap())
+    }
+}
+
+impl Source for Remote {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read(&self, at: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+        let range = at..at + len as u64;
+        check_ends(self, std::slice::from_ref(&range))?;
+        self.fetch(&[range]);
+        self.bytes.read(at, len)
+    }
+
+    fn read_into(&self, at: u64, out: &mut [u8]) -> Result<()> {
+        out.copy_from_slice(&self.read(at, out.len())?);
+        Ok(())
+    }
+
+    fn prepare(&self, ranges: &[Range<u64>]) -> Result<()> {
+        check_ends(self, ranges)?;
+        self.fetch(ranges);
+        Ok(())
+    }
+
+    fn fetches(&self) -> bool {
+        true
+    }
+
+    fn holds(&self, range: &Range<u64>) -> bool {
+        let held = self.held.lock().unwrap();
+        let mut at = range.start;
+        while at < range.end {
+            let Some(end) = held.iter().filter(|h| h.start <= at && h.end > at).map(|h| h.end).max() else { return false };
+            at = end;
+        }
+        true
+    }
+}
+
+fn many_chunks(rows: u16) -> Vec<u8> {
+    chunks_of(rows, 400, 20)
+}
+
+/// A dataset of `rows` rows of `columns` bytes, each a chunk packed as run lengths: 130 times the
+/// row's number, 130 times 7 and then noise. Its blocks of descriptors list `listed` elements.
+fn chunks_of(rows: u16, columns: u32, listed: usize) -> Vec<u8> {
+    let mut random = Random(5);
+    // The elements in the order of the file, with what each holds.
+    let mut elements: Vec<(u16, u16, Vec<u8>)> = vec![(30, 1, vec![0; 92])];
+    for row in 0..rows {
+        let mut noise = vec![0_u8; columns as usize - 100 + random.below(60)];
+        noise.iter_mut().for_each(|b| *b = random.below(256) as u8);
+        // One run of one value, then others as they are.
+        let mut packed = vec![255, (row % 251) as u8, 255, 7];
+        noise.chunks(128).for_each(|part| {
+            packed.push(part.len() as u8 - 1);
+            packed.extend(part);
+        });
+        let [high, low] = (row + 2).to_be_bytes();
+        elements.push((0x4000 | 61, row + 2, [&[0, 3, 0, 0], &columns.to_be_bytes()[..], &[high, low, 0, 0, 0, 1]].concat()));
+        elements.push((40, row + 2, packed));
+    }
+    let text = |text: &str| [&(text.len() as u16).to_be_bytes(), text.as_bytes()].concat();
+    // The table of chunks: a row and a column, a tag and a reference number.
+    let class = "_HDF_CHK_TBL_0";
+    let mut table = [&[0, 0][..], &u32::from(rows).to_be_bytes(), &[0, 12, 0, 3], &[0, 24, 0, 23, 0, 23], &[0, 8, 0, 2, 0, 2]].concat();
+    table.extend([0, 0, 0, 8, 0, 10, 0, 2, 0, 1, 0, 1]);
+    [text("origin"), text("chk_tag"), text("chk_ref"), text("table"), text(class)].iter().for_each(|t| table.extend(t));
+    table.extend([0, 0, 0, 0, 0, 3, 0, 0, 0]);
+    let places = (0..rows).flat_map(|row| [&u32::from(row).to_be_bytes()[..], &[0; 4], &[0, 61], &(row + 2).to_be_bytes()].concat());
+    elements.push((1963, 9000, places.collect()));
+    elements.push((1962, 9000, table));
+    // The dataset, as one from before Vgroups.
+    let mut special =
+        [&[0, 5, 0, 0, 0, 71, 0, 0, 0, 0, 3][..], &(u32::from(rows) * columns).to_be_bytes(), &columns.to_be_bytes()].concat();
+    special.extend([0, 0, 0, 1, 0x07, 0xaa, 0x23, 0x28, 0, 0, 0, 0, 0, 0, 0, 2]);
+    for (len, chunk) in [(u32::from(rows), 1_u32), (columns, columns)] {
+        special.extend([1_u32, len, chunk].iter().flat_map(|n| n.to_be_bytes()));
+    }
+    special.extend([0, 0, 0, 1, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 1]);
+    elements.push((0x4000 | 702, 9001, special));
+    elements.push((106, 9002, vec![1, 21, 8, 1]));
+    elements.push((701, 9001, [&[0, 2][..], &u32::from(rows).to_be_bytes(), &columns.to_be_bytes(), &[0, 106, 0x23, 0x2a]].concat()));
+    elements.push((720, 9001, [701_u16, 9001, 702, 9001].iter().flat_map(|n| n.to_be_bytes()).collect()));
+    let mut file = vec![0x0e, 3, 0x13, 1];
+    let blocks = elements.chunks(listed);
+    let last = blocks.len() - 1;
+    for (n, block) in blocks.enumerate() {
+        let mut at = file.len() + 6 + 12 * listed;
+        let end = at + block.iter().map(|e| e.2.len()).sum::<usize>();
+        file.extend((listed as u16).to_be_bytes());
+        file.extend((if n == last { 0 } else { end as u32 }).to_be_bytes());
+        for (tag, reference, bytes) in block {
+            file.extend([tag.to_be_bytes(), reference.to_be_bytes()].concat());
+            file.extend([(at as u32).to_be_bytes(), (bytes.len() as u32).to_be_bytes()].concat());
+            at += bytes.len();
+        }
+        file.extend([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].repeat(listed - block.len()));
+        block.iter().for_each(|e| file.extend(&e.2));
+    }
+    file
+}
+
+fn described(model: &Model) -> String {
+    model.variables.iter().map(|v| format!("{} {:?} {:?}\n", v.name, v.array.shape, v.dimensions)).collect::<String>()
+        + &model.notes.join("\n")
+}
+
+#[test]
+fn a_long_directory_takes_few_round_trips() {
+    // 401 blocks of descriptors.
+    let data = many_chunks(4000);
+    let src = Remote::new(data.clone());
+    let model = Model::open(&src).unwrap();
+    let (trips, bytes) = src.fetched();
+    assert!(trips < 10 && bytes < data.len() as u64, "opened in {trips} round trips, {bytes} bytes of {}", data.len());
+    let local = Model::open(&data).unwrap();
+    assert_eq!(described(&model), described(&local));
+    let n = model.variables.iter().position(|v| v.array.shape == [4000, 400]).unwrap();
+    let values = window(&model, &src, n, &[1500, 100], &[90, 300]).unwrap();
+    let (trips, _) = src.fetched();
+    assert!(trips <= 3, "read in {trips} round trips");
+    assert_eq!(values, window(&local, &data, n, &[1500, 100], &[90, 300]).unwrap());
+    assert_eq!((values.len(), values[0], values[89 * 300]), (27_000, (1500 % 251) as u8, (1589 % 251) as u8));
+    // Damage to the directory gives what it does without a network.
+    let mut random = Random(9);
+    let data = many_chunks(2800);
+    for _ in 0..40 {
+        let mut data = data.clone();
+        let block = random.below(data.len() - 400);
+        // The next start of a block, or some other byte.
+        let block = (block..data.len() - 6).find(|&at| data[at..at + 2] == [0, 20]).unwrap_or(block);
+        let at = block + random.below(20);
+        data[at] = random.below(256) as u8;
+        let opened = |src: &dyn Source| Model::open(src).map(|m| described(&m)).map_err(|e| format!("{e:?}"));
+        assert_eq!(opened(&Remote::new(data.clone())), opened(&data), "byte {at}");
+    }
+}
+
+#[test]
+fn a_directory_among_tiny_or_large_chunks_takes_few_round_trips() {
+    // 8,000 blocks a few hundred bytes apart, and 100 about 400 KB apart, so that no header of a
+    // chunk is near most places.
+    for (data, most) in [(chunks_of(16_000, 110, 4), 4_000_000), (chunks_of(500, 80_000, 10), 10_000_000)] {
+        let src = Remote::new(data);
+        let model = Model::open(&src).unwrap();
+        let (trips, bytes) = src.fetched();
+        assert!(trips <= 15 && bytes < most, "opened in {trips} round trips, {bytes} bytes of {}", src.bytes.len());
+        assert_eq!(described(&model), described(&Model::open(&src.bytes).unwrap()));
+    }
+}
+
+#[test]
+fn texts_that_overlap_cannot_fill_the_memory() {
+    // 2,000 descriptions of the file, all in the same 2 MB.
+    let (count, len) = (2000_u16, 2_000_000_u32);
+    let mut data = [&[0x0e, 3, 0x13, 1][..], &count.to_be_bytes(), &[0; 4]].concat();
+    for n in 0..count {
+        data.extend([101_u16.to_be_bytes(), (n + 1).to_be_bytes()].concat());
+        data.extend([(6 + 4 + 12 * u32::from(count)).to_be_bytes(), len.to_be_bytes()].concat());
+    }
+    data.resize(data.len() + len as usize, b'a');
+    let kept: usize = Model::open(&data).unwrap().attributes.iter().map(|a| a.bytes.len()).sum();
+    assert!(kept < 20 << 20, "{kept} bytes");
+}
+
+/// Opens a file and reads everything in it, whatever comes of it.
+fn try_all(data: Vec<u8>) {
+    if let Ok(model) = Model::open(&data) {
+        for (n, variable) in model.variables.iter().enumerate() {
+            let shape = &variable.array.shape;
+            if shape.iter().fold(variable.datatype.size(), |all, &n| all.saturating_mul(n)) < 1 << 24 {
+                let _ = whole(&model, &data, n);
+            }
+            let start: Vec<usize> = shape.iter().map(|n| n / 2).collect();
+            let count: Vec<usize> = shape.iter().zip(&start).map(|(n, start)| (n - start).min(3)).collect();
+            let _ = window(&model, &data, n, &start, &count);
+        }
+    }
+    let _ = super::open_lazy_bytes(data, "damaged.hdf", None);
+}
+
+#[test]
+fn damaged_files_are_errors() {
+    let rounds: usize = std::env::var("HDF_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    for name in FILES.into_iter().chain(["grids"]) {
+        let whole = hdf(name);
+        let mut random = Random(1234 + rounds as u64);
+        for _ in 0..150 * rounds {
+            let mut data = whole.clone();
+            for _ in 0..1 + random.below(6) {
+                let at = random.below(data.len());
+                let value = [0, 1, 0x7f, 0x80, 0xff, random.below(256) as u8][random.below(6)];
+                let run = if random.below(4) == 0 { 4 } else { 1 };
+                data.iter_mut().skip(at).take(run).for_each(|b| *b = value);
+            }
+            if random.below(5) == 0 {
+                data.truncate(random.below(data.len()));
+            }
+            try_all(data);
+        }
+        // Every byte of the directory in turn: that is where most of the harm is.
+        for at in (4..whole.len().min(700)).chain(whole.len().saturating_sub(1500)..whole.len()).step_by(if rounds > 1 { 1 } else { 5 }) {
+            let mut data = whole.clone();
+            data[at] ^= 0xff;
+            try_all(data);
+        }
+    }
+}
+
+#[test]
+fn a_directory_whose_blocks_overlap_is_refused() {
+    // Each block lists 65,535 elements and leads to one 12 bytes further on, so that together they
+    // list far more than the file has room for.
+    let blocks = 300_u32;
+    let mut data = vec![0x0e, 3, 0x13, 1];
+    for n in 0..blocks {
+        let next = if n + 1 == blocks { 0 } else { 4 + 12 * (n + 1) };
+        data.extend([0xff, 0xff]);
+        data.extend(next.to_be_bytes());
+        data.extend([0, 40, 0, 1, 0, 0]);
+    }
+    data.resize(data.len() + 6 + 12 * 65_535, 0);
+    assert!(matches!(Model::open(&data), Err(Error::Format(_))));
+}
+
+#[test]
+fn a_dataset_shorter_than_its_dimensions_is_an_error() {
+    // One in three datasets loses half its bytes. GDAL 3.10.3 gives an error too.
+    let mut data = hdf("by_gdal_bands");
+    let at = data.windows(4).position(|w| w == [2, 0xbe, 0, 5]).unwrap();
+    assert_eq!(data[at + 8..at + 12], 1200_u32.to_be_bytes());
+    data[at + 8..at + 12].copy_from_slice(&600_u32.to_be_bytes());
+    let model = Model::open(&data).unwrap();
+    assert!(matches!(whole(&model, &data, 0), Err(Error::Format(why)) if why.contains("shorter")));
+    // The rows it has are read, and the other datasets.
+    assert!(window(&model, &data, 0, &[0, 0], &[5, 30]).is_ok());
+    assert!(whole(&model, &data, 1).is_ok());
+}

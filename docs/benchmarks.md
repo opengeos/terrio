@@ -245,6 +245,13 @@ JSON. `--out FILE` writes Markdown and `FILE.json`, checkpointing completed rows
 `source_commit` identifies the harness checkout; the selected `TERRIO_BIN` and its reported version
 are recorded separately.
 
+`--modis DIR` times the HDF4 driver on MODIS land products (one granule each of MOD13A1 and MYD09Q1, two
+of MYD11A2), downloaded from NASA; it needs `libgdal-hdf4`. A subsampled GeoTIFF or window
+that lacks GDAL's band unit passes with a note, since GDAL drops the unit there. Its bilinear warp
+of a 4800 x 4800 tile is reported as differing, without a ratio: the tile is slanted in EPSG:4326 and
+reduced more than twofold along y, where GDAL sizes the kernel by the chunk and terrio's default by
+the pixel, so that its result does not depend on the memory.
+
 The regression tests cover wrong-but-successful commands, independent tuning, alternating order,
 fresh outputs, inherited CPU affinity, noisy measurements, pixel/mask/metadata differences,
 vector feature differences, and a deliberately corrupted GDAL statistics summary:

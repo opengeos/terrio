@@ -82,6 +82,9 @@ mod gpkg_layers_writer;
 mod gpkg_tables;
 #[path = "../grib.rs"]
 mod grib;
+#[cfg(feature = "hdf4")]
+#[path = "../hdf4.rs"]
+mod hdf4;
 #[path = "../hdf5_compound.rs"]
 mod hdf5_compound;
 #[path = "../hdf_products.rs"]

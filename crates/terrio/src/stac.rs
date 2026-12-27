@@ -3260,7 +3260,7 @@ mod tests {
     fn subdataset_sources_check_the_backing_locations_and_credentials() {
         let document = "https://catalog.example/root.vrt";
         crate::config::with_options(&[("GDAL_HTTP_HEADERS", ""), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")], || {
-            for prefix in ["NETCDF", "HDF5", "ZARR", "GPKG"] {
+            for prefix in ["NETCDF", "HDF5", "HDF4_SDS:UNKNOWN", "ZARR", "GPKG"] {
                 let remote = format!("{prefix}:\"https://public.example/source.nc\":Band1");
                 let local = format!("{prefix}:\"/private/source.nc\":Band1");
                 assert!(check_asset_access(document, &remote).is_ok(), "public subdatasets must remain readable");

@@ -6,9 +6,11 @@ Usage:
     python scripts/compare_with_gdal.py --roundtrip [--fids] DATA_DIR FILE EXT [EXT ...]
 
 The first form compares ``terrio info`` with GDAL for each file (and, with ``--pixels``, the
-raster pixels). With ``--subdatasets``, the netCDF and HDF5 files are compared subdataset by
-subdataset instead: the list of subdatasets (names and descriptions) and, for HDF5, the metadata
-GDAL reports, then each subdataset's summary and pixels. The second converts FILE with ``terrio convert`` into each format (by extension,
+raster pixels). With ``--subdatasets``, the netCDF, HDF5 and HDF4 files are compared subdataset by
+subdataset instead: the list of subdatasets (names and descriptions) and, for HDF5 and HDF4, the
+metadata GDAL reports, then each subdataset's summary and pixels, and for HDF4 its metadata, its
+CRS, and the descriptions, units, scales and offsets of its bands. A difference that is understood and
+documented is printed as ``KNOWN`` with its reason, neither a match nor a failure. The second converts FILE with ``terrio convert`` into each format (by extension,
 such as ``fgb`` or ``csv``) and compares what GDAL reads from the output with what GDAL reads from
 FILE: feature counts, fields, CRSs, extents and a sample of geometries and attribute values. A
 difference GDAL's own conversion (``ogr2ogr``, with the creation options terrio's defaults stand
@@ -26,6 +28,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,7 +44,7 @@ gdal.PushErrorHandler("CPLQuietErrorHandler")
 TERRIO = os.environ.get("TERRIO_BIN", os.path.join(os.path.dirname(__file__), "..", "target", "release", "terrio"))
 RASTER_EXT = {".tif", ".tiff", ".asc", ".jp2", ".img", ".hdr", ".zarr", ".flt", ".bil", ".envi", ".sdat", ".rst", ".ers", ".dt1", ".dt2", ".hgt", ".xyz", ".grd", ".png", ".jpg", ".nc", ".h5"}
 # Containers of subdatasets, compared one subdataset at a time with --subdatasets.
-CONTAINER_EXT = {".nc", ".h5", ".he5"}
+CONTAINER_EXT = {".nc", ".h5", ".he5", ".hdf"}
 VECTOR_EXT = {".geojson", ".json", ".gpkg", ".parquet", ".fgb", ".shp", ".kml", ".kmz", ".gml", ".gpx", ".topojson", ".mif", ".tab", ".osm", ".csv", ".zip", ".pbf"}
 
 GDAL_TYPES = {
@@ -619,14 +622,101 @@ def roundtrip_main(args, fids=False):
     sys.exit(1 if failed else 0)
 
 
+def compare_metadata(t, g):
+    """Compare the metadata items of a dataset.
+
+    Args:
+        t: terrio's JSON summary.
+        g: The GDAL dataset.
+
+    Returns:
+        A list of differences.
+    """
+    tmd = {k: v for k, v in t["metadata"]}
+    gmd = g.GetMetadata()
+    if tmd == gmd:
+        return []
+    keys = sorted(set(tmd) ^ set(gmd)) or sorted(k for k in gmd if tmd.get(k) != gmd[k])
+    return [f"metadata: {len(keys)} items differ, e.g. {keys[0]}: {tmd.get(keys[0])!r} vs {gmd.get(keys[0])!r}"]
+
+
+class Known(str):
+    """A difference that is understood and documented: listed, neither a match nor a failure."""
+
+
+def explain_text_nodata(path, t, diffs):
+    """Replace the differences that follow from a ``_FillValue`` of text and no number.
+
+    The quality layers of MOD11 and MYD11 say ``NA``: GDAL takes that for 0, there the best quality,
+    and leaves those pixels out of its statistics. terrio has no nodata there (docs/formats.md).
+
+    Args:
+        path: The dataset path.
+        t: terrio's JSON summary.
+        diffs: The differences found.
+
+    Returns:
+        The other differences, and one :class:`Known` in place of those.
+    """
+    ds = gdal.Open(path)
+    fill = ds.GetMetadataItem("_FillValue")
+    try:
+        float(fill or 0)
+        return diffs
+    except ValueError:
+        pass
+    if any(b["nodata"] is not None for b in t["bands"]) or any(ds.GetRasterBand(b["band"]).GetNoDataValue() != 0 for b in t["bands"]):
+        return diffs
+    follows = re.compile(r"band \d+ (nodata None vs 0\.0|(min|max|mean|std) )")
+    rest = [d for d in diffs if not follows.match(d)]
+    return rest + [Known(f"_FillValue is the text {fill!r}: GDAL takes it for nodata 0, terrio for none")]
+
+
+def compare_details(path, t):
+    """Compare what :func:`compare_raster` leaves out of an HDF4 raster: its metadata, its CRS where
+    it has no EPSG code, and the description, unit, scale and offset of its bands.
+
+    Args:
+        path: The dataset path.
+        t: terrio's JSON summary.
+
+    Returns:
+        A list of differences.
+    """
+    ds = gdal.Open(path)
+    diffs = compare_metadata(t, ds)
+    crs, wkt = ds.GetSpatialRef(), t["crs"].get("wkt")
+    if crs is None or not wkt:
+        if crs is not None or wkt:
+            diffs.append("a CRS vs none" if wkt else "no CRS vs one")
+    else:
+        own = osr.SpatialReference()
+        own.ImportFromWkt(wkt)
+        if not own.IsSame(crs, ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES"]):
+            diffs.append(f"CRS {wkt} vs {crs.ExportToWkt()}")
+    for tb in t["bands"]:
+        b = ds.GetRasterBand(tb["band"])
+        for name, a, e in (
+            ("description", tb.get("description") or "", b.GetDescription()),
+            ("unit", tb.get("unit") or "", b.GetUnitType()),
+            ("scale", tb.get("scale"), b.GetScale()),
+            ("offset", tb.get("offset"), b.GetOffset()),
+        ):
+            # A scale of 1 and an offset of 0 say nothing.
+            a, e = ((None if v in (None, 1.0, 0.0) else v for v in (a, e)) if name in ("scale", "offset") else (a, e))
+            if a != e:
+                diffs.append(f"band {tb['band']} {name} {a!r} vs {e!r}")
+    return diffs
+
+
 def compare_subdatasets(path):
-    """Compare a netCDF or HDF5 file's subdatasets with GDAL's, one by one.
+    """Compare a netCDF, HDF5 or HDF4 file's subdatasets with GDAL's, one by one.
 
     Args:
         path: The file.
 
     Returns:
-        A list of ``(name, differences)``: first the subdataset list (and HDF5 metadata), then
+        A list of ``(name, differences)``: first the subdataset list (and HDF5 or HDF4 metadata), then
         each subdataset GDAL opens.
     """
     out = []
@@ -640,6 +730,7 @@ def compare_subdatasets(path):
         return [("subdataset list", [f"terrio error: {t}"])]
     tsubs = [(s["name"], s["description"]) for s in t.get("subdatasets", [])]
     diffs = []
+    hdf4 = g.GetDriver().ShortName.startswith("HDF4")
     if len(tsubs) != len(gsubs):
         diffs.append(f"{len(tsubs)} subdatasets vs {len(gsubs)}")
     for (tn, td), (gn, gd) in zip(tsubs, gsubs):
@@ -651,14 +742,12 @@ def compare_subdatasets(path):
         ts = terrio_info(path, stats=True)
         if isinstance(ts, str):
             return [(os.path.basename(path), [f"terrio error: {ts}"])]
+        if hdf4:
+            diffs += compare_details(path, ts)
         return [(os.path.basename(path), diffs + compare_raster(path, ts) + compare_pixels(path, path))]
-    if path.lower().endswith((".h5", ".he5")):
-        # GDAL's metadata of an HDF5 container: every group's attributes and its datasets'.
-        tmd = {k: v for k, v in t["metadata"]}
-        gmd = g.GetMetadata()
-        if tmd != gmd:
-            keys = sorted(set(tmd) ^ set(gmd)) or sorted(k for k in gmd if tmd.get(k) != gmd[k])
-            diffs.append(f"metadata: {len(keys)} items differ, e.g. {keys[0]}: {tmd.get(keys[0])!r} vs {gmd.get(keys[0])!r}")
+    if hdf4 or path.lower().endswith((".h5", ".he5")):
+        # GDAL's metadata of a container: in HDF5 every group's attributes and its datasets'.
+        diffs += compare_metadata(t, g)
     out.append(("subdataset list", diffs))
     for name, desc in gsubs:
         if desc.endswith("()"):
@@ -673,7 +762,9 @@ def compare_subdatasets(path):
             out.append((short, [f"terrio error: {ts}"]))
             continue
         try:
-            out.append((short, compare_raster(name, ts) + compare_pixels(name, name)))
+            details = compare_details(name, ts) if hdf4 else []
+            diffs = details + compare_raster(name, ts) + compare_pixels(name, name)
+            out.append((short, explain_text_nodata(name, ts, diffs) if hdf4 else diffs))
         except Exception as e:  # noqa: BLE001 - report and continue with the next subdataset
             out.append((short, [f"GDAL error: {e}"]))
     return out
@@ -691,9 +782,11 @@ def main():
         failed = 0
         for name in files:
             for sub, diffs in compare_subdatasets(os.path.join(data, name)):
-                if diffs:
+                if any(not isinstance(d, Known) for d in diffs):
                     failed += 1
                     print(f"DIFF  {name} {sub}: " + "; ".join(diffs))
+                elif diffs:
+                    print(f"KNOWN {name} {sub}: " + "; ".join(diffs))
                 else:
                     print(f"OK    {name} {sub}")
         sys.exit(1 if failed else 0)

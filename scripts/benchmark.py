@@ -6,6 +6,7 @@ median and range. Only equivalent outputs receive a speed ratio. See docs/benchm
 """
 
 import argparse
+import glob
 import json
 import os
 import platform
@@ -67,6 +68,11 @@ def warp(threads):
         The start of the command.
     """
     return ["gdalwarp", "-q", "-multi", "-wo", f"NUM_THREADS={threads}"]
+
+
+# gdalwarp's memory for a chunk, in MB: its values depend on it where a raster is reduced more than
+# twofold. terrio's chunks are of 64 MiB, which no option of its command changes.
+WARP_MEMORY = 64
 
 
 def mosaic(tiles, tif):
@@ -293,6 +299,118 @@ def large_cases(d, out, threads):
     ]
 
 
+def modis_cases(d, out, threads):
+    """Return the cases on MODIS land products (HDF4), as GDAL's HDF4 driver reads them.
+
+    Args:
+        d: A directory with a MOD13A1, a MYD09Q1 and two MYD11A2 granules, under the names NASA
+            gives them (from https://www.earthdata.nasa.gov, which needs a free account).
+        out: A scratch directory for outputs.
+        threads: The CPU budget for this tuning candidate.
+
+    Returns:
+        A list of ``(group, description, terrio_command, gdal_command)`` tuples.
+    """
+    o = lambda name: os.path.join(out, name)
+    t = TERRIO
+
+    def granules(product, count):
+        found = sorted(glob.glob(os.path.join(d, product + ".*.hdf")))
+        if len(found) < count:
+            sys.exit(f"missing MODIS data: {count} {product} granule(s) in {d}")
+        return found[:count]
+
+    grid = lambda file, name, field: f'HDF4_EOS:EOS_GRID:"{file}":{name}:"{field}"'
+    vegetation = granules("MOD13A1", 1)[0]
+    ndvi = grid(vegetation, "MODIS_Grid_16DAY_500m_VI", "500m 16 days NDVI")
+    red, nir = (grid(granules("MYD09Q1", 1)[0], "MOD_Grid_250m_Surface_Reflectance", f"sur_refl_b0{n}") for n in (1, 2))
+    lst = [grid(f, "MODIS_Grid_8Day_1km_LST", "LST_Day_1km") for f in granules("MYD11A2", 2)]
+    g = "MODIS land products (HDF4)"
+    translate = ["gdal_translate", "-q"]
+    deflate = ["-co", "COMPRESS=DEFLATE"]
+    # GDAL computes with nodata pixels unless told otherwise; terrio doesn't.
+    ndvi_type = ["--type", "Float32", "--NoDataValue=-9999"]
+    return [
+        (g, "Info of a file: MOD13A1", [t, "info", "--json", vegetation], ["gdalinfo", "-json", vegetation]),
+        (g, "Info of a layer: MOD13A1 NDVI", [t, "info", "--json", ndvi], ["gdalinfo", "-json", ndvi]),
+        (g, "Statistics: MOD13A1 NDVI (2400²)", [t, "info", "--json", "--stats", ndvi], ["gdalinfo", "-json", "-stats", ndvi]),
+        (g, "To GeoTIFF: MOD13A1 NDVI", [t, "convert", ndvi, o("a.tif")], [*translate, ndvi, o("a.tif")]),
+        (
+            g,
+            "To GeoTIFF (Deflate, tiled): MOD13A1 NDVI",
+            [t, "convert", ndvi, o("b.tif"), "--compress", "DEFLATE", "--tile-size", "256"],
+            [*translate, *deflate, "-co", "TILED=YES", ndvi, o("b.tif")],
+        ),
+        (
+            g,
+            "To COG (Deflate): MOD13A1 NDVI",
+            [*terrio_cog(t), ndvi, o("c.tif"), "-f", "COG", "--compress", "DEFLATE"],
+            [*translate, "-of", "COG", *deflate, "-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "RESAMPLING=AVERAGE", ndvi, o("c.tif")],
+        ),
+        (g, "To GeoTIFF: MYD09Q1 red (4800²)", [t, "convert", red, o("d.tif")], [*translate, red, o("d.tif")]),
+        (
+            g,
+            "To COG (Deflate): MYD09Q1 red (4800²)",
+            [*terrio_cog(t), red, o("e.tif"), "-f", "COG", "--compress", "DEFLATE"],
+            [*translate, "-of", "COG", *deflate, "-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "RESAMPLING=AVERAGE", red, o("e.tif")],
+        ),
+        (
+            g,
+            "Window 512²: MOD13A1 NDVI",
+            [t, "translate", ndvi, o("f.tif"), "--srcwin", "900", "1000", "512", "512"],
+            [*translate, "-srcwin", "900", "1000", "512", "512", ndvi, o("f.tif")],
+        ),
+        (
+            g,
+            "Reduced to 600², nearest: MOD13A1 NDVI",
+            [t, "translate", ndvi, o("g.tif"), "--outsize", "600", "600"],
+            [*translate, "-outsize", "600", "600", ndvi, o("g.tif")],
+        ),
+        (
+            g,
+            "Reduced to 600², average: MOD13A1 NDVI",
+            [t, "translate", ndvi, o("h.tif"), "--outsize", "600", "600", "-r", "average"],
+            [*translate, "-outsize", "600", "600", "-r", "average", ndvi, o("h.tif")],
+        ),
+        (
+            g,
+            "Warp to EPSG:4326, nearest: MOD13A1 NDVI",
+            [*terrio_warp(t), ndvi, o("i.tif"), "--t-srs", "EPSG:4326"],
+            [*warp(threads), "-t_srs", "EPSG:4326", ndvi, o("i.tif")],
+        ),
+        (
+            g,
+            "Warp to EPSG:4326, bilinear: MOD13A1 NDVI",
+            [*terrio_warp(t), ndvi, o("j.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear"],
+            [*warp(threads), "-t_srs", "EPSG:4326", "-r", "bilinear", ndvi, o("j.tif")],
+        ),
+        (
+            g,
+            "Warp to EPSG:4326, nearest: MYD09Q1 red (4800²)",
+            [*terrio_warp(t), red, o("n.tif"), "--t-srs", "EPSG:4326"],
+            [*warp(threads), "-t_srs", "EPSG:4326", red, o("n.tif")],
+        ),
+        (
+            g,
+            # terrio's default gives each pixel a kernel of its own, whatever the memory: other values,
+            # so no ratio (docs/benchmarks.md).
+            "Warp to EPSG:4326, bilinear, terrio's default (a kernel per pixel, not per chunk): MYD09Q1 red (4800²)",
+            [*terrio_warp(t), red, o("p.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear"],
+            [*warp(threads), "-wm", str(WARP_MEMORY), "-t_srs", "EPSG:4326", "-r", "bilinear", red, o("p.tif")],
+        ),
+        (g, "Mosaic of two tiles: MYD11A2 day temperature", [t, "mosaic", *lst, o("l.tif")], mosaic(lst, o("l.tif"))),
+        (
+            g,
+            "NDVI of two layers: MYD09Q1 (4800²)",
+            [t, "calc", "--input", f"A={red}", "--input", f"B={nir}", "--calc", "(B-A)/(B+A)", *ndvi_type, o("m.tif")],
+            [
+                *("gdal", "raster", "calc", "-q", "-i", f"A={red}", "-i", f"B={nir}", "--calc", "(B-A)/(B+A)"),
+                *("--output-data-type", "Float32", "--nodata", "-9999", "--propagate-nodata", o("m.tif")),
+            ],
+        ),
+    ]
+
+
 def remote_cases():
     """Return cases reading a remote Cloud Optimized GeoTIFF.
 
@@ -444,6 +562,9 @@ def measure_pair(commands, root, budgets, runs, tune_runs, env, validate):
         differences = errors or validate(*dirs)
     except Exception as exc:  # noqa: BLE001 - validation errors must suppress scoring
         differences = [f"validation failed: {exc}"]
+    # A difference the validator names as known is a note beside the ratio; any other withholds it.
+    known = [d for d in differences if getattr(d, "known", False)]
+    differences = [d for d in differences if d not in known]
     medians = [statistics.median(s) for s in samples]
     result = {
         "budgets": selected,
@@ -451,6 +572,7 @@ def measure_pair(commands, root, budgets, runs, tune_runs, env, validate):
         "samples": samples,
         "medians": medians,
         "validation": differences,
+        "known_differences": known,
         "timing_notes": ["wide timing range"] if any(max(s) > 2 * statistics.median(s) for s in samples) else [],
         "background_cpus": background,
     }
@@ -493,6 +615,7 @@ def main():
     ap.add_argument("--runs", type=positive_int, default=7)
     ap.add_argument("--remote", action="store_true")
     ap.add_argument("--large", help="large data directory")
+    ap.add_argument("--modis", help="directory of MODIS land products (HDF4)")
     ap.add_argument("--large-runs", type=positive_int, default=5)
     ap.add_argument("--tune-runs", type=positive_int, default=3)
     ap.add_argument(
@@ -531,8 +654,8 @@ def main():
         ap.error("--thread-counts must contain positive integers")
     if any(n > maximum for n in budgets):
         ap.error("tuning budgets must not exceed --threads / available CPUs")
-    if not args.data and not args.large:
-        ap.error("give DATA_DIR, --large DIR or both")
+    if not args.data and not args.large and not args.modis:
+        ap.error("give DATA_DIR, --large DIR or --modis DIR")
     env = dict(
         os.environ,
         GDAL_PAM_ENABLED="NO",
@@ -596,6 +719,7 @@ def main():
             result = [(c, args.runs) for c in (cases(os.path.abspath(args.data), out, budget) if args.data else [])]
             result += [(c, args.runs) for c in (remote_cases() if args.remote else [])]
             result += [(c, args.large_runs) for c in (large_cases(os.path.abspath(args.large), out, budget) if args.large else [])]
+            result += [(c, args.runs) for c in (modis_cases(os.path.abspath(args.modis), out, budget) if args.modis else [])]
             return result
 
         all_cases = make_cases(root, budgets[0])
@@ -629,6 +753,8 @@ def main():
                 if any(difference.startswith(name + " exit") for difference in result["validation"]):
                     durations[tool] = "failed"
             status = "; ".join(result["validation"] + result["measurement_issues"]) or "pass"
+            if result["known_differences"]:
+                status += "; " + "; ".join(result["known_differences"])
             if result["timing_notes"]:
                 status += "; " + "; ".join(result["timing_notes"])
             status = status.replace("|", "/").replace("\n", " ")

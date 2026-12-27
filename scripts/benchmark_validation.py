@@ -22,6 +22,12 @@ gdal.UseExceptions()
 ogr.UseExceptions()
 
 
+class KnownDifference(str):
+    """A difference understood and named for one kind of command: reported, without failing the check."""
+
+    known = True
+
+
 def same_crs(a, b):
     """Compare CRS definitions semantically, including missing CRS."""
     return (a is None and b is None) or (a is not None and b is not None and bool(a.IsSame(b)))
@@ -31,8 +37,13 @@ def same_number(a, b):
     return a == b or (a is not None and b is not None and math.isnan(a) and math.isnan(b))
 
 
-def compare_rasters(a, b):
-    """Read every base and overview pixel in bounded strips, including validity masks."""
+def compare_rasters(a, b, lost_units=()):
+    """Read every base and overview pixel in bounded strips, including validity masks.
+
+    ``lost_units``: the source's band units, for a command with which GDAL drops them. Only a unit that
+    is the source's in terrio's output and missing in GDAL's is then a known difference.
+    """
+    known = []
     if (a.RasterXSize, a.RasterYSize, a.RasterCount) != (
         b.RasterXSize,
         b.RasterYSize,
@@ -49,12 +60,13 @@ def compare_rasters(a, b):
             return [f"band {i}: type/nodata differs"]
         if x.GetColorInterpretation() != y.GetColorInterpretation():
             return [f"band {i}: color interpretation differs"]
-        if (x.GetScale(), x.GetOffset(), x.GetUnitType()) != (
-            y.GetScale(),
-            y.GetOffset(),
-            y.GetUnitType(),
-        ):
-            return [f"band {i}: scale/offset/units differ"]
+        unit = lost_units[i - 1] if i <= len(lost_units) else ""
+        if unit and x.GetUnitType() == unit and not y.GetUnitType():
+            known.append(KnownDifference(f"known: GDAL drops the unit {unit!r} of band {i}, terrio keeps it"))
+        elif x.GetUnitType() != y.GetUnitType():
+            return [f"band {i}: units differ"]
+        if (x.GetScale(), x.GetOffset()) != (y.GetScale(), y.GetOffset()):
+            return [f"band {i}: scale/offset differ"]
         xc, yc = x.GetColorTable(), y.GetColorTable()
         if bool(xc) != bool(yc) or (xc and [xc.GetColorEntry(k) for k in range(xc.GetCount())] != [yc.GetColorEntry(k) for k in range(yc.GetCount())]):
             return [f"band {i}: color tables differ"]
@@ -73,7 +85,7 @@ def compare_rasters(a, b):
                 xm, ym = (band.GetMaskBand().ReadAsArray(0, row, xb.XSize, height) for band in (xb, yb))
                 if not np.array_equal(xm, ym):
                     return [f"band {i}: validity masks differ"]
-    return []
+    return known
 
 
 def numpy_statistics(band):
@@ -139,6 +151,13 @@ def validate_summary(tcmd, gcmd, a, b):
                 if field["type"].split("(")[0] != expected_type:
                     differences.append("GDAL summary field types differ")
         return differences
+    subdatasets = g.get("metadata", {}).get("SUBDATASETS")
+    if subdatasets and not g["bands"]:
+        # A file of several datasets has no grid of its own: what matters is what it lists.
+        count = len(subdatasets) // 2
+        expected = [{"name": subdatasets[f"SUBDATASET_{i}_NAME"], "description": subdatasets[f"SUBDATASET_{i}_DESC"]} for i in range(1, count + 1)]
+        listed = [{key: s.get(key) for key in ("name", "description")} for s in t.get("subdatasets", [])]
+        return [] if listed == expected else ["subdataset names or descriptions differ"]
     # compare_raster normally asks GDAL for statistics; here neither implementation is the oracle.
     no_stats = dict(
         t,
@@ -278,5 +297,9 @@ def validate_case(tcmd, gcmd, a, b):
         outputs.append(candidates[0])
     # Raster outputs are distinguished by their extensions; GeoPackage is vector here.
     if outputs[0].endswith((".tif", ".vrt", ".zarr")):
-        return compare_rasters(*(gdal.Open(p) for p in outputs))
+        units = []
+        if gcmd[0] == "gdal_translate" and ("-srcwin" in gcmd or "-outsize" in gcmd):
+            source = gdal.Open(gcmd[-2])
+            units = [source.GetRasterBand(i).GetUnitType() for i in range(1, source.RasterCount + 1)]
+        return compare_rasters(*(gdal.Open(p) for p in outputs), units)
     return compare_vectors(*(ogr.Open(p) for p in outputs))
