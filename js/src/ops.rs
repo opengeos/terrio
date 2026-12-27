@@ -318,6 +318,7 @@ struct WarpArgs {
     src_alpha: Option<AlphaArg>,
     dst_alpha: Option<AlphaArg>,
     ot: Option<String>,
+    cutline_all_touched: bool,
     crop_to_cutline: bool,
     et: Option<f64>,
     wm: Option<f64>,
@@ -373,7 +374,8 @@ impl Drop for WarpProgressScope {
 /// (`near`, `bilinear`, `cubic`, `cubicspline`, `lanczos`, `average`, `rms`, `mode`, `min`,
 /// `max`, `med`, `q1`, `q3`, `sum`), `srcNodata` and `dstNodata` (a number, one per band, or
 /// `"none"`), `srcAlpha` and `dstAlpha` (`"auto"`, `"none"`, `"last"`, boolean, or 1-based band
-/// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
+/// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cutlineAllTouched` (keep
+/// every pixel the cutline touches, not only those whose centre it covers), `cropToCutline`, `et`
 /// (the approximate transformer's error in pixels, 0.125 by default), `copyMetadata` (`false` leaves
 /// out the sources' metadata items, band descriptions and units) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
@@ -423,6 +425,7 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
         dst_alpha: alpha_arg(a.dst_alpha)?,
         output_type: a.ot.as_deref().map(parse_data_type).transpose().map_err(js_err)?,
         cutline,
+        cutline_all_touched: a.cutline_all_touched,
         crop_to_cutline: a.crop_to_cutline,
         error_threshold: a.et.unwrap_or(0.125),
         ..Default::default()

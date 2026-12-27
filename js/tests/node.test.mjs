@@ -1575,6 +1575,13 @@ test("operations on in-memory rasters and layers", () => {
     cropToCutline: true,
   });
   assert.deepEqual([cut.width, cut.height], [5, 5]);
+  // The triangle covers the centres of 6 pixels and touches 4 more, those its long side crosses.
+  const grid = terrio.rasterize(SQUARES, { burn: 1, tr: [1, 1], te: [0, 0, 6, 6], ot: "Byte", init: 9 });
+  const triangle = { type: "Polygon", coordinates: [[[0, 0], [3.9, 0], [0, 3.9], [0, 0]]] };
+  const kept = (options) => terrio.warp(grid, { cutline: triangle, dstNodata: 0, ...options }).readBand(1).filter((v) => v !== 0).length;
+  assert.equal(kept({}), 6);
+  assert.equal(kept({ cutlineAllTouched: false }), 6);
+  assert.equal(kept({ cutlineAllTouched: true }), 10);
   assert.throws(() => terrio.warp(dem, { unknown: 1 }), /unknown field/);
   assert.throws(() => terrio.dem(dem, "color-relief"), /colorTable/);
   // An option the product does not use is refused by its name; its default is not.

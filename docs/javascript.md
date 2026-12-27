@@ -407,6 +407,9 @@ resolution its `overview` option selects where the reader exposes overviews, as 
 `gdal_translate -ovr`: `"AUTO"` (the default), `"AUTO-n"`, `"NONE"` or a level from 0. Rasters in
 memory, and formats read whole (ASCII grids, for instance), are translated at full resolution.
 
+`warp` with a `cutline` keeps the pixels whose centre the polygons cover. With `cutlineAllTouched: true`
+it keeps every pixel they touch, as `gdalwarp -wo CUTLINE_ALL_TOUCHED=YES`.
+
 ### Warp progress and cancellation
 
 `warp(src, { progress })` invokes the callback synchronously during the call
