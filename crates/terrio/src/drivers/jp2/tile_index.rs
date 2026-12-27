@@ -16,6 +16,11 @@
 //! `SOT` headers only until every tile intersecting the requested window is complete (`TNsot`),
 //! cache the discovered byte offsets, and feed `openjp2` a virtual stream containing only the
 //! header and the requested tile's tile-parts followed by `EOC`.
+//!
+//! Some writers declare fewer tile-parts in `TNsot` than they write, so the count alone does not
+//! end a tile: a tile-part belongs to the tile its `Isot` names. The `SOT` after the last scanned
+//! tile-part is read too, and the scan goes on to `EOC` once a file's tiles have their parts apart
+//! from each other or one part more than declared was met. `openjp2` gets the true count.
 
 use super::codec;
 use crate::Result;
@@ -58,16 +63,20 @@ pub(super) struct TilePart {
 pub(super) struct TileEntry {
     /// Discovered tile-parts in codestream order (`TPsot = 0, 1, ...`).
     pub(super) parts: Vec<TilePart>,
-    /// Total number of tile-parts for this tile (`TNsot`), once known (`> 0`).
+    /// The number of tile-parts the tile's `SOT` headers declare (`TNsot`), once one does (`> 0`):
+    /// the tile has at least these, and can have more.
     expected_parts: Option<u8>,
     /// Whether every `TilePart` in `parts` has been verified against its on-disk `SOT` header.
     verified: bool,
 }
 
 impl TileEntry {
-    fn is_complete(&self, eof: bool) -> bool {
+    /// Whether the tile has all its parts: at the codestream's end (`eof`), as many as declared
+    /// or more; before it, as many as declared when the file's counts can be relied on
+    /// (`counts_hold`).
+    fn is_complete(&self, eof: bool, counts_hold: bool) -> bool {
         match self.expected_parts {
-            Some(n) => n > 0 && self.parts.len() == n as usize,
+            Some(n) => (eof || counts_hold) && self.parts.len() >= n as usize,
             None => eof && !self.parts.is_empty(),
         }
     }
@@ -109,6 +118,12 @@ pub(super) struct TileIndex {
     scan_pos: u64,
     from_tlm: bool,
     eof: bool,
+    /// Whether a tile ends with the tile-parts it declares. `false` once a tile was found to have
+    /// more, or to have its parts apart from each other, where one more can come after any other
+    /// tile's: the scan then goes on to the end of the codestream.
+    counts_hold: bool,
+    /// The position whose `SOT` was last looked at by [`TileIndex::look_past`].
+    looked_at: Option<u64>,
     disabled: bool,
 }
 
@@ -118,6 +133,9 @@ pub(super) struct ResolvedTiles {
     pub per_tile: Vec<Vec<TilePart>>,
     /// Indices into `per_tile` whose `TLM`-derived offsets still need `SOT` verification.
     pub unverified: Vec<usize>,
+    /// The end of the last scanned tile-part, when the `SOT` there has not been looked at yet
+    /// ([`TileIndex::look_past`]).
+    pub next_sot: Option<u64>,
 }
 
 impl TileIndex {
@@ -125,9 +143,11 @@ impl TileIndex {
     /// or an empty on-demand `SOT` scanner starting at `layout.first_sot`.
     pub(super) fn new(layout: &CodestreamLayout, tlm_segments: &[Vec<u8>]) -> Self {
         if let Some(tiles) = parse_tlm_segments(tlm_segments, layout.first_sot, layout.codestream_end, layout.num_tiles) {
-            Self { tiles, scan_pos: layout.codestream_end, from_tlm: true, eof: true, disabled: false }
+            let scan_pos = layout.codestream_end;
+            Self { tiles, scan_pos, from_tlm: true, eof: true, counts_hold: true, looked_at: None, disabled: false }
         } else {
-            Self { tiles: HashMap::new(), scan_pos: layout.first_sot, from_tlm: false, eof: false, disabled: false }
+            let scan_pos = layout.first_sot;
+            Self { tiles: HashMap::new(), scan_pos, from_tlm: false, eof: false, counts_hold: true, looked_at: None, disabled: false }
         }
     }
 
@@ -171,6 +191,35 @@ impl TileIndex {
         }
     }
 
+    /// Looks at the `SOT` after the last scanned tile-part, once. Returns `true` when it is one
+    /// more part of a tile that already has all it declares: the counts of the file are wrong, and
+    /// the tiles must be resolved again. Anything else there is left for a scan to judge.
+    pub(super) fn look_past(&mut self, r: &mut dyn codec::ReadSeek, layout: &CodestreamLayout) -> Result<bool> {
+        if self.disabled || self.eof || !self.counts_hold || self.looked_at == Some(self.scan_pos) {
+            return Ok(false);
+        }
+        let mut buf = [0u8; 12];
+        if layout.codestream_end.saturating_sub(self.scan_pos) >= buf.len() as u64 {
+            r.seek(SeekFrom::Start(self.scan_pos))?;
+            match r.read_exact(&mut buf) {
+                Ok(()) => {}
+                // The file is shorter than its boxes say: there is no tile-part here.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => buf = [0; 12],
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.looked_at = Some(self.scan_pos);
+        let isot = u16::from_be_bytes([buf[4], buf[5]]) as u32;
+        if buf[..4] == [0xff, MARKER_SOT, 0, 10]
+            && let Some(entry) = self.tiles.get(&isot)
+            && entry.is_complete(false, true)
+            && entry.parts.len() == buf[10] as usize
+        {
+            self.counts_hold = false;
+        }
+        Ok(!self.counts_hold)
+    }
+
     /// Resolves the tile-part spans for every tile in `tile_ids`, scanning `SOT` markers on
     /// `open_stream` only as far as needed to complete those tiles.
     pub(super) fn resolve(
@@ -191,7 +240,7 @@ impl TileIndex {
         }
         if !self.eof {
             let pending: HashSet<u32> =
-                tile_ids.iter().copied().filter(|id| !self.tiles.get(id).is_some_and(|e| e.is_complete(false))).collect();
+                tile_ids.iter().copied().filter(|id| !self.tiles.get(id).is_some_and(|e| e.is_complete(false, self.counts_hold))).collect();
             if !pending.is_empty() {
                 let mut stream = open_stream()?;
                 self.scan_until(stream.as_mut(), pending, layout)?;
@@ -206,7 +255,7 @@ impl TileIndex {
             let Some(entry) = self.tiles.get(tile_id) else {
                 return Ok(None);
             };
-            if !entry.is_complete(self.eof) {
+            if !entry.is_complete(self.eof, self.counts_hold) {
                 return Ok(None);
             }
             if !entry.verified {
@@ -214,13 +263,28 @@ impl TileIndex {
             }
             per_tile.push(entry.parts.clone());
         }
-        Ok(Some(ResolvedTiles { per_tile, unverified }))
+        let next_sot = (!self.eof && self.counts_hold && self.looked_at != Some(self.scan_pos)).then_some(self.scan_pos);
+        Ok(Some(ResolvedTiles { per_tile, unverified, next_sot }))
+    }
+
+    /// Ends the scan at a tile-part of `tile` that cannot be indexed. The index is of no use then,
+    /// except when the scan was past the tiles asked for, only looking for more parts of them than
+    /// declared, and met none: the tiles that have all they declare are as good as before, and any
+    /// other is left to the decoder of the whole codestream.
+    fn stop_at_damage(&mut self, tile: Option<u32>) {
+        if self.counts_hold || self.tiles.values().any(|e| e.expected_parts.is_some_and(|n| e.parts.len() > n as usize)) {
+            self.disabled = true;
+            return;
+        }
+        self.tiles.retain(|id, e| Some(*id) != tile && e.is_complete(false, true));
+        self.eof = true;
     }
 
     /// Scans `SOT` markers sequentially from `self.scan_pos` until every tile in `pending`
-    /// is complete or `EOC` / `codestream_end` is reached.
+    /// is complete or `EOC` / `codestream_end` is reached: only at that end when the file's counts
+    /// don't hold.
     fn scan_until(&mut self, r: &mut dyn codec::ReadSeek, mut pending: HashSet<u32>, layout: &CodestreamLayout) -> Result<()> {
-        while !self.eof && !pending.is_empty() {
+        while !self.eof && (!self.counts_hold || !pending.is_empty()) {
             let avail = layout.codestream_end.saturating_sub(self.scan_pos);
             if avail < 2 {
                 self.eof = true;
@@ -231,7 +295,7 @@ impl TileIndex {
             r.seek(SeekFrom::Start(self.scan_pos))?;
             r.read_exact(&mut buf[..want])?;
             if buf[0] != 0xff {
-                self.disabled = true;
+                self.stop_at_damage(None);
                 return Ok(());
             }
             if buf[1] == MARKER_EOC {
@@ -239,7 +303,7 @@ impl TileIndex {
                 break;
             }
             if buf[1] != MARKER_SOT || want < 12 {
-                self.disabled = true;
+                self.stop_at_damage(None);
                 return Ok(());
             }
             let lsot = u16::from_be_bytes([buf[2], buf[3]]);
@@ -248,29 +312,33 @@ impl TileIndex {
             let tpsot = buf[10];
             let tnsot = buf[11];
             if lsot != 10 || isot >= layout.num_tiles {
-                self.disabled = true;
+                self.stop_at_damage(None);
                 return Ok(());
             }
             let entry = self.tiles.entry(isot).or_insert_with(|| TileEntry { parts: Vec::new(), expected_parts: None, verified: true });
-            if entry.parts.len() != tpsot as usize {
-                self.disabled = true;
+            // TPsot goes to 254, so that TNsot can count the parts.
+            if entry.parts.len() != tpsot as usize || tpsot == u8::MAX {
+                self.stop_at_damage(Some(isot));
                 return Ok(());
             }
+            // TNsot is a claim, not a bound: a part past it still belongs to the tile.
+            let declared = entry.expected_parts;
             if tnsot > 0 {
-                if tpsot >= tnsot || entry.expected_parts.is_some_and(|prev| prev != tnsot) {
-                    self.disabled = true;
-                    return Ok(());
+                entry.expected_parts = Some(declared.map_or(tnsot, |prev| prev.max(tnsot)));
+                if declared.is_some_and(|prev| prev != tnsot) {
+                    self.counts_hold = false;
                 }
-                entry.expected_parts = Some(tnsot);
-            } else if entry.expected_parts.is_some_and(|prev| tpsot >= prev) {
-                self.disabled = true;
-                return Ok(());
+            }
+            if entry.expected_parts.is_some_and(|n| tpsot >= n)
+                || entry.parts.last().is_some_and(|p| p.offset.saturating_add(p.len) != self.scan_pos)
+            {
+                self.counts_hold = false;
             }
             if psot == 0 {
                 // ISO/IEC 15444-1 A.4.2: Psot == 0 marks the last tile-part of the codestream.
                 let part_len = layout.codestream_end.saturating_sub(self.scan_pos);
                 if part_len < 12 {
-                    self.disabled = true;
+                    self.stop_at_damage(Some(isot));
                     return Ok(());
                 }
                 entry.parts.push(TilePart { offset: self.scan_pos, len: part_len, ends_at_codestream_end: true });
@@ -279,19 +347,19 @@ impl TileIndex {
                 break;
             }
             if psot < 12 {
-                self.disabled = true;
+                self.stop_at_damage(Some(isot));
                 return Ok(());
             }
             let Some(next_pos) = self.scan_pos.checked_add(psot) else {
-                self.disabled = true;
+                self.stop_at_damage(Some(isot));
                 return Ok(());
             };
             if next_pos > layout.codestream_end {
-                self.disabled = true;
+                self.stop_at_damage(Some(isot));
                 return Ok(());
             }
             entry.parts.push(TilePart { offset: self.scan_pos, len: psot, ends_at_codestream_end: false });
-            if entry.is_complete(false) {
+            if entry.is_complete(false, self.counts_hold) {
                 pending.remove(&isot);
             }
             self.scan_pos = next_pos;
@@ -567,8 +635,10 @@ pub(super) fn parse_tlm_segments(
 }
 
 /// Checks that each `TLM`-derived [`TilePart`] of `tile_idx` starts with a matching `SOT`
-/// marker header (`Isot`, `Psot`, `TPsot`, `TNsot`). Returns `Ok(false)` on any mismatch so
-/// the caller can invalidate a corrupt `TLM` and fall back to `SOT` scanning.
+/// marker header (`Isot`, `Psot`, `TPsot`). Returns `Ok(false)` on any mismatch so the caller can
+/// invalidate a corrupt `TLM` and fall back to `SOT` scanning. A `TNsot` below the parts the `TLM`
+/// lists is a wrong count, as each part's own header confirms it is the tile's; one above says
+/// that the `TLM` misses some.
 pub(super) fn verify_tlm_tile(r: &mut dyn codec::ReadSeek, tile_idx: u32, parts: &mut [TilePart], codestream_end: u64) -> Result<bool> {
     let total_parts = parts.len();
     for (part_i, part) in parts.iter_mut().enumerate() {
@@ -589,7 +659,7 @@ pub(super) fn verify_tlm_tile(r: &mut dyn codec::ReadSeek, tile_idx: u32, parts:
         if lsot != 10 || isot != tile_idx || tpsot != part_i {
             return Ok(false);
         }
-        if tnsot != 0 && tnsot != total_parts {
+        if tnsot > total_parts {
             return Ok(false);
         }
         if psot == 0 {
@@ -614,6 +684,8 @@ pub(super) struct TileSubsetStream<'a> {
     r: &'a mut dyn codec::ReadSeek,
     prefix: Vec<u8>,
     segments: Vec<(u64, u64)>,
+    /// The `TNsot` each segment's first header is read with ([`with_part_count`]).
+    part_count: u8,
     suffix: &'static [u8],
     total_len: u64,
     pos: u64,
@@ -621,8 +693,24 @@ pub(super) struct TileSubsetStream<'a> {
     had_io_error: bool,
 }
 
+/// Puts `count` in the `TNsot` of a tile-part's header, given bytes of the tile-part from `rel` on:
+/// `openjp2` ends a tile at the count its headers declare.
+pub(super) fn with_part_count(bytes: &mut [u8], rel: u64, count: u8) {
+    const TNSOT: u64 = 11;
+    if let Some(tnsot) = TNSOT.checked_sub(rel).and_then(|at| bytes.get_mut(at as usize)) {
+        *tnsot = count;
+    }
+}
+
 impl<'a> TileSubsetStream<'a> {
-    pub(super) fn new(r: &'a mut dyn codec::ReadSeek, j2k: bool, layout: &CodestreamLayout, parts: &[TilePart]) -> Option<Self> {
+    /// The stream of the tile whose tile-parts `parts` hold, `part_count` in number.
+    pub(super) fn new(
+        r: &'a mut dyn codec::ReadSeek,
+        j2k: bool,
+        layout: &CodestreamLayout,
+        parts: &[TilePart],
+        part_count: u8,
+    ) -> Option<Self> {
         if parts.is_empty() {
             return None;
         }
@@ -648,7 +736,7 @@ impl<'a> TileSubsetStream<'a> {
             buf
         };
         let total_len = (prefix.len() as u64).checked_add(parts_len)?.checked_add(suffix.len() as u64)?;
-        Some(Self { r, prefix, segments, suffix, total_len, pos: 0, inner_pos: None, had_io_error: false })
+        Some(Self { r, prefix, segments, part_count, suffix, total_len, pos: 0, inner_pos: None, had_io_error: false })
     }
 
     pub(super) fn total_len(&self) -> u64 {
@@ -700,6 +788,7 @@ impl Read for TileSubsetStream<'_> {
                         return Err(e);
                     }
                 };
+                with_part_count(&mut buf[..n], rel, self.part_count);
                 self.inner_pos = Some(file_pos + n as u64);
                 self.pos += n as u64;
                 return Ok(n);
