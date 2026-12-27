@@ -5827,7 +5827,7 @@ fn scales_of_a_row_are_those_of_its_pixels() {
                 top.x[width / 2] += 360.0;
             }
             for turn in [None, Some(360.0)] {
-                let found = ctx.square_scales_between(turn, 3, 5, width, &top, &bottom);
+                let found = ctx.square_scales_between(turn, 3, 5, width, &top, &bottom, None);
                 for (i, &scale) in found.iter().enumerate() {
                     let expected = if top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1] {
                         let p = [(&top, i), (&top, i + 1), (&bottom, i), (&bottom, i + 1)].map(|(row, i)| (row.x[i], row.y[i]));
