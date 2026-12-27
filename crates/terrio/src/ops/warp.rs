@@ -3322,10 +3322,22 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         }
         grow(rows, *base, upto);
         let (n, total) = ((upto - *base) * w, rows.len() / out_bands);
-        let data = crate::pixel::map_data!(&*rows, v => (0..out_bands).flat_map(|b| v[b * total..b * total + n].iter().copied()).collect());
-        crate::pixel::with_data!(rows, v => {
-            *v = (0..out_bands).flat_map(|b| v[b * total + n..(b + 1) * total].iter().copied()).collect();
-        });
+        // The rows `from..to` of each band, one band after another.
+        fn taken<T: Copy>(v: &[T], (bands, total): (usize, usize), from: usize, to: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(bands * (to - from));
+            for b in 0..bands {
+                out.extend_from_slice(&v[b * total + from..b * total + to]);
+            }
+            out
+        }
+        let data = if n == total {
+            // All of them, as most chunks have it: without a copy.
+            std::mem::replace(rows, RasterData::new_filled(out_type, 0, 0.0))
+        } else {
+            let data = crate::pixel::map_data!(&*rows, v => taken(v, (out_bands, total), 0, n));
+            crate::pixel::with_data!(rows, v => *v = taken(v, (out_bands, total), n, total));
+            data
+        };
         *base = upto;
         out.write(data, n / w)
     };
@@ -3412,35 +3424,18 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                 base: done_before as f64 / total_pixels,
                 span: (c.dw * c.dh) as f64 / total_pixels,
             });
-            // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
-            // a source don't overlap), warped.
-            let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
-            let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
-            let sink = storage.sink(storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd)));
-            match read {
-                ChunkRead::Summed(sums) => ctx.store_sum_strips(
-                    &c,
-                    &sums,
-                    &sink,
-                    chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
-                ),
-                ChunkRead::SumByStrips(strip) => {
-                    let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
-                    ctx.store_sum_strips(
-                        &c,
-                        &sums,
-                        &sink,
-                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
-                    );
-                }
-                ChunkRead::Window(window, mask) => {
-                    let (mut window, mut mask) = (*window, mask);
+            use crate::pixel::with_data;
+            // Warps the window of a chunk into `$staged`, again from its exact window when it turns
+            // out to read pixels outside the guessed one.
+            macro_rules! warp_window {
+                ($window:ident, $mask:ident, $sink:ident, $staged:ident, $density:ident, $fill:expr, $with:ident) => {{
+                    let (mut window, mut mask) = (*$window, $mask);
                     loop {
                         if let Some(c) = cancel {
                             c.check()?;
                         }
                         ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
+                        let part = chunk_rows(&mut $staged, $density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
                         let sn = c.sw * c.sh;
                         let (src_density, alpha_valid) = match alpha_layout.src_alpha {
                             Some(sa) => {
@@ -3454,7 +3449,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                             alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&window.raster, sb)).collect();
                         let combined = combine_masks(mask, alpha_valid.clone());
                         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
-                        crate::pixel::with_data!(&window.raster.data, v => {
+                        $with!(&window.raster.data, v => {
                             let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
                             let data = SrcData {
                                 bands: &typed,
@@ -3465,43 +3460,109 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                                 width: c.sw,
                                 origin: (c.sx, c.sy),
                             };
-                            ctx.warp_chunk(&c, &data, &sink, part, cancel, chunk_progress)
+                            ctx.warp_chunk(&c, &data, &$sink, part, cancel, chunk_progress)
                         })?;
                         let Some(exact) = ctx.exact_chunk(&c) else { break };
                         // Warped again from the initial value, without the first attempt's warnings.
                         c = exact;
-                        staged.iter_mut().zip(&fill_data).for_each(|(band, fill)| band.fill(*fill));
-                        if let Some(dd) = &mut staged_density {
+                        $staged.iter_mut().zip($fill).for_each(|(band, fill)| band.fill(*fill as _));
+                        if let Some(dd) = &mut $density {
                             dd.fill(0.0);
                         }
-                        sink.nudged.store(false, Ordering::Relaxed);
-                        sink.moved_all.store(false, Ordering::Relaxed);
+                        $sink.nudged.store(false, Ordering::Relaxed);
+                        $sink.moved_all.store(false, Ordering::Relaxed);
                         (window, mask) = read_window(&c)?;
                     }
-                }
+                }};
             }
-            sink.finish();
-            // Stored in the pending rows, rounded to the output type.
-            grow(&mut rows, base, c.dy + c.dh);
-            let total = rows.len() / out_bands;
-            crate::pixel::with_data!(&mut rows, v => {
-                for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
-                    for (r, line) in part.chunks(c.dw).enumerate() {
-                        let at = db * total + (c.dy + r - base) * w + c.dx;
-                        for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = warp_round(*x, out_type) as _;
-                        }
+            let holds_nodata = storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd));
+            let sink = storage.sink(holds_nodata);
+            let read = match read {
+                // Without another type to compute in, each value is stored once, as it is written.
+                ChunkRead::Window(window, mask)
+                    if alpha_layout.dst_alpha.is_none() && storage.work_type == out_type && window.raster.data.data_type() == out_type =>
+                {
+                    grow(&mut rows, base, c.dy + c.dh);
+                    let total = rows.len() / out_bands;
+                    macro_rules! warp_same_type {
+                        ($($variant:ident),*) => {
+                            match &mut rows {
+                                $(RasterData::$variant(rows) => {
+                                    macro_rules! of_type {
+                                        ($data:expr, $v:ident => $body:block) => {
+                                            match $data {
+                                                RasterData::$variant($v) => $body,
+                                                _ => return Err(Error::InvalidData("the source's windows have different types".into())),
+                                            }
+                                        };
+                                    }
+                                    let mut staged: Vec<Vec<_>> = fill_data.iter().map(|fill| vec![*fill as _; c.dw * c.dh]).collect();
+                                    let mut density: Option<Vec<f32>> = None;
+                                    warp_window!(window, mask, sink, staged, density, &fill_data, of_type);
+                                    for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
+                                        for (r, line) in part.chunks(c.dw).enumerate() {
+                                            let at = db * total + (c.dy + r - base) * w + c.dx;
+                                            rows[at..at + c.dw].copy_from_slice(line);
+                                        }
+                                    }
+                                })*
+                            }
+                        };
+                    }
+                    warp_same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+                    sink.finish();
+                    None
+                }
+                read => Some(read),
+            };
+            if let Some(read) = read {
+                // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
+                // a source don't overlap), warped.
+                let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
+                let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
+                match read {
+                    ChunkRead::Summed(sums) => ctx.store_sum_strips(
+                        &c,
+                        &sums,
+                        &sink,
+                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                    ),
+                    ChunkRead::SumByStrips(strip) => {
+                        let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
+                        ctx.store_sum_strips(
+                            &c,
+                            &sums,
+                            &sink,
+                            chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                        );
+                    }
+                    ChunkRead::Window(window, mask) => {
+                        warp_window!(window, mask, sink, staged, staged_density, &fill_data, with_data);
                     }
                 }
-                if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
-                    for (r, line) in dd.chunks(c.dw).enumerate() {
-                        let at = da * total + (c.dy + r - base) * w + c.dx;
-                        for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
+                sink.finish();
+                // Stored in the pending rows, rounded to the output type.
+                grow(&mut rows, base, c.dy + c.dh);
+                let total = rows.len() / out_bands;
+                crate::pixel::with_data!(&mut rows, v => {
+                    for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
+                        for (r, line) in part.chunks(c.dw).enumerate() {
+                            let at = db * total + (c.dy + r - base) * w + c.dx;
+                            for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
+                                *o = warp_round(*x, out_type) as _;
+                            }
                         }
                     }
-                }
-            });
+                    if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
+                        for (r, line) in dd.chunks(c.dw).enumerate() {
+                            let at = da * total + (c.dy + r - base) * w + c.dx;
+                            for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
+                                *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
+                            }
+                        }
+                    }
+                });
+            }
             let pixels = c.dw as u64 * c.dh as u64;
             let done = done_pixels.fetch_add(pixels, std::sync::atomic::Ordering::Relaxed) + pixels;
             if let Some(p) = &progress {
@@ -3625,7 +3686,7 @@ fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cu
         let m = combine(Some(m));
         return vec![m; bands.len()];
     }
-    bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| crate::par::map_range(b.len(), |i| !is_nodata(b.get(i), nd))))).collect()
+    bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| b.valid(nd)))).collect()
 }
 
 /// Maximum subdivisions per cutline edge during cross-CRS densification.
@@ -3921,24 +3982,38 @@ struct Chunk {
     raw_h: f64,
 }
 
-/// Scales from four transformed unit-square corners in GDAL's 00, 10, 01, 11 order.
-fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
+/// For four transformed unit-square corners in GDAL's 00, 10, 01, 11 order that make a nearly
+/// upright rectangle, by GDAL 3.13.3's thresholds: the products of the squared lengths of its
+/// opposite edges, along x and y.
+#[inline(always)]
+fn square_products(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
     let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
     let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
     let (v01, v23) = (edge(0, 1), edge(2, 3));
     let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
-    let (x, y) =
-        if v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs() {
-            ((a * b).sqrt().sqrt(), (c * d).sqrt().sqrt())
-        } else {
-            let poly = [p[0], p[1], p[3], p[2]];
-            let mut area = 0.0;
-            for i in 0..4 {
-                area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
-            }
-            let side = (0.5 * area.abs()).sqrt();
-            (side, side)
-        };
+    (v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs())
+        .then(|| (a * b, c * d))
+}
+
+/// Twice the area, signed, of the quadrilateral of four corners in GDAL's 00, 10, 01, 11 order.
+#[inline(always)]
+fn square_area2(p: [(f64, f64); 4]) -> f64 {
+    let poly = [p[0], p[1], p[3], p[2]];
+    let mut area = 0.0;
+    for i in 0..4 {
+        area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
+    }
+    area
+}
+
+/// Scales from four transformed unit-square corners in GDAL's 00, 10, 01, 11 order.
+fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
+    let (x, y) = if let Some((x, y)) = square_products(p) {
+        (x.sqrt().sqrt(), y.sqrt().sqrt())
+    } else {
+        let side = (0.5 * square_area2(p).abs()).sqrt();
+        (side, side)
+    };
     (x > 1e-10 && y > 1e-10).then_some((1.0 / x, 1.0 / y))
 }
 
@@ -3984,25 +4059,13 @@ fn short_edges(top: &CornerRow, bottom: &CornerRow) -> bool {
 
 /// Whether both of [`square_scales`]'s scales of `p` are surely above 0.5 (or it has none),
 /// without its square roots: a margin below the threshold leaves rounding out of the question.
-/// `false` means "compute them". It repeats `square_scales`' choice between GDAL 3.13.3's
-/// transformed-square formulas (the edge tests and their 0.35 and 0.1 thresholds): the two must
-/// change together, and [`short_edges`]' bound with them.
+/// `false` means "compute them". [`short_edges`]' bound must change with it.
 fn square_scales_above_half(p: [(f64, f64); 4]) -> bool {
-    let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
-    let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
-    let (v01, v23) = (edge(0, 1), edge(2, 3));
-    let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
-    if v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs() {
+    match square_products(p) {
         // sqrt(sqrt(15.9)) < 1.9969: each scale, its inverse, is above 0.5008.
-        a * b < 15.9 && c * d < 15.9
-    } else {
-        let poly = [p[0], p[1], p[3], p[2]];
-        let mut area = 0.0;
-        for i in 0..4 {
-            area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
-        }
+        Some((x, y)) => x < 15.9 && y < 15.9,
         // sqrt(0.5 * 7.9) < 1.988: the scale is above 0.503.
-        area.abs() < 7.9
+        None => square_area2(p).abs() < 7.9,
     }
 }
 
@@ -5979,18 +6042,58 @@ impl WarpContext<'_> {
         if self.kernel_version == KernelVersion::Gdal312 {
             return self.axis_range_scales_between(turn, dx, dy, width, top, bottom);
         }
-        (0..width)
-            .map(|i| {
-                if !(top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1]) {
-                    return (1.0, 1.0);
+        self.square_scales_between(turn, dx, dy, width, top, bottom)
+    }
+
+    /// [`Self::scales_between`] with GDAL 3.13.3's transformed squares: [`Self::footprint_scales`]'s
+    /// arithmetic on each pixel's corners, but the roots and divisions of near-rectangular
+    /// footprints, most of its time, are taken for the row together, which the compiler vectorizes.
+    fn square_scales_between(
+        &self,
+        turn: Option<f64>,
+        dx: usize,
+        dy: usize,
+        width: usize,
+        top: &CornerRow,
+        bottom: &CornerRow,
+    ) -> Vec<(f64, f64)> {
+        let half_turn = turn.map_or(f64::INFINITY, |turn| turn / 2.0);
+        // Their four-tap kernels never read a scale above 0.5: see `footprint_scales`.
+        let four_tap = matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic);
+        let (tx, ty, bx, by) = (&top.x[..width + 1], &top.y[..width + 1], &bottom.x[..width + 1], &bottom.y[..width + 1]);
+        let (tok, bok) = (&top.ok[..width + 1], &bottom.ok[..width + 1]);
+        let mut scales = vec![(1.0, 1.0); width];
+        // The products of squared opposite edges that become scales, and their pixels.
+        let (mut at, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, scale) in scales.iter_mut().enumerate() {
+            if !(tok[i] && tok[i + 1] && bok[i] && bok[i + 1]) {
+                continue;
+            }
+            let p = [(tx[i], ty[i]), (tx[i + 1], ty[i + 1]), (bx[i], by[i]), (bx[i + 1], by[i + 1])];
+            let spans_turn = half_turn.is_finite() && {
+                let (lo, hi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.0), hi.max(q.0)));
+                hi - lo > half_turn
+            };
+            match square_products(p).filter(|_| !spans_turn) {
+                // As `square_scales_above_half`.
+                Some((x, y)) if four_tap && x < 15.9 && y < 15.9 => {}
+                Some((x, y)) => {
+                    at.push(i);
+                    xs.push(x);
+                    ys.push(y);
                 }
-                self.footprint_scales(
-                    turn,
-                    [(top.x[i], top.y[i]), (top.x[i + 1], top.y[i + 1]), (bottom.x[i], bottom.y[i]), (bottom.x[i + 1], bottom.y[i + 1])],
-                    Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5)),
-                )
-            })
-            .collect()
+                None => *scale = self.footprint_scales(turn, p, Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5))),
+            }
+        }
+        for v in [&mut xs, &mut ys] {
+            v.iter_mut().for_each(|v| *v = v.sqrt().sqrt());
+        }
+        for ((i, x), y) in at.into_iter().zip(xs).zip(ys) {
+            if x > 1e-10 && y > 1e-10 {
+                scales[i] = (1.0 / x, 1.0 / y);
+            }
+        }
+        scales
     }
 
     /// [`Self::scales_between`] with GDAL 3.12.1's axis ranges: [`Self::footprint_scales`]'s

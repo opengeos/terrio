@@ -5730,6 +5730,120 @@ fn chunks_have_gdals_kernels_at_any_memory_limit() {
     }
 }
 
+/// Warping a file to one of the same type, without a detour through `f64`, writes the values
+/// terrio did when it took that detour, with and without nodata, at two resolutions: with four-tap
+/// kernels and with wider ones. The hashes are of the output then.
+#[test]
+fn a_file_warped_in_its_own_type_has_the_same_values() {
+    use DataType::{F32, I16};
+    use Resampling::{Bilinear, Cubic, Nearest};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    for (data_type, holes, resampling, resolution, expected) in [
+        (I16, false, Nearest, 0.0004, 0x58fa9c47c23be7b1),
+        (I16, false, Nearest, 0.0011, 0x9afff266a7d36e0e),
+        (I16, false, Bilinear, 0.0004, 0x565e4ad33ed3e560),
+        (I16, false, Bilinear, 0.0011, 0xe35414a319637531),
+        (I16, false, Cubic, 0.0004, 0xcb318cdd0a743091),
+        (I16, false, Cubic, 0.0011, 0x0727f760d00ec24c),
+        (I16, true, Nearest, 0.0004, 0x38dcfcfbf9373d3b),
+        (I16, true, Nearest, 0.0011, 0xdd91fa1fd3dbccc6),
+        (I16, true, Bilinear, 0.0004, 0x4bebf0b8b9e5e243),
+        (I16, true, Bilinear, 0.0011, 0x458fccd5610f18ca),
+        (I16, true, Cubic, 0.0004, 0x4bebf0b8b9e5e243),
+        (I16, true, Cubic, 0.0011, 0xbfa23b35211f8957),
+        (F32, false, Nearest, 0.0004, 0xe921fd343b7dbcf2),
+        (F32, false, Nearest, 0.0011, 0x9925a5125dec6e2a),
+        (F32, false, Bilinear, 0.0004, 0xc16580162f248b62),
+        (F32, false, Bilinear, 0.0011, 0x92e492b500689edc),
+        (F32, false, Cubic, 0.0004, 0x9715327c68b4dd07),
+        (F32, false, Cubic, 0.0011, 0x686cc3f36658e431),
+        (F32, true, Nearest, 0.0004, 0xdc84d87f29e6d258),
+        (F32, true, Nearest, 0.0011, 0x334f85e505293cb0),
+        (F32, true, Bilinear, 0.0004, 0x3d86c871339017a9),
+        (F32, true, Bilinear, 0.0011, 0xeabb3578984d6d66),
+        (F32, true, Cubic, 0.0004, 0x3d86c871339017a9),
+        (F32, true, Cubic, 0.0011, 0x1163833afb424602),
+    ] {
+        let (cols, rows) = (240, 200);
+        let values = (0..rows * cols).map(|i| {
+            let (c, r) = (i % cols, i / cols);
+            if holes && (c * 5 + r * 3) % 7 == 0 { -32000.0 } else { ((c * 37 + r * 91) % 251) as f64 * 100.0 - 4000.0 }
+        });
+        let cfg = RasterConfig {
+            cols,
+            rows,
+            bands: 1,
+            nodata: -32000.0,
+            data_type,
+            crs: crate::raster::CrsInfo::from_epsg(32631),
+            ..Default::default()
+        };
+        let mut source = RasterDataset::new(Raster::from_data(cfg, values.collect()).unwrap(), holes);
+        source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
+        crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+        let options = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            resolution: Some((resolution, resolution)),
+            resampling,
+            kernel_version: KernelVersion::Gdal313,
+            ..Default::default()
+        };
+        warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+        assert_eq!(values_hash(&path("out.tif")), expected, "{data_type:?} holes: {holes} {resampling:?} {resolution}");
+    }
+}
+
+/// The kernel scales of a row are, bit for bit, those of each of its pixels: footprints that are
+/// upright, slanted, empty, near two source pixels, across a turn of longitude and not transformed.
+#[test]
+fn scales_of_a_row_are_those_of_its_pixels() {
+    let srs = SpatialRef::from_epsg(32633).unwrap();
+    let gt = [600000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut read, mut unit) = (0, 0);
+    for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::Lanczos, Resampling::Average] {
+        let rw = RegionWarp::new((500, 400), gt, &srs, &srs, gt, resampling, 0.125, DataType::U16, vec![Some(0.0)], Some(0.0)).unwrap();
+        let mut ctx = rw.context();
+        ctx.kernel_version = KernelVersion::Gdal313;
+        for row in 0..400 {
+            let width = 1 + (random() * 60.0) as usize;
+            // The step from a corner to the next, and to the one below, with some noise.
+            let (step, slant, down, noise) = (random() * 3.0, random() - 0.3, random() * 3.0, [0.0, 0.02, 1.0][row % 3]);
+            let mut corners = |below: f64| {
+                let x = (0..=width).map(|i| i as f64 * step + below * 0.2 + random() * noise).collect();
+                let y = (0..=width).map(|i| i as f64 * step * slant * 0.6 + below * down + random() * noise).collect();
+                (x, y, (0..=width).map(|_| random() > 0.02).collect())
+            };
+            let ((x, y, ok), (bx, by, bok)) = (corners(0.0), corners(1.0));
+            let (mut top, bottom) = (CornerRow { x, y, ok }, CornerRow { x: bx, y: by, ok: bok });
+            if row % 5 == 0 {
+                top.x[width / 2] += 360.0;
+            }
+            for turn in [None, Some(360.0)] {
+                let found = ctx.square_scales_between(turn, 3, 5, width, &top, &bottom);
+                for (i, &scale) in found.iter().enumerate() {
+                    let expected = if top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1] {
+                        let p = [(&top, i), (&top, i + 1), (&bottom, i), (&bottom, i + 1)].map(|(row, i)| (row.x[i], row.y[i]));
+                        ctx.footprint_scales(turn, p, Some((3.0 + i as f64 + 0.5, 5.5)))
+                    } else {
+                        (1.0, 1.0)
+                    };
+                    assert_eq!(scale, expected, "{resampling:?} row {row} pixel {i} {turn:?}");
+                    if scale == (1.0, 1.0) { unit += 1 } else { read += 1 }
+                }
+            }
+        }
+    }
+    assert!(read > 20_000 && unit > 5_000, "{read} scales, {unit} of 1");
+}
+
 /// A grid-invariant row whose pixels all take scales (1, 1), or all take the four-tap kernel,
 /// samples with one kernel at scales (1, 1), giving bit for bit the values of a kernel for
 /// each pixel, for bilinear and cubic under both kernel rules and three output types. The
