@@ -4100,4 +4100,43 @@ mod tests {
         assert_eq!(requests(&j2k_with_tlm(&lower_tnsot(&contiguous, 1), 2, 1, 1)), [1, 1, 4, 2]);
         assert_eq!(requests(&j2k_with_tlm(&lower_tnsot(&interleaved, 1), 2, 1, 1)), [1, 3, 5, 2]);
     }
+
+    /// A damaged extra tile-part (whose `TPsot >= TNsot`, with an invalid `Psot`) proves the file's
+    /// declared counts are wrong even before that part is stored, so `stop_at_damage` must disable
+    /// the index rather than finalizing earlier tiles at their declared counts.
+    #[test]
+    fn damaged_extra_tile_part_disables_index_instead_of_finalizing_other_tiles() {
+        let sot = |isot: u16, psot: u32, tpsot: u8, tnsot: u8| -> Vec<u8> {
+            let mut out = vec![0xff, 0x90, 0, 10];
+            out.extend(isot.to_be_bytes());
+            out.extend(psot.to_be_bytes());
+            out.extend([tpsot, tnsot, 0xff, 0x93]);
+            out
+        };
+        // A0, B0, damaged A1 (Psot < 12), then B1, all declaring TNsot = 1.
+        let mut cs = Vec::new();
+        cs.extend(sot(0, 14, 0, 1));
+        cs.extend(sot(1, 14, 0, 1));
+        cs.extend(sot(0, 4, 1, 1));
+        cs.extend(sot(1, 14, 1, 1));
+        cs.extend([0xff, 0xd9]);
+        let layout = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs.len() as u64,
+            num_tiles: 2,
+        };
+        for walk in [true, false] {
+            let mut index = tile_index::TileIndex::new(&layout, &[], walk);
+            if !walk {
+                let first = index.resolve(&[1], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap().unwrap();
+                assert_eq!(first.per_tile[0].len(), 1);
+                assert!(index.look_past(&mut std::io::Cursor::new(cs.clone()), &layout).unwrap());
+            }
+            let res = index.resolve(&[1], &layout, || Ok(Box::new(std::io::Cursor::new(cs.clone())))).unwrap();
+            assert!(res.is_none(), "walk={walk}: damaged extra part must disable the index instead of finalizing tile 1");
+            assert!(index.is_disabled(), "walk={walk}: index must be disabled");
+        }
+    }
 }

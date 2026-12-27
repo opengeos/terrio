@@ -125,6 +125,9 @@ pub(super) struct TileIndex {
     /// tile's, and from the start for a file walked whole: the scan then goes on to the end of the
     /// codestream.
     counts_hold: bool,
+    /// Whether any `SOT` header disagreed with a tile's declared `TNsot` (differing counts or a
+    /// tile-part beyond the declared count), even if that header's `Psot` was damaged.
+    wrong_counts: bool,
     /// The position whose `SOT` was last looked at by [`TileIndex::look_past`].
     looked_at: Option<u64>,
     disabled: bool,
@@ -148,10 +151,19 @@ impl TileIndex {
     pub(super) fn new(layout: &CodestreamLayout, tlm_segments: &[Vec<u8>], walk: bool) -> Self {
         if let Some(tiles) = parse_tlm_segments(tlm_segments, layout.first_sot, layout.codestream_end, layout.num_tiles) {
             let scan_pos = layout.codestream_end;
-            Self { tiles, scan_pos, from_tlm: true, eof: true, counts_hold: !walk, looked_at: None, disabled: false }
+            Self { tiles, scan_pos, from_tlm: true, eof: true, counts_hold: !walk, wrong_counts: false, looked_at: None, disabled: false }
         } else {
             let scan_pos = layout.first_sot;
-            Self { tiles: HashMap::new(), scan_pos, from_tlm: false, eof: false, counts_hold: !walk, looked_at: None, disabled: false }
+            Self {
+                tiles: HashMap::new(),
+                scan_pos,
+                from_tlm: false,
+                eof: false,
+                counts_hold: !walk,
+                wrong_counts: false,
+                looked_at: None,
+                disabled: false,
+            }
         }
     }
 
@@ -219,6 +231,7 @@ impl TileIndex {
             && entry.is_complete(false, true)
             && entry.parts.len() == buf[10] as usize
         {
+            self.wrong_counts = true;
             self.counts_hold = false;
         }
         Ok(!self.counts_hold)
@@ -285,7 +298,7 @@ impl TileIndex {
     /// before the damage that have all they declare are kept, as a scan that ended at them would
     /// have given them, and any other is left to the decoder of the whole codestream.
     fn stop_at_damage(&mut self, tile: Option<u32>) {
-        if self.counts_hold || self.tiles.values().any(|e| e.expected_parts.is_some_and(|n| e.parts.len() > n as usize)) {
+        if self.counts_hold || self.wrong_counts {
             self.disabled = true;
             return;
         }
@@ -339,20 +352,22 @@ impl TileIndex {
             if tnsot > 0 {
                 entry.expected_parts = Some(declared.map_or(tnsot, |prev| prev.max(tnsot)));
                 if declared.is_some_and(|prev| prev != tnsot) {
-                    self.counts_hold = false;
+                    self.wrong_counts = true;
                 }
             }
-            if entry.expected_parts.is_some_and(|n| tpsot >= n)
-                || entry.parts.last().is_some_and(|p| p.offset.saturating_add(p.len) != self.scan_pos)
-            {
-                self.counts_hold = false;
+            if entry.expected_parts.is_some_and(|n| tpsot >= n) {
+                self.wrong_counts = true;
             }
+            let apart = entry.parts.last().is_some_and(|p| p.offset.saturating_add(p.len) != self.scan_pos);
             if psot == 0 {
                 // ISO/IEC 15444-1 A.4.2: Psot == 0 marks the last tile-part of the codestream.
                 let part_len = layout.codestream_end.saturating_sub(self.scan_pos);
                 if part_len < 12 {
                     self.stop_at_damage(Some(isot));
                     return Ok(());
+                }
+                if self.wrong_counts || apart {
+                    self.counts_hold = false;
                 }
                 entry.parts.push(TilePart { offset: self.scan_pos, len: part_len, ends_at_codestream_end: true });
                 self.scan_pos = layout.codestream_end;
@@ -370,6 +385,9 @@ impl TileIndex {
             if next_pos > layout.codestream_end {
                 self.stop_at_damage(Some(isot));
                 return Ok(());
+            }
+            if self.wrong_counts || apart {
+                self.counts_hold = false;
             }
             entry.parts.push(TilePart { offset: self.scan_pos, len: psot, ends_at_codestream_end: false });
             if entry.is_complete(false, self.counts_hold) {
