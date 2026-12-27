@@ -1,5 +1,5 @@
 """The history of main's benchmarks records one run per commit and environment, orders the runs
-by main's first-parent history, compares a run only with an earlier run of its environment, flags
+by main's first-parent history, compares a run with an earlier run of its environment, flags
 regressions at the configured thresholds, reports drift since the last release, and narrows a
 regression's range with the run of a commit within it.
 
@@ -200,14 +200,36 @@ def test_a_record_named_by_older_environment_fields_joins_its_environment(tmp_pa
     assert len(bh.load_runs(tmp_path)) == 1
 
 
-def test_first_run_of_an_environment_is_not_a_regression(tmp_path):
+@pytest.mark.parametrize(("factor", "flagged"), [(1.04, False), (1.5, True)])
+def test_first_run_of_an_environment_reports_large_steps_only(tmp_path, factor, flagged):
     name = names()[0]
-    put(tmp_path, 10)
-    new = put(tmp_path, 20, scaled({name: 1.5}), env=ENV_B)
-    summary, issue, pair = bh.report(bh.load_runs(tmp_path), run_of(tmp_path, new))
-    assert issue is None and pair is None
-    assert "Environment change" in summary and "not regressions" in summary
+    old = put(tmp_path, 10)
+    new = put(tmp_path, 20, scaled({name: factor}), env=ENV_B)
+    runs = bh.load_runs(tmp_path)
+    summary, issue, pair = bh.report(runs, run_of(tmp_path, new), repo="o/r")
+    assert "Environment change" in summary
     assert f"`{name}`" in summary  # what moved across the change, for information
+    assert (pair == (old, new)) == flagged and (issue is not None) == flagged
+    # The tracker's section, as `check --section` writes it, says what else changed.
+    base, limits = bh.baseline(runs, run_of(tmp_path, new))
+    worse = [r for r in bh.compare(base, run_of(tmp_path, new), **limits) if r[5] > 0]
+    assert bool(worse) == flagged
+    if flagged:
+        section = bh.tracker_section("o/r", base, run_of(tmp_path, new), worse)
+        for text in (issue, section):
+            assert "The environment changed too (rustc 1.92.0" in text and f"`{name}`" in text
+        assert "in the same environment" not in issue
+
+
+def test_cpu_flags_valgrind_hides_do_not_split_environments(tmp_path):
+    # Runners with and without GFNI, recorded with the flags of the time.
+    name = names()[0]
+    flags = ENV_A["cpu_flags"]
+    old = put(tmp_path, 10, env={**ENV_A, "cpu_flags": f"adx {flags} sha_ni vaes vpclmulqdq"})
+    new = put(tmp_path, 20, scaled({name: 1.03}), env={**ENV_A, "cpu_flags": f"adx {flags} fsrm sha_ni vaes vpclmulqdq gfni"})
+    summary, issue, pair = bh.report(bh.load_runs(tmp_path), run_of(tmp_path, new))
+    assert pair == (old, new) and "+3.0%" in issue
+    assert "nvironment change" not in summary
 
 
 @pytest.mark.parametrize(
