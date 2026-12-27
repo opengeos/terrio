@@ -563,3 +563,7 @@ required-features = ["netcdf-hdf5"]
 name = "raster_clip_lazy"
 path = "tests/raster_clip_lazy.rs"
 required-features = ["remote", "vector-ops"]
+
+[[test]]
+name = "exact_integer_nodata"
+path = "tests/exact_integer_nodata.rs"
