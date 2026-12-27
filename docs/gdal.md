@@ -92,8 +92,12 @@ their outputs locally, except [GeoTIFFs and COGs](remote-data.md#writing-geotiff
   output in swaths of rows (and blocks, for bands other than the first ones in order), each on its
   own: at their edges, its average, RMS and mode outputs can come from the next source pixel,
   where `terrio translate` reads the output at once, as rasterio does.
-- `warp` and `terrio.rio` handle rotated, south-up and mirrored geotransforms. `translate` refuses
-  them.
+- `translate`, `warp` and `terrio.rio` handle rotated, south-up and mirrored geotransforms. As in
+  GDAL, `translate` takes no `--projwin` or `--tr` for a rotated raster. The corners of `--projwin`
+  are those of the window's first and last pixels, so they run from south to north on a south-up
+  raster and from east to west on a mirrored one, whose x resolution is negative (`--tr -60 60`).
+  With `--projwin-srs`, the window's bounds are placed along the raster's axes, where GDAL refuses
+  every window of a south-up or mirrored raster.
 - GeoTIFFs are written with terrio's own writer; COGs pass GDAL's COG validator.
 - Only the drivers listed in [Formats](formats.md) exist, unless terrio is built with the
   optional GDAL backend (below).

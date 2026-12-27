@@ -129,8 +129,8 @@ pub struct Args {
     /// The output size, in pixels or as a percentage (`50%`); 0 keeps the aspect ratio.
     #[arg(action = clap::ArgAction::Set, long, num_args = 2, value_names = ["WIDTH", "HEIGHT"])]
     outsize: Option<Vec<String>>,
-    /// The output resolution.
-    #[arg(action = clap::ArgAction::Set, long, num_args = 2, value_names = ["XRES", "YRES"])]
+    /// The output resolution. XRES is negative for a raster mirrored east to west.
+    #[arg(action = clap::ArgAction::Set, long, num_args = 2, value_names = ["XRES", "YRES"], allow_negative_numbers = true)]
     tr: Option<Vec<f64>>,
     /// Resampling when resizing: near, bilinear, cubic, cubicspline, lanczos, average, rms, mode.
     #[arg(short = 'r', long = "resampling")]
@@ -224,6 +224,14 @@ mod tests {
                 assert_eq!(super::flag_arity(&format!("-{flag}")), Some(arity), "-{flag}");
             }
         }
+    }
+
+    /// A raster mirrored east to west has a negative pixel width.
+    #[test]
+    fn a_resolution_can_be_negative() {
+        let command = <super::Args as clap::Args>::augment_args(clap::Command::new("translate"));
+        let matches = command.try_get_matches_from(["translate", "--tr", "-60", "60", "in.tif", "out.tif"]).unwrap();
+        assert_eq!(matches.get_many::<f64>("tr").unwrap().copied().collect::<Vec<_>>(), [-60.0, 60.0]);
     }
 
     #[test]

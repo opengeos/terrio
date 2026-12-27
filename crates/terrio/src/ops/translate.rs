@@ -265,13 +265,18 @@ pub struct TranslateOptions {
     pub output_type: Option<DataType>,
     /// The source window `(x_off, y_off, x_size, y_size)` in pixels (`-srcwin`).
     pub src_win: Option<(f64, f64, f64, f64)>,
-    /// The source window `(ulx, uly, lrx, lry)` in georeferenced coordinates (`-projwin`).
+    /// The source window `(ulx, uly, lrx, lry)` in georeferenced coordinates (`-projwin`): the
+    /// corners of its first and last pixels, so `ulx > lrx` for an east-west mirrored source and
+    /// `uly < lry` for a south-up one, as GDAL takes them. In another CRS than the source's
+    /// ([`TranslateOptions::proj_win_srs`]), its bounds, which are placed along the source's axes.
     pub proj_win: Option<(f64, f64, f64, f64)>,
     /// The CRS of [`TranslateOptions::proj_win`] (`-projwin_srs`).
     pub proj_win_srs: Option<SpatialRef>,
     /// The output size (`-outsize`).
     pub out_size: Option<(Size, Size)>,
-    /// The output resolution `(x, y)` (`-tr`).
+    /// The output resolution `(x, y)` (`-tr`). As in GDAL, `x` has the sign of the source's pixel
+    /// width (negative for an east-west mirrored raster) and `y` is positive. Refused, as is
+    /// [`TranslateOptions::proj_win`], for a rotated raster.
     pub resolution: Option<(f64, f64)>,
     /// The resampling method when the size changes (`-r`). Nearest by default.
     pub resampling: Option<Resampling>,
@@ -306,6 +311,17 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     let src_gt = ds.geo_transform();
     let nearest = o.resampling.is_none_or(|m| m == Resampling::Nearest);
 
+    // As GDAL, whose windows and resolutions in ground units follow the pixels' axes.
+    if src_gt[2] != 0.0 || src_gt[4] != 0.0 {
+        let refused = |option| Err(Error::Unsupported(format!("{option} is not supported for a raster with a rotated geotransform")));
+        if o.proj_win.is_some() {
+            return refused("a window in georeferenced coordinates (projwin)");
+        }
+        if o.resolution.is_some() {
+            return refused("an output resolution (tr)");
+        }
+    }
+
     // The source window.
     let mut win = o.src_win.unwrap_or((0.0, 0.0, w, h));
     if let Some((mut ulx, mut uly, mut lrx, mut lry)) = o.proj_win {
@@ -314,6 +330,15 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
             if !ds_srs.is_unknown() && !srs.same_as(&ds_srs) {
                 let b = super::transform_bounds(&Transformer::new(srs, &ds_srs)?, (ulx, lry, lrx, uly), 21)?;
                 (ulx, lry, lrx, uly) = b;
+                // Bounds have no order of their own: from the raster's first pixel to its last.
+                // GDAL keeps the north-up order, and so refuses every such window of a south-up or
+                // mirrored raster.
+                if src_gt[1] < 0.0 {
+                    (ulx, lrx) = (lrx, ulx);
+                }
+                if src_gt[5] > 0.0 {
+                    (uly, lry) = (lry, uly);
+                }
             }
         }
         let mut xoff = (ulx - src_gt[0]) / src_gt[1];
@@ -341,6 +366,12 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
 
     // The output size.
     let (ow, oh) = if let Some((xr, yr)) = o.resolution {
+        if xr * src_gt[1] < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "the horizontal resolution {xr} must have the sign of the raster's pixel width, {}",
+                src_gt[1]
+            )));
+        }
         ((win.2 / xr * src_gt[1] + 0.5) as usize, (win.3 / yr * src_gt[5].abs() + 0.5) as usize)
     } else if let Some((sx, sy)) = o.out_size {
         let dim = |s: Size, len: f64| match s {
@@ -366,10 +397,13 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
         [ulx, (lrx - ulx) / ow as f64, 0.0, uly, 0.0, (lry - uly) / oh as f64]
     } else {
         let mut g = src_gt;
-        g[0] += win.0 * g[1];
-        g[3] += win.1 * g[5];
-        g[1] *= win.2 / ow as f64;
-        g[5] *= win.3 / oh as f64;
+        g[0] += win.0 * g[1] + win.1 * g[2];
+        g[3] += win.0 * g[4] + win.1 * g[5];
+        let (rx, ry) = (win.2 / ow as f64, win.3 / oh as f64);
+        g[1] *= rx;
+        g[2] *= ry;
+        g[4] *= rx;
+        g[5] *= ry;
         if let Some((xr, yr)) = o.resolution {
             g[1] = xr;
             g[5] = if g[5] > 0.0 { yr } else { -yr };
@@ -691,7 +725,7 @@ fn translate_pixels(
     }
     let grid = Grid { width: ow, height: oh, geo_transform: gt };
     let srs = o.assign_srs.clone().unwrap_or_else(|| ds.crs());
-    let mut res = super::build_raster_data(grid, out, bands.len(), out_nodata.first().copied().flatten(), &srs)?;
+    let mut res = super::build_affine_raster_data(grid, out, bands.len(), out_nodata.first().copied().flatten(), &srs)?;
     let mut profile = if !ds.complex {
         let mut p = ds.profile().derive_for_band_subset(&bands);
         if p.band_metadata.len() < bands.len() {
@@ -2994,6 +3028,154 @@ mod tests {
             src.write(&lazy, &crate::RasterWriteOptions::default()).unwrap();
             let back = crate::open_raster(&lazy).unwrap().raster.data;
             assert_eq!((back.as_u64_slice(), back.as_i64_slice()), (data.as_u64_slice(), data.as_i64_slice()), "case {k}");
+        }
+    }
+
+    /// A north-up grid of 30 m pixels turned: south-up, mirrored, both, and rotated.
+    const TURNED: [[f64; 6]; 4] = [
+        [500000.0, 30.0, 0.0, 4000000.0, 0.0, 30.0],
+        [500000.0, -30.0, 0.0, 4000000.0, 0.0, -30.0],
+        [500000.0, -30.0, 0.0, 4000000.0, 0.0, 30.0],
+        [500000.0, 26.0, 15.0, 4000000.0, 15.0, -26.0],
+    ];
+
+    /// The pixels of a raster that is not north-up are translated as a north-up one's, and the
+    /// output is placed as `gdal_translate` (3.13.3) places it: read whole, by window, by strips and
+    /// through a VRT.
+    #[test]
+    fn turned_rasters_are_translated_as_north_up_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: String| dir.path().join(name).to_str().unwrap().to_string();
+        let options = [
+            TranslateOptions::default(),
+            TranslateOptions { src_win: Some((3.0, 2.0, 8.0, 6.0)), ..Default::default() },
+            TranslateOptions {
+                src_win: Some((2.5, 1.25, 8.5, 6.5)),
+                out_size: Some((Size::Pixels(9), Size::Pixels(7))),
+                resampling: Some(Resampling::Bilinear),
+                ..Default::default()
+            },
+            TranslateOptions { src_win: Some((-2.0, -3.0, 10.0, 9.0)), ..Default::default() },
+            TranslateOptions { scale: Some(Scale::default()), output_type: Some(DataType::U8), ..Default::default() },
+        ];
+        let upright = ds(20, 15);
+        for (k, gt) in TURNED.into_iter().enumerate() {
+            let mut source = upright.clone();
+            source.set_geo_transform(gt);
+            let tif = at(format!("{k}.tif"));
+            crate::write_raster_dataset(&source, &tif, &Default::default()).unwrap();
+            let vrt = at(format!("{k}.vrt"));
+            let rect = "xOff=\"0\" yOff=\"0\" xSize=\"20\" ySize=\"15\"";
+            let bands: String = (1..=source.raster.bands)
+                .map(|b| {
+                    format!(
+                        "<VRTRasterBand dataType=\"{}\" band=\"{b}\"><SimpleSource><SourceFilename relativeToVRT=\"0\">{tif}\
+                         </SourceFilename><SourceBand>{b}</SourceBand><SrcRect {rect}/><DstRect {rect}/></SimpleSource></VRTRasterBand>",
+                        source.data_type_name()
+                    )
+                })
+                .collect();
+            let terms = gt.map(|v| v.to_string()).join(", ");
+            std::fs::write(
+                &vrt,
+                format!("<VRTDataset rasterXSize=\"20\" rasterYSize=\"15\"><GeoTransform>{terms}</GeoTransform>{bands}</VRTDataset>"),
+            )
+            .unwrap();
+            for (i, o) in options.iter().enumerate() {
+                let expected = translate(&upright, o).unwrap();
+                let (cols, rows) = (expected.raster.cols as f64, expected.raster.rows as f64);
+                let (x, y, w, h) = o.src_win.unwrap_or((0.0, 0.0, 20.0, 15.0));
+                let placed = [
+                    gt[0] + x * gt[1] + y * gt[2],
+                    gt[1] * w / cols,
+                    gt[2] * h / rows,
+                    gt[3] + x * gt[4] + y * gt[5],
+                    gt[4] * w / cols,
+                    gt[5] * h / rows,
+                ];
+                let check = |out: &RasterDataset, how: &str| {
+                    assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{how}, grid {k}, options {i}");
+                    let near = out.geo_transform().iter().zip(placed).all(|(a, b)| (a - b).abs() < 1e-8);
+                    assert!(near, "{how}, grid {k}, options {i}: {:?} is not {placed:?}", out.geo_transform());
+                };
+                check(&translate(&source, o).unwrap(), "in memory");
+                for path in [&tif, &vrt] {
+                    let mut src = LazyRaster::open(path).unwrap();
+                    check(&translate_lazy(&mut src, o, OverviewSelection::Auto).unwrap(), path);
+                    let out = at(format!("out-{k}-{i}.tif"));
+                    write_lazy(&mut src, o, OverviewSelection::Auto, &out, &Default::default(), Some(2)).unwrap();
+                    check(&crate::open_raster(&out).unwrap(), "by strips");
+                }
+            }
+        }
+    }
+
+    /// As `gdal_translate` (3.13.3): a mirrored raster takes a negative horizontal resolution and a
+    /// window from its own top left corner; a rotated one takes neither.
+    #[test]
+    fn windows_and_resolutions_follow_the_axes_of_turned_rasters() {
+        let turned = |gt| {
+            let mut source = ds(20, 15);
+            source.set_geo_transform(gt);
+            source
+        };
+        let [south_up, mirrored, _, rotated] = TURNED.map(turned);
+        let tr = |x| TranslateOptions { resolution: Some((x, 60.0)), ..Default::default() };
+        let half = translate(&mirrored, &tr(-60.0)).unwrap();
+        assert_eq!((half.raster.cols, half.raster.rows), (10, 8));
+        assert_eq!(half.geo_transform(), [500000.0, -60.0, 0.0, 4000000.0, 0.0, -60.0]);
+        let error = translate(&mirrored, &tr(60.0)).unwrap_err().to_string();
+        assert!(error.contains("sign"), "{error}");
+        let window = |ulx, uly, lrx, lry| TranslateOptions { proj_win: Some((ulx, uly, lrx, lry)), ..Default::default() };
+        let part = translate(&south_up, &window(500060.0, 4000090.0, 500300.0, 4000270.0)).unwrap();
+        assert_eq!((part.raster.cols, part.raster.rows), (8, 6));
+        assert_eq!(part.geo_transform(), [500060.0, 30.0, 0.0, 4000090.0, 0.0, 30.0]);
+        let whole = translate(&ds(20, 15), &TranslateOptions { src_win: Some((2.0, 3.0, 8.0, 6.0)), ..Default::default() }).unwrap();
+        assert_eq!(part.raster.data.to_f64_vec(), whole.raster.data.to_f64_vec());
+        assert!(translate(&south_up, &window(500060.0, 4000270.0, 500300.0, 4000090.0)).is_err());
+        // From east to west on a mirrored raster; in the other order GDAL's window has a negative width.
+        let part = translate(&mirrored, &window(499940.0, 3999910.0, 499700.0, 3999730.0)).unwrap();
+        assert_eq!(part.geo_transform(), [499940.0, -30.0, 0.0, 3999910.0, 0.0, -30.0]);
+        assert_eq!(part.raster.data.to_f64_vec(), whole.raster.data.to_f64_vec());
+        assert!(translate(&mirrored, &window(499700.0, 3999910.0, 499940.0, 3999730.0)).is_err());
+        for o in [tr(60.0), window(500060.0, 4000090.0, 500300.0, 4000000.0)] {
+            let error = translate(&rotated, &o).unwrap_err().to_string();
+            assert!(error.contains("rotated"), "{error}");
+        }
+    }
+
+    /// A window in another CRS is a box on the ground: the same pixels are read whichever way the
+    /// raster's axes run. GDAL 3.13.3 refuses them all but the north-up raster's.
+    #[test]
+    fn windows_in_another_crs_follow_the_axes_of_turned_rasters() {
+        let (x, y, side) = (500000.0, 4000000.0, 1000.0);
+        let (utm, geographic) = (SpatialRef::from_epsg(32610).unwrap(), SpatialRef::from_epsg(4326).unwrap());
+        let ground = (x + 4300.0, y + 3300.0, x + 9700.0, y + 8700.0);
+        let (west, south, east, north) = crate::ops::transform_bounds(&Transformer::new(&utm, &geographic).unwrap(), ground, 21).unwrap();
+        let (cols, rows) = (20.0, 15.0);
+        for resampling in [Resampling::Nearest, Resampling::Bilinear] {
+            let o = TranslateOptions {
+                proj_win: Some((west, north, east, south)),
+                proj_win_srs: Some(geographic.clone()),
+                resampling: Some(resampling),
+                ..Default::default()
+            };
+            for gt in [
+                [x, side, 0.0, y + rows * side, 0.0, -side],
+                [x, side, 0.0, y, 0.0, side],
+                [x + cols * side, -side, 0.0, y + rows * side, 0.0, -side],
+                [x + cols * side, -side, 0.0, y, 0.0, side],
+            ] {
+                let mut source = ds(20, 15);
+                source.raster.crs = crate::raster::CrsInfo::from_epsg(32610);
+                source.set_geo_transform(gt);
+                let out = translate(&source, &o).unwrap();
+                let e = crate::raster::Extent::from_geo_transform(&out.geo_transform(), out.raster.cols, out.raster.rows);
+                let covers = e.x_min <= ground.0 && e.y_min <= ground.1 && e.x_max >= ground.2 && e.y_max >= ground.3;
+                let close =
+                    e.x_min > ground.0 - side && e.y_min > ground.1 - side && e.x_max < ground.2 + side && e.y_max < ground.3 + side;
+                assert!(covers && close, "{resampling:?} {gt:?}: {:?}", (e.x_min, e.y_min, e.x_max, e.y_max));
+            }
         }
     }
 

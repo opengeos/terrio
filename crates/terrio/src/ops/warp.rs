@@ -2406,7 +2406,7 @@ fn warp_data_masked(
     if let Some(c) = cancel {
         c.check()?;
     }
-    let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
+    let mut ds = super::build_affine_raster_data(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.band_nodata = p.dst_nodata_all.clone();
     inherit_metadata(&mut ds, &p.datasets(), &p.alpha, o, initial.is_none());
     Ok(ds)
@@ -3036,7 +3036,7 @@ fn warp_reader_selected(
         c.check()?;
     }
     t.check_policy()?;
-    let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
+    let mut ds = super::build_affine_raster_data(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.complex = header.complex && p.alpha.src_alpha.is_none() && p.alpha.dst_alpha.is_none();
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.
@@ -3199,26 +3199,6 @@ fn warp_paths_with_alpha_bits(paths: &[String], o: &WarpOptions, dst_alpha_bits:
     warp_sources_with_alpha_bits(&mut readers, &o, dst_alpha_bits)
 }
 
-/// The warped raster of `grid`, holding `out`, whatever its geotransform.
-fn output_dataset(grid: Grid, out: RasterData, bands: usize, nodata: Option<f64>, srs: &SpatialRef) -> Result<RasterDataset> {
-    let (stored, gt) = stored_grid(grid);
-    let mut ds = super::build_raster_data(stored, out, bands, nodata, srs)?;
-    if let Some(gt) = gt {
-        ds.set_geo_transform(gt);
-    }
-    Ok(ds)
-}
-
-/// `grid` with a north-up geotransform, as rasters are built, and its own geotransform when it
-/// is not north-up (a rotated [`WarpOptions::dst_transform`]), to set on the output after.
-fn stored_grid(grid: Grid) -> (Grid, Option<[f64; 6]>) {
-    if crate::is_north_up(&grid.geo_transform) {
-        (grid, None)
-    } else {
-        (Grid { geo_transform: [0.0, 1.0, 0.0, grid.height as f64, 0.0, -1.0], ..grid }, Some(grid.geo_transform))
-    }
-}
-
 /// Warps rasters as [`warp`] does and writes the output to `path`. A single source without a
 /// cutline is read a chunk at a time (the source window each chunk of the output needs), and a
 /// GeoTIFF output written as its rows are done: neither is held whole. Otherwise (and when
@@ -3320,7 +3300,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let unified = o.unified_src_nodata.unwrap_or(matches!(o.src_nodata, Nodata::Values(_))) && bands > 1;
     let fill_data = p.fill_data();
     let fill_out = p.fill_out();
-    let (stored, gt) = stored_grid(grid);
+    let (stored, gt) = super::stored_grid(grid);
     let mut header = super::raster_header(stored, out_type, out_bands, p.dst_nodata, &p.dst_srs)?;
     header.band_nodata = p.dst_nodata_all.clone();
     inherit_metadata(&mut header, &p.datasets(), &p.alpha, o, true);

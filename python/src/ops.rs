@@ -1565,7 +1565,8 @@ pub(crate) fn finish_raster_from(
 ///     projwin_srs: The CRS of `projwin`.
 ///     outsize: The output size `(width, height)`, each in pixels or a percentage such as
 ///         `"50%"`; 0 keeps the aspect ratio.
-///     tr: The output resolution `(xres, yres)`.
+///     tr: The output resolution `(xres, yres)`: `xres` is negative for a raster mirrored east to
+///         west. Not for a rotated raster, as `projwin`.
 ///     resampling: The resampling when resizing: `"near"`, `"bilinear"`, `"cubic"`,
 ///         `"cubicspline"`, `"lanczos"`, `"average"`, `"rms"` or `"mode"`.
 ///     scale: Rescale values: `True` (each band's range to the output type's),
