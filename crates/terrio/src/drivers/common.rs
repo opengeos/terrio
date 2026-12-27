@@ -127,11 +127,13 @@ pub(crate) fn encode(r: &Raster, l: &Layout) -> Vec<u8> {
                             // A row's samples are next to each other in the file: copied as a run.
                             let src = &v[(b * r.rows + row) * r.cols..][..r.cols];
                             let start = l.offset + l.interleave.index(b, file_row, 0, r.cols, r.rows, r.bands) * size;
-                            let dst = out[start..start + r.cols * size].chunks_exact_mut(size);
+                            // Arrays of the type's size, not slices of `size` bytes: the compiler then
+                            // vectorizes the copy whether or not it works out `size`.
+                            let (dst, _) = out[start..start + r.cols * size].as_chunks_mut::<{ size_of::<$t>() }>();
                             if l.little_endian {
-                                dst.zip(src).for_each(|(d, x)| d.copy_from_slice(&x.to_le_bytes()));
+                                dst.iter_mut().zip(src).for_each(|(d, x)| *d = x.to_le_bytes());
                             } else {
-                                dst.zip(src).for_each(|(d, x)| d.copy_from_slice(&x.to_be_bytes()));
+                                dst.iter_mut().zip(src).for_each(|(d, x)| *d = x.to_be_bytes());
                             }
                             continue;
                         }
