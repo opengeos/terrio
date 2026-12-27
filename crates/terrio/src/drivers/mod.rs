@@ -788,7 +788,7 @@ pub(crate) fn write(
                 "DIMENSION_NAMES",
             ]);
             co.warn_unknown(driver.name());
-            zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)
+            zarr::write_with_integer_nodata(r, nodata, integer_nodata, p, compression, &options.creation_options, &options.band_metadata)
         }
         #[cfg(feature = "netcdf-hdf5")]
         RasterDriver::NetCDF => {

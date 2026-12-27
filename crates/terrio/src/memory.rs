@@ -1090,9 +1090,10 @@ pub(crate) mod codec {
     fn write_zarr(ds: &RasterDataset, options: &RasterWriteOptions, name: &str) -> Result<Vec<u8>> {
         let mount = crate::memfs::Mount::new(std::iter::empty())?;
         let dir = mount.join(&format!("{name}.zarr"))?;
-        crate::drivers::zarr::write_with(
+        crate::drivers::zarr::write_with_integer_nodata(
             &ds.raster,
             ds.nodata(),
+            ds.integer_nodata(),
             &dir,
             options.compression.as_deref(),
             &options.creation_options,

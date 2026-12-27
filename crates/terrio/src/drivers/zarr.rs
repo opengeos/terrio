@@ -362,6 +362,7 @@ struct Array {
     data_type: DataType,
     pipeline: Pipeline,
     fill: Option<f64>,
+    integer_fill: Option<i128>,
     /// Chunk key prefix and separator: `("", ".")` for v2, `("c/", "/")` for v3.
     key_prefix: String,
     separator: String,
@@ -520,9 +521,64 @@ impl Array {
 
     /// The fill value as one little-endian element.
     fn fill_bytes(&self) -> Vec<u8> {
-        let mut one = Vec::new();
-        super::gtiff_write::encode_sample_le(self.data_type, self.fill.unwrap_or(0.0), &mut one);
-        one
+        encode_fill_le(self.data_type, self.fill, self.integer_fill)
+    }
+}
+
+fn encode_fill_le(data_type: DataType, fill: Option<f64>, integer_fill: Option<i128>) -> Vec<u8> {
+    if let Some(exact) = crate::dataset::exact_nodata(integer_fill, fill) {
+        match data_type {
+            DataType::I64 => {
+                if let Ok(v) = i64::try_from(exact) {
+                    return v.to_le_bytes().to_vec();
+                }
+            }
+            DataType::U64 => {
+                if let Ok(v) = u64::try_from(exact) {
+                    return v.to_le_bytes().to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut one = Vec::new();
+    super::gtiff_write::encode_sample_le(data_type, fill.unwrap_or(0.0), &mut one);
+    one
+}
+
+fn parse_fill_for(v: &Value, data_type: DataType) -> (Option<f64>, Option<i128>) {
+    match data_type {
+        DataType::I64 => match v {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return (Some(i as f64), Some(i128::from(i)));
+                }
+                (n.as_f64(), None)
+            }
+            Value::String(s) => {
+                if let Ok(i) = s.trim().parse::<i64>() {
+                    return (Some(i as f64), Some(i128::from(i)));
+                }
+                (parse_fill(v), None)
+            }
+            _ => (parse_fill(v), None),
+        },
+        DataType::U64 => match v {
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    return (Some(u as f64), Some(i128::from(u)));
+                }
+                (n.as_f64(), None)
+            }
+            Value::String(s) => {
+                if let Ok(u) = s.trim().parse::<u64>() {
+                    return (Some(u as f64), Some(i128::from(u)));
+                }
+                (parse_fill(v), None)
+            }
+            _ => (parse_fill(v), None),
+        },
+        _ => (parse_fill(v), None),
     }
 }
 
@@ -656,13 +712,15 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
         if !matches!(separator, "." | "/") {
             return Err(bad(format!("Zarr dimension_separator '{separator}' is not supported")));
         }
+        let (fill, integer_fill) = parse_fill_for(&m["fill_value"], data_type);
         return Ok(Some(Array {
             node: node.clone(),
             shape,
             chunks: usizes(&m["chunks"]),
             data_type,
             pipeline: Pipeline { order, fortran, little_endian, codecs, shard: None, stored, steps: Vec::new() },
-            fill: parse_fill(&m["fill_value"]),
+            fill,
+            integer_fill,
             key_prefix: String::new(),
             separator: separator.to_string(),
             dims,
@@ -709,13 +767,15 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
     let key_prefix = if encoding["name"].as_str() == Some("v2") { String::new() } else { format!("c{separator}") };
     let dims =
         m["dimension_names"].as_array().map(|a| a.iter().map(|d| d.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default();
+    let (fill, integer_fill) = parse_fill_for(&m["fill_value"], data_type);
     Ok(Some(Array {
         node: node.clone(),
         shape,
         chunks: usizes(&m["chunk_grid"]["configuration"]["chunk_shape"]),
         data_type,
         pipeline,
-        fill: parse_fill(&m["fill_value"]),
+        fill,
+        integer_fill,
         key_prefix,
         separator,
         dims,
@@ -3501,6 +3561,14 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels.get(overview.checked_add(1)?)?.gt
     }
 
+    fn band_integer_nodata(&self, _band: usize, overview: Option<usize>) -> Option<i128> {
+        let level = overview.map_or(0, |i| i + 1);
+        let array = &self.levels.get(level)?.array;
+        matches!(array.data_type, DataType::I64 | DataType::U64)
+            .then(|| crate::dataset::exact_nodata(array.integer_fill, array.fill))
+            .flatten()
+    }
+
     /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
     /// one), opened by its name, is still written from the whole read (as it was), which lists none
     /// of them, so it reports `false`; its windows read only the chunks they cover all the same,
@@ -3759,6 +3827,11 @@ fn open_node_with<const ENGINE: bool>(node: &Node, at: &[usize], list_subdataset
         data: RasterData::new_filled(array.data_type, 0, 0.0),
     };
     let mut header = RasterDataset::with_driver(raster, RasterDriver::Zarr, array.fill.is_some());
+    if matches!(array.data_type, DataType::I64 | DataType::U64)
+        && let Some(exact) = crate::dataset::exact_nodata(array.integer_fill, array.fill)
+    {
+        header.set_integer_nodata(Some(exact));
+    }
     header.geotransform_present = Some(has_gt);
     // The first band read among those of the whole array, whose colors are listed.
     let first = fixed.iter().fold(0usize, |n, &(d, at)| n.saturating_mul(array.shape[d]).saturating_add(at)).saturating_mul(bands);
@@ -4656,6 +4729,25 @@ fn fill_json(v: Option<f64>) -> Value {
     }
 }
 
+fn fill_json_exact(v: Option<f64>, integer: Option<i128>, data_type: DataType) -> Value {
+    if let Some(exact) = crate::dataset::exact_nodata(integer, v) {
+        match data_type {
+            DataType::I64 => {
+                if let Ok(i) = i64::try_from(exact) {
+                    return json!(i);
+                }
+            }
+            DataType::U64 => {
+                if let Ok(u) = u64::try_from(exact) {
+                    return json!(u);
+                }
+            }
+            _ => {}
+        }
+    }
+    fill_json(v)
+}
+
 /// An array to write.
 struct NewArray<'a> {
     shape: &'a [usize],
@@ -4758,24 +4850,31 @@ fn chunks_in_flight(peak_bytes: usize, block_bytes: usize, usable: Option<u64>) 
 
 /// Writes the chunks of `a` (the whole array, or a block of it that starts at the chunk `origin` of
 /// the grid of the array it belongs to, and ends on a chunk boundary or at the array's edge).
+#[allow(dead_code)]
 fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, version: Version, origin: &[usize]) -> Result<()> {
+    write_chunks_with_fill(dir, a, None, compressor, version, origin)
+}
+
+fn write_chunks_with_fill(
+    dir: &Destination,
+    a: &NewArray,
+    integer_fill: Option<i128>,
+    compressor: &Compressor,
+    version: Version,
+    origin: &[usize],
+) -> Result<()> {
     let (codec, _, blosc) = compressor;
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
     // The fill value readers give a chunk that is not written: the nodata value, or in v3 (where
     // one is always given) NaN for floats and 0 for integers; v2 without nodata has none.
-    let fill_value = match (a.fill, version) {
-        (Some(f), _) => Some(f),
-        (None, Version::V3) => Some(v3_fill(a)),
-        (None, Version::V2) => None,
+    let (fill_value, fill_integer) = match (a.fill, version) {
+        (Some(f), _) => (Some(f), integer_fill),
+        (None, Version::V3) => (Some(v3_fill(a)), None),
+        (None, Version::V2) => (None, None),
     };
-    let mut fill = vec![0u8; size];
-    if let Some(f) = fill_value {
-        let mut one = Vec::new();
-        super::gtiff_write::encode_sample_le(a.data_type, f, &mut one);
-        fill = one;
-    }
+    let fill = if fill_value.is_some() { encode_fill_le(a.data_type, fill_value, fill_integer) } else { vec![0u8; size] };
     // A raster's chunk that holds only the fill value is not written (as terrazarr leaves it out);
     // a scalar's one chunk is always written.
     let skips_fill = fill_value.is_some() && nd > 0 && matches!(a.data, Samples::Typed(_));
@@ -4825,11 +4924,7 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
             // and 0 for integers.
             let empty = match a.fill {
                 Some(_) => fill.clone(),
-                None => {
-                    let mut one = Vec::new();
-                    super::gtiff_write::encode_sample_le(a.data_type, v3_fill(a), &mut one);
-                    one
-                }
+                None => encode_fill_le(a.data_type, Some(v3_fill(a)), None),
             };
             let encode = |idx: &[usize]| -> Result<Option<Vec<u8>>> {
                 let chunk = build_chunk(idx)?;
@@ -4905,12 +5000,22 @@ fn v3_fill(a: &NewArray) -> f64 {
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
 fn write_array(dir: &Destination, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
+    write_array_with_fill(dir, a, None, compressor, version)
+}
+
+fn write_array_with_fill(
+    dir: &Destination,
+    a: &NewArray,
+    integer_fill: Option<i128>,
+    compressor: &Compressor,
+    version: Version,
+) -> Result<Vec<(String, Value)>> {
     debug_assert!(a.shard.is_none() || version == Version::V3, "Zarr v2 has no shards");
     dir.create_dir()?;
     let (_, compressor_meta, blosc) = compressor;
     let size = a.data_type.size_bytes();
     if !matches!(a.data, Samples::Absent) {
-        write_chunks(dir, a, compressor, version, &vec![0; a.shape.len()])?;
+        write_chunks_with_fill(dir, a, integer_fill, compressor, version, &vec![0; a.shape.len()])?;
     }
     let docs = match version {
         Version::V2 => {
@@ -4918,7 +5023,7 @@ fn write_array(dir: &Destination, a: &NewArray, compressor: &Compressor, version
                 "chunks": a.chunks,
                 "compressor": compressor_meta,
                 "dtype": dtype_v2(a.data_type),
-                "fill_value": fill_json(a.fill),
+                "fill_value": fill_json_exact(a.fill, integer_fill, a.data_type),
                 "filters": null,
                 "order": "C",
                 "shape": a.shape,
@@ -4950,7 +5055,7 @@ fn write_array(dir: &Destination, a: &NewArray, compressor: &Compressor, version
                 })];
                 chunk_shape = shard;
             }
-            let fill = fill_json(Some(v3_fill(a)));
+            let fill = fill_json_exact(Some(v3_fill(a)), a.fill.and(integer_fill), a.data_type);
             let meta = json!({
                 "zarr_format": 3,
                 "node_type": "array",
@@ -5255,6 +5360,7 @@ fn write_level(
     name: &str,
     r: &Raster,
     nodata: Option<f64>,
+    integer_nodata: Option<i128>,
     compressor: &Compressor,
     block: Option<&[usize]>,
     shard: Option<&[usize]>,
@@ -5309,7 +5415,7 @@ fn write_level(
     let data = if stream { Samples::Absent } else { Samples::Typed(&r.data) };
     let array =
         NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data, fill: nodata, dims, attrs, shard: shard.as_deref() };
-    for (file, doc) in write_array(&dir.join(name)?, &array, compressor, version)? {
+    for (file, doc) in write_array_with_fill(&dir.join(name)?, &array, integer_nodata, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
 
@@ -5549,6 +5655,7 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
 /// the chunks); `GEOREFERENCING_CONVENTION` (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's
 /// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT`, `MULTISCALES_LEVEL_NAMES` and
 /// `DIMENSION_NAMES` (see [`DimensionNames`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,
@@ -5557,8 +5664,20 @@ pub(crate) fn write_with(
     co: &[(String, String)],
     band_metadata: &[crate::BandMetadata],
 ) -> Result<()> {
+    write_with_integer_nodata(r, nodata, None, path, compression, co, band_metadata)
+}
+
+pub(crate) fn write_with_integer_nodata(
+    r: &Raster,
+    nodata: Option<f64>,
+    integer_nodata: Option<i128>,
+    path: &Path,
+    compression: Option<&str>,
+    co: &[(String, String)],
+    band_metadata: &[crate::BandMetadata],
+) -> Result<()> {
     let place = Destination::new(path);
-    write_store(r, nodata, &place, compression, co, band_metadata).inspect_err(|_| {
+    write_store(r, nodata, integer_nodata, &place, compression, co, band_metadata).inspect_err(|_| {
         if place.sent_any() {
             place.warn_of_objects_left();
         }
@@ -5569,6 +5688,7 @@ pub(crate) fn write_with(
 fn write_store(
     r: &Raster,
     nodata: Option<f64>,
+    integer_nodata: Option<i128>,
     path: &Destination,
     compression: Option<&str>,
     co: &[(String, String)],
@@ -5687,6 +5807,7 @@ fn write_store(
                 &name,
                 r,
                 nodata,
+                integer_nodata,
                 &compressor,
                 block,
                 shard,
@@ -5699,9 +5820,23 @@ fn write_store(
                 &format!("{group}/"),
             )?;
         }
-        None => {
-            write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, &names, stream, &mut meta, "")?
-        }
+        None => write_level(
+            path,
+            &name,
+            r,
+            nodata,
+            integer_nodata,
+            &compressor,
+            block,
+            shard,
+            band_metadata,
+            version,
+            conv,
+            &names,
+            stream,
+            &mut meta,
+            "",
+        )?,
     }
     for ((_, l, _), group) in levels.iter().zip(overviews) {
         let dir = path.join(group)?;
@@ -5711,6 +5846,7 @@ fn write_store(
             &name,
             l,
             nodata,
+            integer_nodata,
             &compressor,
             block,
             shard,
@@ -5799,6 +5935,7 @@ pub struct ZarrWriter {
     chunks: Vec<usize>,
     data_type: DataType,
     fill: Option<f64>,
+    integer_fill: Option<i128>,
     /// The shape of the array's shards (`SHARD_SIZE`, Zarr v3; `None`: none), a multiple of `chunks`.
     shard: Option<Vec<usize>>,
     /// The overviews, largest first, which [`ZarrWriter::finish`] writes.
@@ -5971,6 +6108,7 @@ impl ZarrWriter {
             chunks,
             data_type: header.raster.data_type,
             fill: header.nodata(),
+            integer_fill: crate::dataset::exact_nodata(header.integer_nodata(), header.nodata()),
             shard,
             levels,
             removed: std::sync::RwLock::new(false),
@@ -6056,11 +6194,13 @@ impl ZarrWriter {
         {
             return Err(unsupported("it holds booleans"));
         }
-        // A 64-bit integer fill value that an `f64` rounds would make a chunk of the rounded value read as the fill.
+        // A 64-bit integer fill value that is not representable as that 64-bit integer type (e.g.
+        // out-of-range or float) would be rounded before chunk fill comparison.
         if matches!(array.data_type, DataType::U64 | DataType::I64)
             && let Some(fill) =
                 document(".zarray").map(|m| m["fill_value"].clone()).or_else(|| document("zarr.json").map(|m| m["fill_value"].clone()))
             && let Value::Number(n) = fill
+            && array.integer_fill.is_none()
             && let Some(f) = array.fill
             && n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)) != Some(f as i128)
         {
@@ -6228,6 +6368,7 @@ impl ZarrWriter {
             chunks,
             data_type: array.data_type,
             fill: array.fill,
+            integer_fill: array.integer_fill,
             shard,
             levels: Vec::new(),
             removed: std::sync::RwLock::new(false),
@@ -6337,7 +6478,7 @@ impl ZarrWriter {
             attrs: Value::Null,
             shard: self.shard.as_deref(),
         };
-        write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
+        write_chunks_with_fill(&self.array_dir, &block, self.integer_fill, &self.compressor, self.version, &origin)
     }
 
     /// Writes the overviews of `OVERVIEW_LEVELS`, once every block is written: each from the level above it, read
@@ -6469,7 +6610,7 @@ impl ZarrWriter {
                     attrs: Value::Null,
                     shard: level.shard.as_deref(),
                 };
-                write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
+                write_chunks_with_fill(&level.array_dir, &array, self.integer_fill, &self.compressor, self.version, &origin)?;
             }
         }
         Ok(())
@@ -11569,5 +11710,218 @@ mod tests {
             let colon_md = crate::multidim::open(&whole_sel).unwrap();
             assert!(colon_md.array("/cube").is_ok());
         }
+    }
+
+    #[test]
+    fn exact_64bit_integer_fill_values_round_trip_v2_and_v3() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            Signed { nodata: i64, adjacent: i64 },
+            Unsigned { nodata: u64, adjacent: u64 },
+        }
+
+        let cases = [
+            Case::Signed { nodata: -9_223_372_036_854_775_806, adjacent: i64::MIN },
+            Case::Signed { nodata: -((1i64 << 53) + 1), adjacent: -(1i64 << 53) },
+            Case::Signed { nodata: (1i64 << 53) + 1, adjacent: 1i64 << 53 },
+            Case::Unsigned { nodata: 18_446_744_073_709_551_614, adjacent: u64::MAX },
+            Case::Unsigned { nodata: u64::MAX, adjacent: u64::MAX - 1 },
+            Case::Unsigned { nodata: (1u64 << 53) + 1, adjacent: 1u64 << 53 },
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        for (idx, case) in cases.into_iter().enumerate() {
+            let (dt, exact_i128, fill_json_expected, data, expected_miss) = match case {
+                Case::Signed { nodata, adjacent } => {
+                    assert_eq!(nodata as f64, adjacent as f64);
+                    (
+                        DataType::I64,
+                        i128::from(nodata),
+                        json!(nodata),
+                        RasterData::I64(vec![nodata, adjacent, nodata, 10]),
+                        RasterData::I64(vec![nodata, adjacent, nodata, nodata]),
+                    )
+                }
+                Case::Unsigned { nodata, adjacent } => {
+                    assert_eq!(nodata as f64, adjacent as f64);
+                    (
+                        DataType::U64,
+                        i128::from(nodata),
+                        json!(nodata),
+                        RasterData::U64(vec![nodata, adjacent, nodata, 10]),
+                        RasterData::U64(vec![nodata, adjacent, nodata, nodata]),
+                    )
+                }
+            };
+            let cfg = crate::raster::RasterConfig { cols: 4, rows: 1, bands: 1, data_type: dt, ..Default::default() };
+            let mut ds = RasterDataset::with_driver(
+                crate::raster::Raster::from_data_native(cfg.clone(), data.clone()).unwrap(),
+                crate::formats::RasterDriver::Zarr,
+                true,
+            );
+            ds.set_integer_nodata(Some(exact_i128));
+
+            for (ver, fmt) in [("v2", "ZARR_V2"), ("v3", "ZARR_V3")] {
+                let v3 = ver == "v3";
+                let opts = crate::RasterWriteOptions {
+                    driver: Some(crate::formats::RasterDriver::Zarr),
+                    creation_options: vec![("FORMAT".into(), fmt.into()), ("BLOCKSIZE".into(), "1,2".into())],
+                    ..Default::default()
+                };
+
+                // 1. write_raster_dataset + skips_fill chunk omission + reopen checks.
+                let ds_path = dir.path().join(format!("ds_{idx}_{ver}.zarr"));
+                crate::write_raster_dataset(&ds, ds_path.to_str().unwrap(), &opts).unwrap();
+                let name = format!("ds_{idx}_{ver}");
+                let meta: Value = serde_json::from_slice(
+                    &std::fs::read(if v3 { ds_path.join(&name).join("zarr.json") } else { ds_path.join(&name).join(".zarray") }).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(meta["fill_value"], fill_json_expected, "{ver} case {idx} fill_value");
+
+                let reopened_ds = crate::open_raster(ds_path.to_str().unwrap()).unwrap();
+                assert_eq!(reopened_ds.integer_nodata(), Some(exact_i128));
+                assert_eq!(reopened_ds.band_integer_nodata(1), Some(exact_i128));
+
+                let mut lazy = crate::open_raster_lazy(ds_path.to_str().unwrap()).unwrap();
+                assert_eq!(lazy.band_integer_nodata(1, None), Some(exact_i128));
+                assert_eq!(lazy.read_band_mask(1, crate::Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+                let ropts = crate::ResampledReadOptions { size: (4, 1), ..Default::default() };
+                assert_eq!(lazy.read_resampled_masks(&ropts).unwrap(), [0, 255, 0, 255]);
+                let fvals = lazy.read_window_f64(crate::Window::full(4, 1), &crate::FloatReadOptions::default()).unwrap();
+                assert!(fvals[0].is_nan() && !fvals[1].is_nan() && fvals[2].is_nan() && fvals[3] == 10.0);
+
+                // 2. LazyRaster::write round trip.
+                let lazy_path = dir.path().join(format!("lazy_{idx}_{ver}.zarr"));
+                lazy.write(lazy_path.to_str().unwrap(), &opts).unwrap();
+                let mut reopened_lazy = crate::open_raster_lazy(lazy_path.to_str().unwrap()).unwrap();
+                assert_eq!(reopened_lazy.band_integer_nodata(1, None), Some(exact_i128));
+                assert_eq!(reopened_lazy.read_band_mask(1, crate::Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+
+                // 3. ZarrWriter::create + write_block (first chunk present, second chunk all-nodata omitted) + missing chunk synthesis.
+                let zw_path = dir.path().join(format!("zw_{idx}_{ver}.zarr"));
+                let zw = ZarrWriter::create(zw_path.to_str().unwrap(), &ds, &opts).unwrap();
+                let block0 = match &data {
+                    RasterData::I64(v) => RasterData::I64(v[..2].to_vec()),
+                    RasterData::U64(v) => RasterData::U64(v[..2].to_vec()),
+                    _ => unreachable!(),
+                };
+                let block1 = match &expected_miss {
+                    RasterData::I64(v) => RasterData::I64(v[2..].to_vec()),
+                    RasterData::U64(v) => RasterData::U64(v[2..].to_vec()),
+                    _ => unreachable!(),
+                };
+                zw.write_block([0, 0, 0], [1, 1, 2], &block0).unwrap();
+                zw.write_block([0, 0, 2], [1, 1, 2], &block1).unwrap();
+                zw.finish().unwrap();
+                let omitted_chunk =
+                    if v3 { zw_path.join(format!("zw_{idx}_{ver}/c/0/1")) } else { zw_path.join(format!("zw_{idx}_{ver}/0.1")) };
+                assert!(!omitted_chunk.exists(), "{ver} case {idx}: all-nodata chunk should be omitted");
+                let miss_ds = crate::open_raster(zw_path.to_str().unwrap()).unwrap();
+                match (&miss_ds.raster.data, &expected_miss) {
+                    (RasterData::I64(a), RasterData::I64(b)) => assert_eq!(a, b),
+                    (RasterData::U64(a), RasterData::U64(b)) => assert_eq!(a, b),
+                    _ => panic!("unexpected data type"),
+                }
+
+                // Adjacent-valid chunk must NOT be omitted by skips_fill!
+                let adj_path = dir.path().join(format!("adj_{idx}_{ver}.zarr"));
+                let adj_data = match case {
+                    Case::Signed { adjacent, .. } => RasterData::I64(vec![adjacent, adjacent, adjacent, adjacent]),
+                    Case::Unsigned { adjacent, .. } => RasterData::U64(vec![adjacent, adjacent, adjacent, adjacent]),
+                };
+                let mut adj_ds = RasterDataset::with_driver(
+                    crate::raster::Raster::from_data_native(cfg.clone(), adj_data).unwrap(),
+                    crate::formats::RasterDriver::Zarr,
+                    true,
+                );
+                adj_ds.set_integer_nodata(Some(exact_i128));
+                crate::write_raster_dataset(&adj_ds, adj_path.to_str().unwrap(), &opts).unwrap();
+                let adj_chunk =
+                    if v3 { adj_path.join(format!("adj_{idx}_{ver}/c/0/0")) } else { adj_path.join(format!("adj_{idx}_{ver}/0.0")) };
+                assert!(adj_chunk.exists(), "{ver} case {idx}: adjacent-valid chunk must be written");
+                let mut adj_lazy = crate::open_raster_lazy(adj_path.to_str().unwrap()).unwrap();
+                assert_eq!(adj_lazy.read_band_mask(1, crate::Window::full(4, 1), None).unwrap(), [255, 255, 255, 255]);
+
+                // 4. ZarrWriter::open & ZarrWriter::append on 2-band store with exact 64-bit integer fill.
+                let cfg_2b = crate::raster::RasterConfig { cols: 2, rows: 1, bands: 2, data_type: dt, ..Default::default() };
+                let data_2b = match case {
+                    Case::Signed { nodata, adjacent } => RasterData::I64(vec![nodata, adjacent, adjacent, nodata]),
+                    Case::Unsigned { nodata, adjacent } => RasterData::U64(vec![nodata, adjacent, adjacent, nodata]),
+                };
+                let mut ds_2b = RasterDataset::with_driver(
+                    crate::raster::Raster::from_data_native(cfg_2b, data_2b).unwrap(),
+                    crate::formats::RasterDriver::Zarr,
+                    true,
+                );
+                ds_2b.set_integer_nodata(Some(exact_i128));
+                let append_path = dir.path().join(format!("append_{idx}_{ver}.zarr"));
+                let opts_2b = crate::RasterWriteOptions {
+                    driver: Some(crate::formats::RasterDriver::Zarr),
+                    creation_options: vec![("FORMAT".into(), fmt.into()), ("BLOCKSIZE".into(), "1,1,2".into())],
+                    ..Default::default()
+                };
+                crate::write_raster_dataset(&ds_2b, append_path.to_str().unwrap(), &opts_2b).unwrap();
+                let zw_open = ZarrWriter::open(append_path.to_str().unwrap()).unwrap();
+                assert_eq!(zw_open.integer_fill, Some(exact_i128));
+                drop(zw_open);
+                let zw_app = ZarrWriter::append(append_path.to_str().unwrap(), 1).unwrap();
+                let b3_data = match case {
+                    Case::Signed { nodata, adjacent } => RasterData::I64(vec![nodata, adjacent]),
+                    Case::Unsigned { nodata, adjacent } => RasterData::U64(vec![nodata, adjacent]),
+                };
+                zw_app.write_block([2, 0, 0], [1, 1, 2], &b3_data).unwrap();
+                zw_app.finish().unwrap();
+                let mut reopened_3b = crate::open_raster_lazy(append_path.to_str().unwrap()).unwrap();
+                assert_eq!(reopened_3b.read_band_mask(3, crate::Window::full(2, 1), None).unwrap(), [0, 255]);
+
+                // 5. memory::write_raster_bytes round trip.
+                let zipped = crate::memory::write_raster_bytes(&ds, "mem.zarr", &opts).unwrap();
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zipped)).unwrap();
+                let mut files = Vec::with_capacity(zip.len());
+                for i in 0..zip.len() {
+                    let mut entry = zip.by_index(i).unwrap();
+                    let name = entry.name().unwrap().to_string();
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                    files.push((name, bytes));
+                }
+                let mem_meta_key = if v3 { "mem.zarr/mem/zarr.json" } else { "mem.zarr/mem/.zarray" };
+                let (_, mem_meta_bytes) = files.iter().find(|(n, _)| n == mem_meta_key).unwrap();
+                let mem_meta: Value = serde_json::from_slice(mem_meta_bytes).unwrap();
+                assert_eq!(mem_meta["fill_value"], fill_json_expected, "{ver} case {idx} memory fill_value");
+                let mem_ds = crate::memory::open_zarr_store(files).unwrap();
+                assert_eq!(mem_ds.integer_nodata(), Some(exact_i128));
+                let mut mem_lazy = crate::LazyRaster::from(mem_ds);
+                assert_eq!(mem_lazy.read_band_mask(1, crate::Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+            }
+
+            // 6. Zarr v3 sharded missing inner chunk & adjacent inner chunk preservation.
+            let shard_opts = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::Zarr),
+                creation_options: vec![
+                    ("FORMAT".into(), "ZARR_V3".into()),
+                    ("BLOCKSIZE".into(), "1,2".into()),
+                    ("SHARD_SIZE".into(), "1,4".into()),
+                ],
+                ..Default::default()
+            };
+            let shard_path = dir.path().join(format!("shard_{idx}.zarr"));
+            let mut ds_miss = ds.clone();
+            ds_miss.raster.data = expected_miss.clone();
+            crate::write_raster_dataset(&ds_miss, shard_path.to_str().unwrap(), &shard_opts).unwrap();
+            let shard_reopen = crate::open_raster(shard_path.to_str().unwrap()).unwrap();
+            match (&shard_reopen.raster.data, &expected_miss) {
+                (RasterData::I64(a), RasterData::I64(b)) => assert_eq!(a, b),
+                (RasterData::U64(a), RasterData::U64(b)) => assert_eq!(a, b),
+                _ => panic!("unexpected shard data type"),
+            }
+        }
+
+        // 7. String-encoded integer fill_value & out-of-range fallback in parse_fill_for.
+        assert_eq!(parse_fill_for(&json!("-9223372036854775806"), DataType::I64).1, Some(-9_223_372_036_854_775_806));
+        assert_eq!(parse_fill_for(&json!("18446744073709551614"), DataType::U64).1, Some(18_446_744_073_709_551_614));
+        assert_eq!(parse_fill_for(&json!(18_446_744_073_709_551_614_u64), DataType::I64).1, None);
+        assert_eq!(parse_fill_for(&json!(-1_i64), DataType::U64).1, None);
     }
 }
