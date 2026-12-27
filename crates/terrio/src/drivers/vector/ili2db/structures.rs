@@ -5,11 +5,13 @@
 //! column, and an attribute that has it as its type (alone, or in a `BAG` or a `LIST`) is no column of the class: the table of
 //! the structure gets a column that refers to the table of the class. The cardinality changes nothing.
 
+use std::collections::{BTreeSet, HashMap};
+
 use super::associations::Key;
 use super::inheritance::Plan;
-use super::{Result, names};
+use super::{Result, names, unsupported};
 use crate::Error;
-use crate::drivers::vector::ili::{Attribute, Class, Model, Topic, Type};
+use crate::drivers::vector::ili::{Attribute, Catalog, Class, Model, Scope, Topic, Type};
 
 /// The longest table, and the longest column, in the name of the column that refers to a class.
 const MAX_TABLE: usize = 22;
@@ -55,10 +57,72 @@ pub(super) fn outside_of(model: &Model, topic: &Topic, attribute: &Attribute) ->
     model.classes.iter().position(|c| c.is_structure && c.name == local)
 }
 
+/// The structure outside a topic, of another model, that an attribute has as its type: the model and its place among the
+/// classes of that model. A class of the topic or of the model with the same name hides it.
+pub(super) fn foreign(catalog: &Catalog, at: Scope<'_>, attribute: &Attribute) -> Option<(String, usize)> {
+    let found = catalog.model_structure(at, named(attribute)?)?;
+    if found.model.name == at.model.name {
+        return None;
+    }
+    Some((found.model.name.clone(), found.model.classes.iter().position(|c| c.name == found.class.name)?))
+}
+
+/// The structures outside a topic of the models the main ones import, that the attributes of the main models use, alone or
+/// through each other: (model, place among its classes), in the order of the catalog.
+/// Refuses a structure of an imported model that uses a structure of a third model, and a structure of a main model used by
+/// another main model, regardless of file or header order.
+pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSet<(usize, usize)>> {
+    let mut used = BTreeSet::new();
+    let mut work: Vec<(usize, Option<&Topic>, &Class)> = Vec::new();
+    for &m in mains {
+        let model = &catalog.models[m];
+        work.extend(model.classes.iter().map(|c| (m, None, c)));
+        work.extend(model.topics.iter().flat_map(|t| t.classes.iter().map(move |c| (m, Some(t), c))));
+    }
+    while let Some((m, topic, class)) = work.pop() {
+        let at = Scope { model: &catalog.models[m], topic };
+        for attribute in class.attributes.iter().filter(|a| !a.transient) {
+            let Some(found) = named(attribute).and_then(|n| catalog.model_structure(at, n)) else { continue };
+            // A structure of the main model is no foreign one, but one of an imported model may hold it.
+            if found.model.name == at.model.name && mains.contains(&m) {
+                continue;
+            }
+            let Some(fm) = catalog.models.iter().position(|x| x.name == found.model.name) else { continue };
+            if fm != m {
+                if !mains.contains(&m) {
+                    return Err(unsupported(if mains.contains(&fm) {
+                        "a structure of an imported model that uses a structure of a main model"
+                    } else {
+                        "a structure of another model that uses a structure of a third"
+                    }));
+                }
+                if mains.contains(&fm) {
+                    return Err(unsupported("a structure of a main model used by another main model"));
+                }
+            }
+            let Some(c) = catalog.models[fm].classes.iter().position(|c| c.name == found.class.name) else { continue };
+            if used.insert((fm, c)) {
+                work.push((fm, None, &catalog.models[fm].classes[c]));
+            }
+        }
+    }
+    Ok(used)
+}
+
 /// For each structure table of the topic: the columns that refer to the tables of the classes that use it, in the order the
 /// classes and their attributes are declared. `named` has the table of each class.
-/// The columns of the structures outside a topic go to `outside`, by their place among the classes of the model.
-pub(super) fn keys(model: &Model, topic: &Topic, plan: &Plan, named: &[String], outside: &mut [Vec<Key>]) -> Result<Vec<Vec<Key>>> {
+/// The columns of the structures outside a topic go to `outside`, by their place among the classes of the model; those of a
+/// structure of another model go to `foreign_keys`, by the model and the place.
+pub(super) fn keys(
+    catalog: &Catalog,
+    scope: Scope<'_>,
+    model: &Model,
+    plan: &Plan,
+    named: &[String],
+    outside: &mut [Vec<Key>],
+    foreign_keys: &mut HashMap<(String, usize), Vec<Key>>,
+) -> Result<Vec<Vec<Key>>> {
+    let topic = scope.topic.expect("a topic");
     let n = topic.classes.len();
     let model_name = model.name.as_str();
     let mut keys: Vec<Vec<Key>> = (0..n).map(|_| Vec::new()).collect();
@@ -67,7 +131,9 @@ pub(super) fn keys(model: &Model, topic: &Topic, plan: &Plan, named: &[String], 
         // A transient attribute is no column, and `ili2gpkg` writes no reference for it either.
         for attribute in class.attributes.iter().filter(|a| !a.transient) {
             let local = target(topic, model_name, attribute);
-            let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)) else { continue };
+            let other =
+                if local.is_none() && outside_of(model, topic, attribute).is_none() { foreign(catalog, scope, attribute) } else { None };
+            let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)).or(other.as_ref().map(|f| f.1)) else { continue };
             let structures = if local.is_some() { plan.tables_holding(structure) } else { vec![structure] };
             for k in structures {
                 for j in plan.tables_holding(i) {
@@ -82,7 +148,11 @@ pub(super) fn keys(model: &Model, topic: &Topic, plan: &Plan, named: &[String], 
                         not_null: false,
                         last: true,
                     };
-                    if local.is_some() { keys[k].push(key) } else { outside[k].push(key) }
+                    match &other {
+                        _ if local.is_some() => keys[k].push(key),
+                        Some(f) => foreign_keys.entry(f.clone()).or_default().push(key),
+                        None => outside[k].push(key),
+                    }
                 }
             }
         }

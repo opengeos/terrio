@@ -2559,6 +2559,14 @@ impl Catalog {
         false
     }
 
+    /// The structure outside a topic that `name` stands for in `scope`, in its model or one it imports.
+    pub(crate) fn model_structure<'a>(&'a self, scope: Scope<'a>, name: &str) -> Option<ClassRef<'a>> {
+        match self.lookup(scope, name) {
+            Ok(Defined::Structure(c)) if c.topic.is_none() && c.class.is_structure && imports_model(scope.model, c.model) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Whether the model of `scope` itself, not one it imports, defines `name`.
     pub(crate) fn defines(&self, scope: Scope<'_>, name: &str) -> bool {
         match self.lookup(scope, name) {
