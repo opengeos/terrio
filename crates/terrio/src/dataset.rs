@@ -1638,8 +1638,9 @@ fn check_archive_layers(path: &str, layers: &[Layer]) -> Result<()> {
 
 /// When terrio's own drivers could not open `path`, tries GDAL; if GDAL cannot either, terrio's
 /// error is kept, except for GDAL's resource refusals. Missing local files and invalid arguments
-/// are not retried, nor are network errors, resource-limit refusals or native MIF header
-/// recognition failures or native document-kind/syntax refusals. MIF geometry errors remain eligible for fallback.
+/// are not retried, nor are network errors, resource-limit refusals, native MIF header
+/// recognition failures, native document-kind/syntax refusals, or native Zarr position-selector
+/// refusals. MIF geometry errors remain eligible for fallback.
 #[cfg(feature = "gdal")]
 pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(&str) -> Result<T>) -> Result<T> {
     let Err(e) = result else { return result };
@@ -1664,6 +1665,8 @@ pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(
         Error::Io(io) if crate::error::is_http_io(io) => false,
         error if crate::drivers::vector::is_document_error(error) => false,
         error if crate::drivers::vector::gml::keeps_native(error) => false,
+        #[cfg(feature = "zarr")]
+        error if crate::drivers::zarr::keeps_native(path, error) => false,
         // VFS uses the same leading words for archives containing only unsupported formats.
         // Those remain eligible for GDAL (for example a zipped File Geodatabase).
         Error::Unsupported(message) if message.starts_with(NO_ARCHIVE_DATASET) && message.ends_with(NO_ARCHIVE_LAYERS) => false,
@@ -1848,6 +1851,39 @@ mod fallback_tests {
         assert!(matches!(result, Err(Error::Unsupported(_))));
         let result: Result<()> = gdal_fallback("input", Err(native()), |_| Err(Error::InvalidArgument("no layer named missing".into())));
         assert!(matches!(result, Err(Error::Unsupported(_))));
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn zarr_position_refusals_do_not_reopen_through_gdal() {
+        let refusals = [
+            (r#"ZARR:"/tmp/s.zarr":/a:"#, "Zarr: /tmp/s.zarr/a:: no array of two or more dimensions"),
+            (r#"ZARR:"/tmp/s.zarr":/a::1:2"#, "Zarr: /tmp/s.zarr/a::1:2: no array of two or more dimensions"),
+            (
+                r#"ZARR:"https://example.com/s.zarr":/a:"#,
+                "Zarr: https://example.com/s.zarr/a:: no array of two or more dimensions (or no consolidated metadata listing its arrays: name the array)",
+            ),
+            (r#"ZARR:"/tmp/s.zarr":/a:1:2:0"#, "Zarr: too many positions (3) for the dimensions other than x and y: t (2), z (3)"),
+            (r#"ZARR:"/tmp/s.zarr":/a:2"#, "Zarr: position 2 is past the 2 of dimension t"),
+        ];
+        for (path, message) in refusals {
+            let result: Result<()> = gdal_fallback(path, Err(Error::InvalidData(message.into())), |_| {
+                panic!("Zarr position refusal retried through GDAL: {path}")
+            });
+            assert!(matches!(result, Err(Error::InvalidData(ref m)) if m == message), "{path}: {result:?}");
+        }
+        // Unsupported codecs/dtypes on a positioned array and store/group opens without `:` still fall back.
+        let unsupported =
+            gdal_fallback(r#"ZARR:"/tmp/s.zarr":/a:1:2"#, Err(Error::Unsupported("Zarr codec 'custom' is not supported".into())), |_| {
+                Ok(())
+            });
+        assert!(unsupported.is_ok());
+        let group_open = gdal_fallback(
+            r#"ZARR:"/tmp/s.zarr":/group"#,
+            Err(Error::InvalidData("Zarr: /tmp/s.zarr/group: no array of two or more dimensions".into())),
+            |_| Ok(()),
+        );
+        assert!(group_open.is_ok());
     }
 }
 

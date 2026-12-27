@@ -65,6 +65,32 @@ pub(crate) use multidim::{MdSource, md_open, md_write};
 use serde_json::{Value, json};
 use std::path::Path;
 
+const NO_ARRAY: &str = ": no array of two or more dimensions";
+const REMOTE_NO_ARRAY_HINT: &str = " (or no consolidated metadata listing its arrays: name the array)";
+const TOO_MANY_POSITIONS: &str = "too many positions (";
+const POSITION_PAST_PREFIX: &str = "position ";
+const POSITION_PAST_INFIX: &str = " is past the ";
+
+/// Whether `error` is a native Zarr refusal of a named position selector (a malformed,
+/// out-of-range, or excess `:index` suffix) that the optional GDAL fallback must not retry.
+/// GDAL's Zarr driver splits indices on `:` skipping empty tokens and parses with `atoi`, so it
+/// silently accepts trailing or repeated colons (`a:`, `a:1:`, `a::1:2`) and signed or
+/// whitespace-prefixed indices (`a:+1:2`, `a: 1:2`) that terrio's eager and lazy Zarr readers
+/// both refuse (GDAL 3.12.1).
+#[cfg(feature = "gdal")]
+pub(crate) fn keeps_native(path: &str, error: &Error) -> bool {
+    let Error::InvalidData(message) = error else { return false };
+    let Some(detail) = message.strip_prefix("Zarr: ") else { return false };
+    let Some((_, Some(array))) = parse_name(path) else { return false };
+    if !array.contains(':') {
+        return false;
+    }
+    let body = detail.strip_suffix(REMOTE_NO_ARRAY_HINT).unwrap_or(detail);
+    body.ends_with(NO_ARRAY)
+        || detail.starts_with(TOO_MANY_POSITIONS)
+        || (detail.starts_with(POSITION_PAST_PREFIX) && detail.contains(POSITION_PAST_INFIX))
+}
+
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("Zarr: {msg}"))
 }
@@ -2894,8 +2920,8 @@ fn locate(node: &Node) -> Result<(Array, Option<Node>, Option<Multiscales>)> {
     }
     // The raster: the first array of two or more dimensions.
     let (_, a) = arrays.into_iter().find(|(_, a)| a.shape.len() >= 2).ok_or_else(|| {
-        let hint = if node.is_remote() { " (or no consolidated metadata listing its arrays: name the array)" } else { "" };
-        bad(format!("{}: no array of two or more dimensions{hint}", node.display()))
+        let hint = if node.is_remote() { REMOTE_NO_ARRAY_HINT } else { "" };
+        bad(format!("{}{NO_ARRAY}{hint}", node.display()))
     })?;
     let ms = multiscales(node);
     Ok((a, Some(node.clone()), ms))
@@ -3600,11 +3626,11 @@ fn open_node_with<const ENGINE: bool>(node: &Node, at: &[usize], list_subdataset
         _ => dims.iter().map(|&d| format!("{} ({})", dim_name(d), array.shape[d])).collect::<Vec<_>>().join(", "),
     };
     if at.len() > fixed.len() {
-        return Err(bad(format!("too many positions ({}) for the dimensions other than x and y: {}", at.len(), others(&fixed))));
+        return Err(bad(format!("{TOO_MANY_POSITIONS}{}) for the dimensions other than x and y: {}", at.len(), others(&fixed))));
     }
     let bds = fixed.split_off(at.len());
     if let Some((&d, i)) = fixed.iter().zip(at).find(|&(&d, &i)| i >= array.shape[d]) {
-        return Err(bad(format!("position {i} is past the {} of dimension {}", array.shape[d], dim_name(d))));
+        return Err(bad(format!("{POSITION_PAST_PREFIX}{i}{POSITION_PAST_INFIX}{} of dimension {}", array.shape[d], dim_name(d))));
     }
     let fixed: Vec<(usize, usize)> = fixed.into_iter().zip(at.iter().copied()).collect();
     let (cols, rows) = (array.shape[xd], array.shape[yd]);
@@ -7171,7 +7197,20 @@ mod tests {
         assert_eq!(open("flat:0").unwrap_err(), "Zarr: too many positions (1) for the dimensions other than x and y: none");
         assert_eq!(open("a:2").unwrap_err(), "Zarr: position 2 is past the 2 of dimension t");
         assert_eq!(open("a:1:3").unwrap_err(), "Zarr: position 3 is past the 3 of dimension z");
-        for absent in ["a:-1:0", "a:x", "a:", "a:1:", "missing:1", "a:99999999999999999999999"] {
+        for absent in [
+            "a:-1:0",
+            "a:x",
+            "a:",
+            "a::",
+            "a:1:",
+            "a:1:2:",
+            "a::1:2",
+            "a:1::2",
+            "a:+1:2",
+            "a: 1:2",
+            "missing:1",
+            "a:99999999999999999999999",
+        ] {
             assert!(open(absent).is_err(), "{absent}");
         }
         #[cfg(not(windows))]
