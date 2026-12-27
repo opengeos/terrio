@@ -14,9 +14,9 @@
 //! descriptions and nodata of its bands: those of a file with a dataset for each band are of that
 //! band, where GDAL gives all the first one's.
 //!
-//! A file with several subdatasets opens as the first of them, and lists them all in its metadata.
-//! Opening reads the descriptions alone; a window then reads the chunks it covers, several at once,
-//! from a local file, memory or a remote file by range.
+//! A file with several subdatasets opens as the first supported subdataset, and lists them all in
+//! its metadata. Opening reads the descriptions alone; a window then reads the chunks it covers,
+//! several at once, from a local file, memory or a remote file by range.
 //!
 //! What it reports is what GDAL does (scales and offsets are not applied, `_FillValue` is the
 //! nodata of the fields of grids and swaths only), but where GDAL's reading of a file is wrong or
@@ -395,12 +395,22 @@ impl Items {
             ["coremetadata", "archivemetadata.", "productmetadata.", "badpixelinformation", "product_summary", "dem_specific"];
         for attribute in attributes {
             let name = attribute.name.to_ascii_lowercase();
-            // How the file is made up, and what the HDF-EOS library keeps for itself about a field.
-            if name.starts_with("structmetadata.") || name.starts_with("_fv_") {
+            // How the file is made up, what the HDF-EOS library keeps for itself about a field,
+            // and reserved subdataset keys that only this reader may emit.
+            if name.starts_with("structmetadata.")
+                || name.starts_with("_fv_")
+                || (name.starts_with("subdataset_") && (name.ends_with("_name") || name.ends_with("_desc")))
+            {
                 continue;
             }
             if STATEMENTS.iter().any(|s| name.starts_with(s)) {
-                eos::items(&attribute.listed()).into_iter().for_each(|(key, value)| self.set(key, value));
+                eos::items(&attribute.listed())
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        let k = key.to_ascii_lowercase();
+                        !(k.starts_with("subdataset_") && (k.ends_with("_name") || k.ends_with("_desc")))
+                    })
+                    .for_each(|(key, value)| self.set(key, value));
             } else {
                 self.set(attribute.name.clone(), attribute.listed());
             }
@@ -411,6 +421,26 @@ impl Items {
         common::sort_metadata_items(&mut self.list);
         self.list
     }
+}
+
+/// The most bands for which per-band metadata or nodata tables are allocated when opening a file.
+const MAX_BAND_METADATA: usize = 65_536;
+
+fn check_band_metadata_limit(bands: usize, name: &str) -> Result<()> {
+    if bands > MAX_BAND_METADATA {
+        return Err(Error::ResourceLimit(format!("{name}: {bands} bands exceed the per-band metadata limit ({MAX_BAND_METADATA})")));
+    }
+    Ok(())
+}
+
+/// Parses a GDAL per-band attribute name (`BandDesc1`, `NoDataValue1`, ...) into its 0-based band
+/// index within `first..first + bands`, matching GDAL's canonical decimal formatting.
+fn gdal_band_attr_index(name: &str, prefix: &str, first: usize, bands: usize) -> Option<usize> {
+    let suffix = name.strip_prefix(prefix)?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) || (suffix.len() > 1 && suffix.starts_with('0')) {
+        return None;
+    }
+    suffix.parse::<usize>().ok()?.checked_sub(first).filter(|&i| i < bands)
 }
 
 /// Opens a subdataset, or by default the first one, for its header and a reader of its windows. `name`
@@ -457,6 +487,9 @@ fn open(src: Box<dyn Source>, name: &str, selected: Option<&Selected>) -> Result
             items.add(&variable.attributes);
         }
     }
+    let (cols, rows, bands) = (layout.cols(), layout.rows(), layout.band_count()?);
+    let data_type = variable.datatype.data_type();
+    crate::declared::check(cols, rows, bands, data_type, false)?;
     let attribute = |name: &str| variable.attributes.iter().find(|a| a.name.eq_ignore_ascii_case(name));
     let number = |name: &str| attribute(name).and_then(Attribute::number);
     let text = |name: &str| attribute(name).map(Attribute::listed).filter(|t| !t.is_empty());
@@ -482,18 +515,45 @@ fn open(src: Box<dyn Source>, name: &str, selected: Option<&Selected>) -> Result
         };
         (number("_FillValue"), band)
     } else if let Some(first) = by_gdal {
-        let band = |n: usize| BandMetadata { description: of_file(&format!("BandDesc{n}")), ..BandMetadata::default() };
-        named = (first..).take(layout.band_count()?).map(band).collect();
-        missing = (first..).take(named.len()).map(|n| of_file(&format!("NoDataValue{n}"))?.trim().parse().ok()).collect();
-        (missing.first().copied().flatten(), BandMetadata::default())
+        if model.attributes.iter().any(|a| gdal_band_attr_index(&a.name, "BandDesc", first, bands).is_some()) {
+            check_band_metadata_limit(bands, &shown)?;
+            fallible::reserve(&mut named, bands, "the band descriptions")?;
+            named.resize_with(bands, BandMetadata::default);
+            for a in &model.attributes {
+                if let Some(i) = gdal_band_attr_index(&a.name, "BandDesc", first, bands)
+                    && let Some(meta) = named.get_mut(i)
+                    && meta.description.is_none()
+                {
+                    meta.description = Some(a.listed());
+                }
+            }
+        }
+        let first_nodata = of_file(&format!("NoDataValue{first}")).and_then(|v| v.trim().parse().ok());
+        if bands > 1 && model.attributes.iter().any(|a| gdal_band_attr_index(&a.name, "NoDataValue", first, bands).is_some()) {
+            check_band_metadata_limit(bands, &shown)?;
+            fallible::reserve(&mut missing, bands, "the band nodata values")?;
+            missing.resize(bands, None);
+            let mut seen = Vec::new();
+            fallible::reserve(&mut seen, bands, "the band nodata flags")?;
+            seen.resize(bands, false);
+            for a in &model.attributes {
+                if let Some(i) = gdal_band_attr_index(&a.name, "NoDataValue", first, bands)
+                    && let Some(slot) = seen.get_mut(i)
+                    && !*slot
+                {
+                    *slot = true;
+                    if let Some(entry) = missing.get_mut(i) {
+                        *entry = a.listed().trim().parse().ok();
+                    }
+                }
+            }
+        }
+        (first_nodata, BandMetadata::default())
     } else {
         let both = scale.zip(offset).filter(|_| !image);
         let band = BandMetadata { scale: both.map(|b| b.0), offset: both.map(|b| b.1), ..BandMetadata::default() };
         (number("missing_value").filter(|_| !image), band)
     };
-    let (cols, rows, bands) = (layout.cols(), layout.rows(), layout.band_count()?);
-    let data_type = variable.datatype.data_type();
-    crate::declared::check(cols, rows, bands, data_type, false)?;
     let geotransform = grid.as_ref().and_then(|g| g.geo_transform()).or_else(|| {
         by_gdal?;
         let numbers: Vec<f64> = of_file("TransformationMatrix")?.split(',').map_while(|n| n.trim().parse().ok()).collect();
@@ -517,7 +577,10 @@ fn open(src: Box<dyn Source>, name: &str, selected: Option<&Selected>) -> Result
     } else if named.iter().any(|b| b.description.is_some()) {
         ds.band_metadata = named;
     } else if band.description.is_some() || band.unit.is_some() || band.scale.is_some() {
-        ds.band_metadata = vec![std::mem::take(&mut band); bands];
+        check_band_metadata_limit(bands, &shown)?;
+        let template = std::mem::take(&mut band);
+        fallible::reserve(&mut ds.band_metadata, bands, "the band metadata")?;
+        ds.band_metadata.resize(bands, template);
     }
     let array = variable.array.clone();
     let inner = Inner { src, model, array, layout, bands, data_type, cache: crate::block_cache::new_handle(), name: shown };
@@ -707,7 +770,8 @@ impl WindowSource for Hdf4Window {
     }
 
     fn keeps_blocks(&self) -> bool {
-        true
+        let max = crate::block_cache::max_bytes();
+        max > 0 && self.inner.array.cached_block_bytes().is_some_and(|bytes| (bytes as u64) <= max)
     }
 
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {

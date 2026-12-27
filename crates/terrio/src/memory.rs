@@ -865,6 +865,7 @@ pub(crate) mod codec {
         }
         #[cfg(feature = "hdf4")]
         if let Some((file, selected)) = crate::drivers::hdf4::parse_subdataset(name) {
+            crate::drivers::check_recognised(RasterDriver::HDF4, name)?;
             return crate::drivers::hdf4::open_lazy_bytes(bytes, &file, Some(&selected))?.read().map(Dataset::Raster);
         }
         #[cfg(feature = "hdf4")]

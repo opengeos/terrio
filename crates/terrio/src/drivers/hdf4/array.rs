@@ -14,6 +14,8 @@ use tiff::decoder::DecodingResult;
 
 /// The most chunks one read may touch.
 const MAX_CHUNKS: usize = 1 << 24;
+/// The most bytes of per-axis chunk-part lists one read may allocate.
+const MAX_PART_LIST_BYTES: usize = 64 << 20;
 /// About the bytes read at a time of values that aren't in chunks.
 const PIECE: usize = 1 << 20;
 
@@ -238,6 +240,16 @@ impl Array {
         self.grid().ok().map(|g| g.chunk.iter().zip(&self.shape).map(|(&c, &n)| c.min(n)).collect())
     }
 
+    /// Decoded byte size of one cached block when this array uses the block cache (chunked or
+    /// compressed), or `None` for directly addressed uncompressed arrays.
+    pub fn cached_block_bytes(&self) -> Option<usize> {
+        if !matches!(self.body, Body::Chunked(_) | Body::Compressed { .. }) {
+            return None;
+        }
+        let grid = self.grid().ok()?;
+        product(grid.chunk.iter().copied()).checked_mul(self.size)
+    }
+
     /// The value nobody wrote, in places from `first` on.
     fn filled<T: Number>(&self, first: usize, values: &mut [T]) {
         let each = size_of::<T>();
@@ -279,25 +291,33 @@ impl Array {
             return self.read_turned(directory, src, wanted, total, cache, cancel);
         }
         let grid = self.grid()?;
-        let parts: Vec<Vec<Part>> = wanted
-            .start
-            .iter()
-            .zip(wanted.count)
-            .zip(&grid.chunk)
-            .map(|((&start, &count), &chunk)| {
-                let mut list = Vec::new();
-                let mut to = 0;
-                while to < count {
-                    let from = (start + to) % chunk;
-                    let n = (chunk - from).min(count - to);
-                    list.push(Part { chunk: (start + to) / chunk, to, from, count: n });
-                    to += n;
-                }
-                list
-            })
-            .collect();
-        if product(parts.iter().map(Vec::len)) > MAX_CHUNKS {
-            return Err(Error::TooLarge("the window covers too many chunks: read a smaller part".into()));
+        let mut total_chunks = 1_usize;
+        let mut total_parts = 0_usize;
+        let mut axis_counts = Vec::with_capacity(wanted.start.len());
+        for ((&start, &count), &chunk) in wanted.start.iter().zip(wanted.count).zip(&grid.chunk) {
+            if chunk == 0 {
+                return format_error("an array has zero-sized chunks");
+            }
+            let chunks = (start + count - 1) / chunk - start / chunk + 1;
+            total_chunks = total_chunks.saturating_mul(chunks);
+            total_parts = total_parts.saturating_add(chunks);
+            if total_chunks > MAX_CHUNKS || total_parts.saturating_mul(size_of::<Part>()) > MAX_PART_LIST_BYTES {
+                return Err(Error::TooLarge("the window covers too many chunks: read a smaller part".into()));
+            }
+            axis_counts.push(chunks);
+        }
+        let mut parts: Vec<Vec<Part>> = Vec::with_capacity(axis_counts.len());
+        for (((&start, &count), &chunk), axis_len) in wanted.start.iter().zip(wanted.count).zip(&grid.chunk).zip(axis_counts) {
+            let mut list = Vec::new();
+            crate::dataset::fallible::reserve(&mut list, axis_len, "HDF4 chunk parts").map_err(|e| Error::TooLarge(e.to_string()))?;
+            let mut to = 0;
+            while to < count {
+                let from = (start + to) % chunk;
+                let n = (chunk - from).min(count - to);
+                list.push(Part { chunk: (start + to) / chunk, to, from, count: n });
+                to += n;
+            }
+            parts.push(list);
         }
         // The output is cut along the dimension that varies slowest there, where chunks meet.
         let outer = (0..rank).filter(|&d| wanted.count.get(d).is_some_and(|&n| n > 1)).max_by_key(|&d| wanted.to.get(d)).unwrap_or(0);

@@ -41,11 +41,55 @@ import gdal_oracle
 gdal.UseExceptions()
 gdal.PushErrorHandler("CPLQuietErrorHandler")
 
-TERRIO = os.environ.get("TERRIO_BIN", os.path.join(os.path.dirname(__file__), "..", "target", "release", "terrio"))
-RASTER_EXT = {".tif", ".tiff", ".asc", ".jp2", ".img", ".hdr", ".zarr", ".flt", ".bil", ".envi", ".sdat", ".rst", ".ers", ".dt1", ".dt2", ".hgt", ".xyz", ".grd", ".png", ".jpg", ".nc", ".h5"}
+TERRIO = os.environ.get(
+    "TERRIO_BIN",
+    os.path.join(os.path.dirname(__file__), "..", "target", "release", "terrio"),
+)
+RASTER_EXT = {
+    ".tif",
+    ".tiff",
+    ".asc",
+    ".jp2",
+    ".img",
+    ".hdr",
+    ".zarr",
+    ".flt",
+    ".bil",
+    ".envi",
+    ".sdat",
+    ".rst",
+    ".ers",
+    ".dt1",
+    ".dt2",
+    ".hgt",
+    ".xyz",
+    ".grd",
+    ".png",
+    ".jpg",
+    ".nc",
+    ".h5",
+}
 # Containers of subdatasets, compared one subdataset at a time with --subdatasets.
 CONTAINER_EXT = {".nc", ".h5", ".he5", ".hdf"}
-VECTOR_EXT = {".geojson", ".json", ".gpkg", ".parquet", ".fgb", ".shp", ".kml", ".kmz", ".gml", ".gpx", ".topojson", ".mif", ".tab", ".osm", ".csv", ".zip", ".pbf"}
+VECTOR_EXT = {
+    ".geojson",
+    ".json",
+    ".gpkg",
+    ".parquet",
+    ".fgb",
+    ".shp",
+    ".kml",
+    ".kmz",
+    ".gml",
+    ".gpx",
+    ".topojson",
+    ".mif",
+    ".tab",
+    ".osm",
+    ".csv",
+    ".zip",
+    ".pbf",
+}
 
 GDAL_TYPES = {
     ogr.wkbPoint: "Point",
@@ -103,7 +147,11 @@ def epsg_of(crs):
         matches = srs.FindMatches()
         if matches and matches[0][1] >= 90:
             code = matches[0][0].GetAuthorityCode(None)
-        elif matches and matches[0][1] >= 70 and matches[0][0].GetAuthorityCode(None) == "CRS84":
+        elif (
+            matches
+            and matches[0][1] >= 70
+            and matches[0][0].GetAuthorityCode(None) == "CRS84"
+        ):
             # Longitude/latitude WGS 84 (an ESRI .prj): EPSG:4326 in traditional GIS order.
             code = "4326"
     return int(code) if code else None
@@ -162,11 +210,21 @@ def compare_raster(path, t):
     if "SRS" in g_geoloc and "SRS" in t_geoloc and g_geoloc["SRS"] != t_geoloc["SRS"]:
         # The same geographic CRS, in WKT 1 or 2.
         a, b = osr.SpatialReference(), osr.SpatialReference()
-        if a.SetFromUserInput(g_geoloc["SRS"]) == 0 and b.SetFromUserInput(t_geoloc["SRS"]) == 0 and a.IsSameGeogCS(b):
+        if (
+            a.SetFromUserInput(g_geoloc["SRS"]) == 0
+            and b.SetFromUserInput(t_geoloc["SRS"]) == 0
+            and a.IsSameGeogCS(b)
+        ):
             t_geoloc["SRS"] = g_geoloc["SRS"]
     if t_geoloc != g_geoloc:
-        keys = sorted(k for k in set(g_geoloc) | set(t_geoloc) if g_geoloc.get(k) != t_geoloc.get(k))
-        diffs.append(f"geolocation {keys[0]}: {t_geoloc.get(keys[0])!r} vs {g_geoloc.get(keys[0])!r}")
+        keys = sorted(
+            k
+            for k in set(g_geoloc) | set(t_geoloc)
+            if g_geoloc.get(k) != t_geoloc.get(k)
+        )
+        diffs.append(
+            f"geolocation {keys[0]}: {t_geoloc.get(keys[0])!r} vs {g_geoloc.get(keys[0])!r}"
+        )
     for tb in t["bands"]:
         b = ds.GetRasterBand(tb["band"])
         gtype = gdal.GetDataTypeName(b.DataType)
@@ -175,15 +233,24 @@ def compare_raster(path, t):
         nd = tb["nodata"]
         nd = float(nd) if isinstance(nd, str) else nd
         if not close(nd, b.GetNoDataValue()):
-            diffs.append(f"band {tb['band']} nodata {tb['nodata']} vs {b.GetNoDataValue()}")
+            diffs.append(
+                f"band {tb['band']} nodata {tb['nodata']} vs {b.GetNoDataValue()}"
+            )
         if tb.get("statistics"):
             try:
                 mn, mx, mean, std = b.ComputeStatistics(False)
             except RuntimeError:
-                diffs.append(f"band {tb['band']} has statistics, GDAL finds no valid pixel")
+                diffs.append(
+                    f"band {tb['band']} has statistics, GDAL finds no valid pixel"
+                )
                 continue
             s = tb["statistics"]
-            for name, a, g in (("min", s["min"], mn), ("max", s["max"], mx), ("mean", s["mean"], mean), ("std", s["std_dev"], std)):
+            for name, a, g in (
+                ("min", s["min"], mn),
+                ("max", s["max"], mx),
+                ("mean", s["mean"], mean),
+                ("std", s["std_dev"], std),
+            ):
                 if not close(a, g, 1e-4):
                     diffs.append(f"band {tb['band']} {name} {a} vs {g}")
     return diffs
@@ -203,7 +270,9 @@ def compare_pixels(path, gdal_path):
 
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "pixels.tif")
-        p = subprocess.run([TERRIO, "convert", path, out], capture_output=True, text=True)
+        p = subprocess.run(
+            [TERRIO, "convert", path, out], capture_output=True, text=True
+        )
         if p.returncode != 0:
             return [f"terrio convert failed: {p.stderr.strip()}"]
         g = gdal.Open(gdal_path)
@@ -222,13 +291,21 @@ def compare_pixels(path, gdal_path):
             b = tb.ReadAsArray()
             if a.shape != b.shape:
                 return [f"band {i} shape {b.shape} vs {a.shape}"]
-            same = (a == b) | (np.isnan(a) & np.isnan(b)) if a.dtype.kind == "f" else a == b
+            same = (
+                (a == b) | (np.isnan(a) & np.isnan(b))
+                if a.dtype.kind == "f"
+                else a == b
+            )
             if not same.all():
                 err = np.abs(a.astype(np.float64) - b.astype(np.float64))
-                diffs.append(f"band {i} pixels differ ({int((~same).sum())} of {a.size}, up to {np.nanmax(err)})")
+                diffs.append(
+                    f"band {i} pixels differ ({int((~same).sum())} of {a.size}, up to {np.nanmax(err)})"
+                )
             if is_tiff:
                 # Verify per-band color tables survive round-trip reads.
-                if gdal_oracle.extract_color_table(gb) != gdal_oracle.extract_color_table(tb):
+                if gdal_oracle.extract_color_table(
+                    gb
+                ) != gdal_oracle.extract_color_table(tb):
                     diffs.append(f"band {i} color table differs")
         return diffs
 
@@ -269,7 +346,9 @@ def fid_comparison_enabled(requested):
     """
     if not requested:
         return False
-    missing = [name for name in ("terrio", "pyarrow") if importlib.util.find_spec(name) is None]
+    missing = [
+        name for name in ("terrio", "pyarrow") if importlib.util.find_spec(name) is None
+    ]
     if missing:
         print("SKIP  ordered FIDs: needs " + ", ".join(missing))
         return False
@@ -292,7 +371,9 @@ def compare_vector_fids(path, reference_path=None):
     reference_path = reference_path or path
     if reference_path.lower().endswith((".kml", ".kmz")):
         # Terrio follows LIBKML. GDAL's older KML reader assigns zero-based FIDs.
-        reference = gdal.OpenEx(reference_path, gdal.OF_VECTOR, allowed_drivers=["LIBKML"])
+        reference = gdal.OpenEx(
+            reference_path, gdal.OF_VECTOR, allowed_drivers=["LIBKML"]
+        )
     else:
         reference = open_vector(reference_path)
     count = reference.GetLayerCount()
@@ -338,13 +419,18 @@ def compare_vector(path, t):
             n = sum(1 for _ in gl)
         if tl["feature_count"] != n:
             diffs.append(f"{tl['name']}: features {tl['feature_count']} vs {n}")
-        g_fields = [gl.GetLayerDefn().GetFieldDefn(i).GetName() for i in range(gl.GetLayerDefn().GetFieldCount())]
+        g_fields = [
+            gl.GetLayerDefn().GetFieldDefn(i).GetName()
+            for i in range(gl.GetLayerDefn().GetFieldCount())
+        ]
         # terrio keeps feature styles (GDAL's OGR_STYLE) in a field.
         t_fields = [f["name"] for f in tl["fields"] if f["name"] != "OGR_STYLE"]
         if t_fields != g_fields:
             missing = [f for f in g_fields if f not in t_fields]
             extra = [f for f in t_fields if f not in g_fields]
-            diffs.append(f"{tl['name']}: fields differ (missing {missing[:5]}, extra {extra[:5]}, order differs: {not missing and not extra})")
+            diffs.append(
+                f"{tl['name']}: fields differ (missing {missing[:5]}, extra {extra[:5]}, order differs: {not missing and not extra})"
+            )
         srs = gl.GetSpatialRef()
         g_epsg = epsg_of(srs)
         if tl["crs"]["epsg"] != g_epsg and not (no_gdal_crs and g_epsg is None):
@@ -356,7 +442,9 @@ def compare_vector(path, t):
             te = tl["extent"]
             # GDAL reports zeros for a layer whose features have no geometry.
             no_geometry = te is None and ge == [0.0, 0.0, 0.0, 0.0]
-            if not no_geometry and (te is None or not all(close(a, b, 1e-6) for a, b in zip(te, ge))):
+            if not no_geometry and (
+                te is None or not all(close(a, b, 1e-6) for a, b in zip(te, ge))
+            ):
                 diffs.append(f"{tl['name']}: extent {te} vs {ge}")
         gtype = GDAL_TYPES.get(ogr.GT_Flatten(gl.GetGeomType()))
         ttype = tl["geometry_type"].replace(" Z", "")
@@ -416,7 +504,12 @@ def same_value(a, b):
         return a is None and b is None or a == "" or b == ""
     if isinstance(a, list) or isinstance(b, list):
         # List fields become JSON text in formats without list types.
-        norm = [json.dumps(v, separators=(",", ":")) if isinstance(v, list) else str(v).replace(" ", "") for v in (a, b)]
+        norm = [
+            json.dumps(v, separators=(",", ":"))
+            if isinstance(v, list)
+            else str(v).replace(" ", "")
+            for v in (a, b)
+        ]
         return norm[0] == norm[1]
     if isinstance(a, (int, float)) or isinstance(b, (int, float)):
         try:
@@ -484,16 +577,26 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         la, lb = a.GetLayer(i), b.GetLayer(i)
         name = la.GetName()
         if la.GetFeatureCount() != lb.GetFeatureCount():
-            diffs.append(f"{name}: features {lb.GetFeatureCount()} vs {la.GetFeatureCount()}")
-        fa = [la.GetLayerDefn().GetFieldDefn(j).GetName() for j in range(la.GetLayerDefn().GetFieldCount())]
-        fb = [lb.GetLayerDefn().GetFieldDefn(j).GetName() for j in range(lb.GetLayerDefn().GetFieldCount())]
+            diffs.append(
+                f"{name}: features {lb.GetFeatureCount()} vs {la.GetFeatureCount()}"
+            )
+        fa = [
+            la.GetLayerDefn().GetFieldDefn(j).GetName()
+            for j in range(la.GetLayerDefn().GetFieldCount())
+        ]
+        fb = [
+            lb.GetLayerDefn().GetFieldDefn(j).GetName()
+            for j in range(lb.GetLayerDefn().GetFieldCount())
+        ]
         missing = [f for f in fa if f not in fb]
         if missing:
             diffs.append(f"{name}: fields missing {missing[:5]}")
             if missing_fields is not None:
                 missing_fields[diffs[-1]] = set(missing)
         sa_srs, sb_srs = la.GetSpatialRef(), lb.GetSpatialRef()
-        if (sa_srs is None) != (sb_srs is None) or (sa_srs is not None and not sa_srs.IsSame(sb_srs)):
+        if (sa_srs is None) != (sb_srs is None) or (
+            sa_srs is not None and not sa_srs.IsSame(sb_srs)
+        ):
             ea_code = epsg_of(sa_srs)
             eb_code = epsg_of(sb_srs)
             if ea_code != eb_code or ea_code is None:
@@ -509,22 +612,38 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         unclosed = 0
         for j, (attrs, geom) in enumerate(sa):
             cands = [sb[j]] if j < len(sb) else []
-            cands += [c for c in sb if all(same_value(attrs[f], c[0].get(f)) for f in common)]
-            match = next((c for c in cands if all(same_value(attrs[f], c[0].get(f)) for f in common) and same_geometry(geom, c[1])), None)
+            cands += [
+                c for c in sb if all(same_value(attrs[f], c[0].get(f)) for f in common)
+            ]
+            match = next(
+                (
+                    c
+                    for c in cands
+                    if all(same_value(attrs[f], c[0].get(f)) for f in common)
+                    and same_geometry(geom, c[1])
+                ),
+                None,
+            )
             if match is None:
                 bad += 1
                 if bad == 1:
-                    diffs.append(f"{name}: feature {j} differs ({ {f: attrs[f] for f in common[:3]} })")
+                    diffs.append(
+                        f"{name}: feature {j} differs ({ {f: attrs[f] for f in common[:3]} })"
+                    )
             else:
                 ring_issues = gdal_oracle.rings_closed(match[1])
                 if ring_issues:
                     unclosed += 1
                     if unclosed == 1:
-                        diffs.append(f"{name}: feature {j} unclosed polygon ring ({', '.join(ring_issues)})")
+                        diffs.append(
+                            f"{name}: feature {j} unclosed polygon ring ({', '.join(ring_issues)})"
+                        )
         if bad > 1:
             diffs.append(f"{name}: {bad} of {len(sa)} sampled features differ")
         if unclosed > 1:
-            diffs.append(f"{name}: {unclosed} of {len(sa)} sampled features have unclosed polygon rings")
+            diffs.append(
+                f"{name}: {unclosed} of {len(sa)} sampled features have unclosed polygon rings"
+            )
     if a.GetLayerCount() != b.GetLayerCount():
         diffs.append(f"layer count {b.GetLayerCount()} vs {a.GetLayerCount()}")
     return diffs
@@ -553,7 +672,9 @@ def ogr2ogr_reference(src, out, ext):
     if options is None:
         return None
     # Features GDAL fails to write (an invalid polygon in KML) are skipped, not fatal.
-    p = subprocess.run(["ogr2ogr", "-skipfailures", *options, out, src], capture_output=True, text=True)
+    p = subprocess.run(
+        ["ogr2ogr", "-skipfailures", *options, out, src], capture_output=True, text=True
+    )
     return out if p.returncode == 0 and os.path.exists(out) else None
 
 
@@ -584,7 +705,9 @@ def roundtrip_main(args, fids=False):
         for ext in exts:
             base = os.path.splitext(os.path.basename(name))[0] + "." + ext
             out = os.path.join(tmp, base)
-            p = subprocess.run([TERRIO, "convert", src, out], capture_output=True, text=True)
+            p = subprocess.run(
+                [TERRIO, "convert", src, out], capture_output=True, text=True
+            )
             label = f"{name} -> {ext}"
             if p.returncode != 0:
                 print(f"FAIL  {label}: terrio error: {p.stderr.strip()}")
@@ -594,16 +717,27 @@ def roundtrip_main(args, fids=False):
                 missing = {}
                 diffs = compare_roundtrip(src, out, missing_fields=missing)
                 shared = []
-                ref = ogr2ogr_reference(src, os.path.join(tmp, "gdal", base), ext) if diffs else None
+                ref = (
+                    ogr2ogr_reference(src, os.path.join(tmp, "gdal", base), ext)
+                    if diffs
+                    else None
+                )
                 if ref:
                     gdal_missing = {}
-                    gdal_diffs = set(compare_roundtrip(src, ref, missing_fields=gdal_missing))
+                    gdal_diffs = set(
+                        compare_roundtrip(src, ref, missing_fields=gdal_missing)
+                    )
                     # Per layer, the fields GDAL's conversion is missing too.
-                    gdal_missing = {d.split(": fields missing")[0]: f for d, f in gdal_missing.items()}
+                    gdal_missing = {
+                        d.split(": fields missing")[0]: f
+                        for d, f in gdal_missing.items()
+                    }
 
                     def as_gdal(d):
                         if d in missing:
-                            return missing[d] <= gdal_missing.get(d.split(": fields missing")[0], set())
+                            return missing[d] <= gdal_missing.get(
+                                d.split(": fields missing")[0], set()
+                            )
                         return d in gdal_diffs
 
                     shared = [d for d in diffs if as_gdal(d)]
@@ -637,7 +771,9 @@ def compare_metadata(t, g):
     if tmd == gmd:
         return []
     keys = sorted(set(tmd) ^ set(gmd)) or sorted(k for k in gmd if tmd.get(k) != gmd[k])
-    return [f"metadata: {len(keys)} items differ, e.g. {keys[0]}: {tmd.get(keys[0])!r} vs {gmd.get(keys[0])!r}"]
+    return [
+        f"metadata: {len(keys)} items differ, e.g. {keys[0]}: {tmd.get(keys[0])!r} vs {gmd.get(keys[0])!r}"
+    ]
 
 
 class Known(str):
@@ -658,6 +794,8 @@ def explain_text_nodata(path, t, diffs):
     Returns:
         The other differences, and one :class:`Known` in place of those.
     """
+    import numpy as np
+
     ds = gdal.Open(path)
     fill = ds.GetMetadataItem("_FillValue")
     try:
@@ -665,11 +803,51 @@ def explain_text_nodata(path, t, diffs):
         return diffs
     except ValueError:
         pass
-    if any(b["nodata"] is not None for b in t["bands"]) or any(ds.GetRasterBand(b["band"]).GetNoDataValue() != 0 for b in t["bands"]):
+    if any(b["nodata"] is not None for b in t["bands"]) or any(
+        ds.GetRasterBand(b["band"]).GetNoDataValue() != 0 for b in t["bands"]
+    ):
         return diffs
-    follows = re.compile(r"band \d+ (nodata None vs 0\.0|(min|max|mean|std) )")
-    rest = [d for d in diffs if not follows.match(d)]
-    return rest + [Known(f"_FillValue is the text {fill!r}: GDAL takes it for nodata 0, terrio for none")]
+    verified = set()
+    for tb in t["bands"]:
+        s = tb.get("statistics")
+        if not s:
+            verified.add(tb["band"])
+            continue
+        arr = ds.GetRasterBand(tb["band"]).ReadAsArray().astype(np.float64)
+        arr = arr[~np.isnan(arr)]
+        if arr.size == 0:
+            continue
+        expected = (
+            float(arr.min()),
+            float(arr.max()),
+            float(arr.mean()),
+            float(arr.std()),
+        )
+        actual = (s["min"], s["max"], s["mean"], s["std_dev"])
+        if all(close(a, e, 1e-4) for a, e in zip(actual, expected)):
+            verified.add(tb["band"])
+    nodata_diff = re.compile(r"band (\d+) nodata None vs 0\.0$")
+    stat_diff = re.compile(r"band (\d+) (min|max|mean|std) ")
+    rest = []
+    explained = False
+    for d in diffs:
+        if nodata_diff.match(d):
+            explained = True
+            continue
+        m = stat_diff.match(d)
+        if m and int(m[1]) in verified:
+            explained = True
+            continue
+        rest.append(d)
+    return rest + (
+        [
+            Known(
+                f"_FillValue is the text {fill!r}: GDAL takes it for nodata 0, terrio for none"
+            )
+        ]
+        if explained
+        else []
+    )
 
 
 def compare_details(path, t):
@@ -703,7 +881,9 @@ def compare_details(path, t):
             ("offset", tb.get("offset"), b.GetOffset()),
         ):
             # A scale of 1 and an offset of 0 say nothing.
-            a, e = ((None if v in (None, 1.0, 0.0) else v for v in (a, e)) if name in ("scale", "offset") else (a, e))
+            if name in ("scale", "offset"):
+                identity = 1.0 if name == "scale" else 0.0
+                a, e = (None if v in (None, identity) else v for v in (a, e))
             if a != e:
                 diffs.append(f"band {tb['band']} {name} {a!r} vs {e!r}")
     return diffs
@@ -744,8 +924,13 @@ def compare_subdatasets(path):
             return [(os.path.basename(path), [f"terrio error: {ts}"])]
         if hdf4:
             diffs += compare_details(path, ts)
-        return [(os.path.basename(path), diffs + compare_raster(path, ts) + compare_pixels(path, path))]
-    if hdf4 or path.lower().endswith((".h5", ".he5")):
+        return [
+            (
+                os.path.basename(path),
+                diffs + compare_raster(path, ts) + compare_pixels(path, path),
+            )
+        ]
+    if g.GetDriver().ShortName.startswith(("HDF4", "HDF5")):
         # GDAL's metadata of a container: in HDF5 every group's attributes and its datasets'.
         diffs += compare_metadata(t, g)
     out.append(("subdataset list", diffs))
@@ -778,7 +963,11 @@ def main():
         return
     if sys.argv[1] == "--subdatasets":
         data = sys.argv[2]
-        files = sys.argv[3:] or sorted(f for f in os.listdir(data) if os.path.splitext(f)[1].lower() in CONTAINER_EXT)
+        files = sys.argv[3:] or sorted(
+            f
+            for f in os.listdir(data)
+            if os.path.splitext(f)[1].lower() in CONTAINER_EXT
+        )
         failed = 0
         for name in files:
             for sub, diffs in compare_subdatasets(os.path.join(data, name)):
@@ -796,7 +985,11 @@ def main():
     data = args[0]
     # The data directory's files, and the GeoTIFFs of each compression in gtiff_codecs/.
     codecs = os.path.join(data, "gtiff_codecs")
-    extra = [f"gtiff_codecs/{n}" for n in sorted(os.listdir(codecs))] if os.path.isdir(codecs) else []
+    extra = (
+        [f"gtiff_codecs/{n}" for n in sorted(os.listdir(codecs))]
+        if os.path.isdir(codecs)
+        else []
+    )
     files = args[1:] or sorted(os.listdir(data)) + extra
     failed = 0
     for name in files:
@@ -813,7 +1006,11 @@ def main():
             failed += 1
             continue
         try:
-            diffs = compare_raster(gdal_path, t) if t["type"] == "raster" else compare_vector(gdal_path, t)
+            diffs = (
+                compare_raster(gdal_path, t)
+                if t["type"] == "raster"
+                else compare_vector(gdal_path, t)
+            )
             if fids and t["type"] == "vector":
                 diffs += compare_vector_fids(path, gdal_path)
             if pixels and t["type"] == "raster":

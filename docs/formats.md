@@ -745,16 +745,18 @@ their name (`.hdf` names HDF5 and HEC-RAS files too), and read as GDAL's HDF4 dr
 fields of a file's grids and swaths are subdatasets named `HDF4_EOS:EOS_GRID:"file.hdf":grid:field`
 and `HDF4_EOS:EOS_SWATH:"file.hdf":swath:field`, and in a file without those its scientific datasets
 and raster images are `HDF4_SDS:UNKNOWN:"file.hdf":0` and `HDF4_GR:UNKNOWN:"file.hdf":0`. A file
-with several subdatasets opens as the first of them and lists them all, reading only their
-descriptions. A grid has the geotransform and CRS of its structure (`StructMetadata.0`), as HDF-EOS5
-grids do; `_FillValue` is a field's nodata, `scale_factor` and `add_offset` its scale and offset,
-which are reported and not applied (MODIS reflectance and vegetation indices keep the scale of 10000
-their files say), and the metadata includes the granule's (`CoreMetadata.0`, `ArchiveMetadata.0`). A
-window reads the chunks it covers, several at once, from a local file, bytes in memory, or a remote
-file by range requests, which GDAL's driver does not do. Values are read uncompressed or compressed
-with deflate, szip, skipping Huffman, n-bit or run lengths; not from JPEG images or from files
-beside the one opened, and tables (`Vdata`) are not read as vector layers. Checked on MOD13A1,
-MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
+with several subdatasets opens as the first supported subdataset and lists them all, reading only
+their descriptions. A grid has the geotransform and CRS of its structure (`StructMetadata.0`), as
+HDF-EOS5 grids do; `_FillValue` is a field's nodata, `scale_factor` and `add_offset` its scale and
+offset, which are reported and not applied (MODIS reflectance and vegetation indices keep the scale
+of 10000 their files say), and the metadata includes the granule's (`CoreMetadata.0`,
+`ArchiveMetadata.0`). A window reads the chunks it covers, several at once, from a local file, bytes
+in memory, or a remote file by range requests, which GDAL's driver does not do (unnamed HTTP or S3
+URLs without a `.hdf` suffix are not probed by the range opener and may fall back to downloading and
+decoding the file whole; pass an explicit subdataset name to use range reads). Values are read
+uncompressed or compressed with deflate, szip, skipping Huffman, n-bit or run lengths; not from JPEG
+images or from files beside the one opened, and tables (`Vdata`) are not read as vector layers.
+Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
 
 A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
 link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a

@@ -57,14 +57,23 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(getattr(compare_rasters(b, a, ["K"])[0], "known", False))
         self.assertFalse(getattr(compare_rasters(a, b, ["m"])[0], "known", False))
         b.GetRasterBand(1).Fill(8)
-        self.assertFalse(any(getattr(d, "known", False) for d in compare_rasters(a, b, ["K"])))
+        diffs = compare_rasters(a, b, ["K"])
+        self.assertTrue(diffs)
+        self.assertTrue(any(not getattr(d, "known", False) for d in diffs))
 
     def test_complex_raster_mismatch_with_nan_is_reported(self):
-        a, b = (gdal.GetDriverByName("MEM").Create("", 2, 1, 1, gdal.GDT_CFloat64) for _ in range(2))
+        a, b = (
+            gdal.GetDriverByName("MEM").Create("", 2, 1, 1, gdal.GDT_CFloat64)
+            for _ in range(2)
+        )
         for ds in (a, b):
             ds.SetGeoTransform((1, 2, 0, 9, 0, -2))
-        a.GetRasterBand(1).WriteArray(np.array([[complex(float("nan"), 1), 2 + 3j]], dtype=np.complex128))
-        b.GetRasterBand(1).WriteArray(np.array([[complex(float("nan"), 1), 2 + 4j]], dtype=np.complex128))
+        a.GetRasterBand(1).WriteArray(
+            np.array([[complex(float("nan"), 1), 2 + 3j]], dtype=np.complex128)
+        )
+        b.GetRasterBand(1).WriteArray(
+            np.array([[complex(float("nan"), 1), 2 + 4j]], dtype=np.complex128)
+        )
         differences = compare_rasters(a, b)
         self.assertEqual(len(differences), 1)
         self.assertIn("1 differing pixels", differences[0])
@@ -74,12 +83,26 @@ class ValidationTests(unittest.TestCase):
             dirs = [Path(root) / name for name in ("t", "g")]
             for d in dirs:
                 d.mkdir()
-            listed = {"SUBDATASET_1_NAME": "HDF4_SDS:UNKNOWN:a:0", "SUBDATASET_1_DESC": "[3x4] v"}
-            (dirs[1] / "stdout.json").write_text(json.dumps({"bands": [], "metadata": {"SUBDATASETS": listed}}))
+            listed = {
+                "SUBDATASET_1_NAME": "HDF4_SDS:UNKNOWN:a:0",
+                "SUBDATASET_1_DESC": "[3x4] v",
+            }
+            (dirs[1] / "stdout.json").write_text(
+                json.dumps({"bands": [], "metadata": {"SUBDATASETS": listed}})
+            )
             for description, passes in (("[3x4] v", True), ("[3x4] w", False)):
-                t = {"type": "raster", "bands": [], "subdatasets": [{"name": "HDF4_SDS:UNKNOWN:a:0", "description": description}]}
+                t = {
+                    "type": "raster",
+                    "bands": [],
+                    "subdatasets": [
+                        {"name": "HDF4_SDS:UNKNOWN:a:0", "description": description}
+                    ],
+                }
                 (dirs[0] / "stdout.json").write_text(json.dumps(t))
-                self.assertEqual(validate_summary(["terrio", "info", "a.hdf"], [], *dirs) == [], passes)
+                self.assertEqual(
+                    validate_summary(["terrio", "info", "a.hdf"], [], *dirs) == [],
+                    passes,
+                )
 
     def test_independent_statistics_and_poisoned_gdal_summary(self):
         with tempfile.TemporaryDirectory() as root:
@@ -137,17 +160,26 @@ class ValidationTests(unittest.TestCase):
                     else:
                         metadata["STATISTICS_MEAN"] = value
                     (dirs[1] / "stdout.json").write_text(json.dumps(g))
-                    self.assertIn("GDAL band 1: statistics missing or invalid", validate_summary(cmd, [], *dirs))
+                    self.assertIn(
+                        "GDAL band 1: statistics missing or invalid",
+                        validate_summary(cmd, [], *dirs),
+                    )
             # Ordinary info has nullable statistics; --stats must not silently omit them.
             t["bands"][0]["statistics"] = None
             (dirs[0] / "stdout.json").write_text(json.dumps(t))
-            self.assertEqual(validate_summary(["terrio", "info", "--json", path], [], *dirs), [])
-            self.assertIn("requested statistics missing", validate_summary(cmd, [], *dirs)[0])
+            self.assertEqual(
+                validate_summary(["terrio", "info", "--json", path], [], *dirs), []
+            )
+            self.assertIn(
+                "requested statistics missing", validate_summary(cmd, [], *dirs)[0]
+            )
 
     def test_statistics_excludes_nodata(self):
         ds = self.raster()
         band = ds.GetRasterBand(1)
-        band.WriteArray(np.array([[1, 2, 3, 4], [1, 2, 3, 4], [-9999] * 4], dtype=np.int16))
+        band.WriteArray(
+            np.array([[1, 2, 3, 4], [1, 2, 3, 4], [-9999] * 4], dtype=np.int16)
+        )
         band.SetNoDataValue(-9999)
         self.assertTrue(np.allclose(numpy_statistics(band), [1, 4, 2.5, np.sqrt(1.25)]))
 
@@ -185,7 +217,9 @@ class ValidationTests(unittest.TestCase):
 
     def test_incompatible_sort_reports_its_stderr(self):
         a, b = self.vector([1]), self.vector([1])
-        failure = subprocess.CalledProcessError(2, ["sort"], stderr="unsupported -S option")
+        failure = subprocess.CalledProcessError(
+            2, ["sort"], stderr="unsupported -S option"
+        )
         with patch("benchmark_validation.subprocess.run", side_effect=failure):
             difference = compare_vectors(a, b)[0]
         self.assertIn("sort failed", difference)

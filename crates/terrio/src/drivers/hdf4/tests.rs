@@ -447,3 +447,140 @@ fn a_dataset_shorter_than_its_dimensions_is_an_error() {
     assert!(window(&model, &data, 0, &[0, 0], &[5, 30]).is_ok());
     assert!(whole(&model, &data, 1).is_ok());
 }
+
+#[test]
+fn huge_declared_band_counts_are_refused_before_allocating_band_metadata() {
+    // A GDAL-written file patched to declare 400 million bands (as Layout::guessed picks).
+    let mut gdal = hdf("by_gdal");
+    let orig: Vec<u8> = [3_u16.to_be_bytes().as_slice(), &20_u32.to_be_bytes(), &30_u32.to_be_bytes(), &3_u32.to_be_bytes()].concat();
+    let at = gdal.windows(orig.len()).position(|w| w == orig).unwrap();
+    let huge: Vec<u8> = [4_000_000_000_u32, 500_000_000, 400_000_000].into_iter().flat_map(u32::to_be_bytes).collect();
+    gdal[at + 2..at + 2 + huge.len()].copy_from_slice(&huge);
+    assert!(matches!(super::open_lazy_bytes(gdal.clone(), "huge_gdal.hdf", None), Err(crate::Error::ResourceLimit(_))));
+    let capped = crate::config::with_options(&[("TERRIO_MAX_BANDS", "4")], || super::open_lazy_bytes(gdal, "huge_gdal.hdf", None));
+    assert!(matches!(capped, Err(crate::Error::ResourceLimit(ref msg)) if msg.contains("TERRIO_MAX_BANDS")));
+
+    // A plain dataset with calibration (scale_factor + add_offset) and 400 million declared bands.
+    let mut sdd = vec![0, 3];
+    sdd.extend(&huge);
+    sdd.extend([0, 106, 0, 1]);
+    let mut cal = Vec::new();
+    for v in [2.0_f64, 0.0, 1.0, 0.0] {
+        cal.extend(v.to_be_bytes());
+    }
+    cal.extend(21_u32.to_be_bytes());
+    let group: Vec<u8> = [701_u16, 1, 702, 1, 731, 1].into_iter().flat_map(u16::to_be_bytes).collect();
+    let elements: [(u16, u16, &[u8]); 5] = [(106, 1, &[1, 21, 8, 1]), (701, 1, &sdd), (702, 1, &[0]), (731, 1, &cal), (720, 1, &group)];
+    let mut scaled = vec![0x0e, 3, 0x13, 1];
+    scaled.extend((elements.len() as u16).to_be_bytes());
+    scaled.extend(0_u32.to_be_bytes());
+    let mut off = scaled.len() + 12 * elements.len();
+    for (tag, reference, bytes) in elements {
+        scaled.extend(tag.to_be_bytes());
+        scaled.extend(reference.to_be_bytes());
+        scaled.extend((off as u32).to_be_bytes());
+        scaled.extend((bytes.len() as u32).to_be_bytes());
+        off += bytes.len();
+    }
+    for (_, _, bytes) in elements {
+        scaled.extend(bytes);
+    }
+    assert!(matches!(super::open_lazy_bytes(scaled, "huge_scaled.hdf", None), Err(crate::Error::ResourceLimit(_))));
+}
+
+#[test]
+fn partial_imcomp_and_truncated_deflate_are_handled_correctly() {
+    use super::coders::Coder;
+    use super::element::Body;
+
+    // A valid 4x4 IMCOMP image (16 logical bytes) can be read as a 1-byte partial prefix.
+    let raw = vec![0x13_u8, 0xdf, 0, 1];
+    let body = Body::Compressed { len: 16, coder: Coder::Imcomp(4), stored: Box::new(Body::Plain(0..4)) };
+    let mut prefix = [0_u8; 1];
+    body.load_into(&raw, &mut prefix).unwrap();
+    assert_eq!(prefix, [1]);
+
+    // A zlib stream missing its 4-byte Adler-32 trailer fails when reading the full element,
+    // while a partial prefix read still succeeds.
+    let no_trailer = vec![0x78_u8, 0x01, 0x01, 0x01, 0x00, 0xfe, 0xff, 0x41];
+    let full_body = Body::Compressed { len: 1, coder: Coder::Deflate(6), stored: Box::new(Body::Plain(0..no_trailer.len() as u64)) };
+    let mut full = [0_u8; 1];
+    assert!(matches!(full_body.load_into(&no_trailer, &mut full), Err(Error::Format(_))));
+
+    let two_bytes_no_trailer = vec![0x78_u8, 0x01, 0x01, 0x02, 0x00, 0xfd, 0xff, 0x41, 0x42];
+    let partial_body =
+        Body::Compressed { len: 2, coder: Coder::Deflate(6), stored: Box::new(Body::Plain(0..two_bytes_no_trailer.len() as u64)) };
+    let mut one = [0_u8; 1];
+    partial_body.load_into(&two_bytes_no_trailer, &mut one).unwrap();
+    assert_eq!(one, [0x41]);
+}
+
+#[test]
+fn repeated_special_metadata_and_chunk_part_lists_are_bounded() {
+    use super::array::Array;
+    use super::element::{Directory, Meta};
+
+    // Reading a 1-by-16,777,217 sparse chunked array with [1, 1] chunks must fail before allocating
+    // its Part list. Build a minimal chunked special-element record (kind 5) and resolve it.
+    let mut special = vec![0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    special.extend(16_777_217_u32.to_be_bytes());
+    special.extend(1_u32.to_be_bytes());
+    special.extend([0, 0, 0, 1, 0x07, 0xaa, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
+    for (len, chunk) in [(1_u32, 1_u32), (16_777_217_u32, 1_u32)] {
+        special.extend([1_u32, len, chunk].iter().flat_map(|n| n.to_be_bytes()));
+    }
+    special.extend([0, 0, 0, 0]);
+    let mut chunk_file = vec![0x0e_u8, 3, 0x13, 1, 0, 1, 0, 0, 0, 0];
+    let at = (chunk_file.len() + 12) as u32;
+    chunk_file.extend((0x4000_u16 | 702).to_be_bytes());
+    chunk_file.extend(1_u16.to_be_bytes());
+    chunk_file.extend(at.to_be_bytes());
+    chunk_file.extend((special.len() as u32).to_be_bytes());
+    chunk_file.extend(&special);
+    let meta = Meta::in_blocks(&chunk_file);
+    let dir = Directory::read(&meta).unwrap();
+    let body = dir.resolve(&meta, (702, 1)).unwrap();
+    let array = Array { body, shape: vec![1, 16_777_217], size: 1, big: true, fill: vec![0], turned: false, grows: false };
+    let wanted = Wanted { start: &[0, 0], count: &[1, 16_777_217], to: &[16_777_217, 1] };
+    assert!(matches!(array.read::<u8>(&dir, &chunk_file, &wanted, None, None), Err(Error::TooLarge(_))));
+
+    // Repeated loads of a special linked metadata body (even with table=0) are charged cumulatively.
+    let linked_head: Vec<u8> =
+        [1_u16.to_be_bytes().as_slice(), &(4_u32 << 20).to_be_bytes(), &4096_u32.to_be_bytes(), &1_u32.to_be_bytes(), &0_u16.to_be_bytes()]
+            .concat();
+    let mut file = vec![0x0e_u8, 3, 0x13, 1, 0, 1, 0, 0, 0, 0];
+    let at = (file.len() + 12) as u32;
+    file.extend((0x4000_u16 | 1963).to_be_bytes());
+    file.extend(1_u16.to_be_bytes());
+    file.extend(at.to_be_bytes());
+    file.extend((linked_head.len() as u32).to_be_bytes());
+    file.extend(&linked_head);
+    let meta = Meta::in_blocks(&file);
+    let dir = Directory::read(&meta).unwrap();
+    let mut hits = 0;
+    let mut refused = false;
+    for _ in 0..8 {
+        match dir.bytes(&meta, (1963, 1)) {
+            Ok(_) => hits += 1,
+            Err(Error::TooLarge(_)) => {
+                refused = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    assert!(hits >= 1 && refused, "expected cumulative budget refusal after {hits} loads");
+}
+
+#[test]
+fn file_authored_subdataset_attributes_are_ignored() {
+    let mut items = super::Items::default();
+    items.add(&[
+        super::Attribute::text("SUBDATASET_1_NAME", b"/etc/passwd"),
+        super::Attribute::text("SUBDATASET_1_DESC", b"forged"),
+        super::Attribute::text("title", b"kept"),
+    ]);
+    let list = items.sorted();
+    assert_eq!(list, vec![("title".to_string(), "kept".to_string())]);
+    assert!(crate::formats::RasterDriver::HDF4.reads_by_window());
+}

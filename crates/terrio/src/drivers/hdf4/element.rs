@@ -100,13 +100,10 @@ impl<'a> Meta<'a> {
         Self { src, blocks: None, taken: Cell::new(0) }
     }
 
-    pub fn bytes(&self, at: u64, len: u64) -> Result<Vec<u8>> {
-        let end = at.checked_add(len).ok_or(Error::Truncated { at })?;
+    /// Charges `len` metadata bytes against both the per-record limit and the cumulative budget.
+    pub fn charge(&self, len: u64) -> Result<()> {
         if len > MAX_META {
             return Err(Error::TooLarge(format!("a record of {len} bytes in the file's directory")));
-        }
-        if end > self.src.len() {
-            return Err(Error::Truncated { at });
         }
         // Records of a sound file don't overlap, and few are looked at more than once.
         let taken = self.taken.get().saturating_add(len);
@@ -114,6 +111,15 @@ impl<'a> Meta<'a> {
             return Err(Error::TooLarge("the records of the file's directory overlap: together they are far larger than the file".into()));
         }
         self.taken.set(taken);
+        Ok(())
+    }
+
+    pub fn bytes(&self, at: u64, len: u64) -> Result<Vec<u8>> {
+        let end = at.checked_add(len).ok_or(Error::Truncated { at })?;
+        if end > self.src.len() {
+            return Err(Error::Truncated { at });
+        }
+        self.charge(len)?;
         let Some(blocks) = &self.blocks else { return Ok(self.src.read(at, len as usize)?.into_owned()) };
         let file = self.src.len();
         let mut out = Vec::new();
@@ -285,9 +291,7 @@ impl Directory {
 
     /// All of a small body.
     fn load(&self, meta: &Meta<'_>, body: &Body) -> Result<Vec<u8>> {
-        if body.len() > MAX_META {
-            return Err(Error::TooLarge(format!("a record of {} bytes in the file's directory", body.len())));
-        }
+        meta.charge(body.len())?;
         body.load(meta.src, body.len() as usize)
     }
 
@@ -701,12 +705,23 @@ impl Body {
                 }
                 None => return format_error("an element is shorter than its values"),
             },
-            Coder::Deflate(_) => return inflate(&raw, out),
+            Coder::Deflate(_) => return inflate(&raw, out, len as u64 == *whole),
             Coder::Rle => coders::rle(&raw, len, 3, 1),
             Coder::RasterRle => coders::rle(&raw, len, 0, 0),
             Coder::NBit(coder) => coders::nbit(&raw, len, coder),
             Coder::Huffman(trees) => coders::huffman(&raw, len, *trees),
-            Coder::Imcomp(width) => coders::imcomp(&raw, len, *width),
+            Coder::Imcomp(width) => {
+                let Some(group) = usize::try_from(*width).ok().and_then(|w| w.checked_mul(4)).filter(|&g| g > 0) else {
+                    return format_error("an image's size isn't a multiple of its blocks'");
+                };
+                if !whole.is_multiple_of(group as u64) {
+                    return format_error("an image's size isn't a multiple of its blocks'");
+                }
+                let decode_len = len.div_ceil(group).saturating_mul(group).min(usize::try_from(*whole).unwrap_or(usize::MAX));
+                let mut unpacked = coders::imcomp(&raw, decode_len, *width)?;
+                unpacked.truncate(len);
+                Ok(unpacked)
+            }
             Coder::Szip(coder) => coders::szip(&raw, len, *whole, coder),
             Coder::Other(name) => return Err(Error::Unsupported(format!("values compressed with {name} can't be read"))),
         }?;
@@ -716,15 +731,26 @@ impl Body {
     }
 }
 
-/// Fills `out` with the first bytes of a zlib stream. Its checksum is only checked where `out` takes
-/// all of it.
-fn inflate(raw: &[u8], out: &mut [u8]) -> Result<()> {
+/// Fills `out` with the first bytes of a zlib stream. When `full` is true (`out` covers the whole
+/// element), requires the stream and its Adler-32 trailer to complete.
+fn inflate(raw: &[u8], out: &mut [u8], full: bool) -> Result<()> {
     use crate::deflate_decompress::Error as E;
-    let result = crate::deflate_decompress::Inflater::zlib().read(raw, out, 0);
-    match result {
-        Ok((_, written)) if written == out.len() => Ok(()),
-        Ok(_) => format_error("compressed data ends early"),
-        Err(E::Checksum) => format_error("compressed data doesn't match its checksum"),
-        Err(_) => format_error("compressed data isn't a Deflate stream"),
+    let mut inflater = crate::deflate_decompress::Inflater::zlib();
+    let map_err = |e| match e {
+        E::Checksum => Error::Format("compressed data doesn't match its checksum".into()),
+        _ => Error::Format("compressed data isn't a Deflate stream".into()),
+    };
+    let (consumed, written) = inflater.read(raw, out, 0).map_err(map_err)?;
+    if written != out.len() {
+        return format_error("compressed data ends early");
     }
+    if full && !inflater.is_done() {
+        if let Some(rest) = raw.get(consumed..) {
+            let _ = inflater.read(rest, &mut [], 0).map_err(map_err)?;
+        }
+        if !inflater.is_done() {
+            return format_error("compressed data ends early");
+        }
+    }
+    Ok(())
 }
