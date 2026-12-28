@@ -1116,7 +1116,7 @@ impl LazyRaster {
                 let inputs = Inputs { nodata: &nodata, integer_nodata: &integer_nodata, maxima: maxima.as_deref(), palettes: &palettes };
                 resample(&resampled, inputs, read.buffer_type, sample_bytes, read.cancel.as_ref(), &mut |w| {
                     let data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
-                    let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
+                    let masks = self.weights(w, request.level, &bands, kinds, (&nodata, &integer_nodata), &data)?;
                     Ok((data, masks))
                 })
             }
@@ -1141,14 +1141,15 @@ impl LazyRaster {
     }
 
     /// The weights of some bands' pixels `data` over a window of a level, as their mask bands
-    /// there give them: the nodata value, 0 for invalid pixels, or alpha values.
+    /// there give them: the nodata value (with the exact one of 64-bit integers, looked up once
+    /// for the read), 0 for invalid pixels, or alpha values.
     fn weights(
         &mut self,
         window: Window,
         level: Option<usize>,
         bands: &[usize],
         kinds: &[MaskKind],
-        nodata: &[Option<f64>],
+        (nodata, integer_nodata): (&[Option<f64>], &[Option<i128>]),
         data: &RasterData,
     ) -> Result<Vec<Mask>> {
         let n = window.width * window.height;
@@ -1159,7 +1160,7 @@ impl LazyRaster {
             out.push(match *kind {
                 MaskKind::AllValid => Mask::All,
                 MaskKind::Nodata => match nodata[k] {
-                    Some(nd) => Mask::Nodata(nd, exact_nodata(self.band_integer_nodata(bands[k], level), Some(nd))),
+                    Some(nd) => Mask::Nodata(nd, integer_nodata[k]),
                     None => Mask::All,
                 },
                 MaskKind::PerDataset => {
