@@ -2451,8 +2451,11 @@ fn quoted_reply(body: &[u8], names: &[&str]) -> String {
     loop {
         let end = (0..=window.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
         let (excerpt, consumed) = redacted(&text[..end], &echo_spans(&text[..end], &needles), 300);
+        // An echo written with XML references spans up to MAX_XML_REFERENCE bytes for each of its
+        // needle's.
+        let echo = if text[..end].contains('&') { longest.saturating_mul(crate::vsi::listing::MAX_XML_REFERENCE) } else { longest };
         // Each echo that starts in what the excerpt was read from ends within the window.
-        if end == text.len() || consumed + longest <= end {
+        if end == text.len() || consumed.saturating_add(echo) <= end {
             return excerpt.trim().to_string();
         }
         window *= 2;
@@ -2461,19 +2464,25 @@ fn quoted_reply(body: &[u8], names: &[&str]) -> String {
 
 /// `text`, a service's reply, without what follows the `?` or `#` of the request's own `names` (an
 /// object key, which may hold one, or a URL, whose query may hold a signature) wherever the reply
-/// repeats them: each echo, raw, XML-escaped, percent-decoded or percent-encoded, is shown up to
-/// its `?` or `#` (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter
-/// value long enough to be a credential (8 bytes or more) is redacted wherever else the reply
-/// repeats it, however it escapes the parameters around it. Echoes are found in `text` as given,
-/// and those that overlap are redacted as one, whatever the order of `names`.
+/// repeats them: each echo, raw, XML-escaped (with entities or character references, `&quot;`,
+/// `&#34;`, `&#x22;`), percent-decoded or percent-encoded, is shown up to its `?` or `#`
+/// (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter value long
+/// enough to be a credential (8 bytes or more) is redacted wherever else the reply repeats it,
+/// however it escapes the parameters around it. Echoes are found in `text` as XML reads it
+/// ([`xml_view`]), and those that overlap are redacted as one, whatever the order of `names`.
 fn echoes_redacted(text: &str, names: &[&str]) -> String {
     redacted(text, &echo_spans(text, &echo_needles(names)), usize::MAX).0
 }
 
-/// What [`echoes_redacted`] looks for, in ASCII lowercase, each with the length of the separator
-/// shown before its `<redacted>`.
+/// What [`echoes_redacted`] looks for, as [`xml_view`] reads it, each with the length of the
+/// separator shown before its `<redacted>`.
 fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
     let mut needles = Vec::new();
+    // The view holds an escaped echo of a form as the form, and a raw one as the form reads as XML.
+    let mut push = |separator: usize, form: String| {
+        needles.push((separator, xml_view(&form).0));
+        needles.push((separator, form.to_ascii_lowercase()));
+    };
     for name in names {
         let Some(at) = name.find(['?', '#']) else { continue };
         let (separator, private) = (&name[at..=at], &name[at + 1..]);
@@ -2481,15 +2490,11 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
             continue;
         }
         let encoded = if separator == "?" { "%3F" } else { "%23" };
-        let escaped =
-            private.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
         let decoded = crate::vsi::listing::percent_decoded(private);
         let sent = crate::vsi::listing::uri_encode(private, false);
         let sent_slashes = crate::vsi::listing::uri_encode(private, true);
-        for (separator, form) in
-            [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)]
-        {
-            needles.push((separator.len(), format!("{separator}{form}").to_ascii_lowercase()));
+        for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
+            push(separator.len(), format!("{separator}{form}"));
         }
         for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= 8) {
             for form in [
@@ -2498,7 +2503,7 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
                 crate::vsi::listing::uri_encode(value, false),
                 crate::vsi::listing::uri_encode(value, true),
             ] {
-                needles.push((0, form.to_ascii_lowercase()));
+                push(0, form);
             }
         }
     }
@@ -2507,16 +2512,17 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
     needles
 }
 
-/// Where `text` holds the `needles`, ASCII case aside: each occurrence from the end of its
-/// separator to its own end, in order, those that overlap or touch merged.
+/// Where `text` holds the `needles`, ASCII case aside, as XML reads it ([`xml_view`]): each
+/// occurrence from the end of its separator to its own end, in order, those that overlap or touch
+/// merged.
 fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
-    let lower = text.to_ascii_lowercase();
+    let (view, referenced) = xml_view(text);
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (separator, needle) in needles {
         let mut from = 0;
-        while let Some(at) = lower[from..].find(needle.as_str()).map(|i| from + i) {
+        while let Some(at) = view[from..].find(needle.as_str()).map(|i| from + i) {
             spans.push((at + separator, at + needle.len()));
-            from = at + lower[at..].chars().next().map_or(1, char::len_utf8);
+            from = at + view[at..].chars().next().map_or(1, char::len_utf8);
         }
     }
     spans.sort_unstable();
@@ -2527,7 +2533,45 @@ fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
             _ => merged.push((start, end)),
         }
     }
+    if referenced {
+        view_to_text(text, merged.iter_mut().flat_map(|(start, end)| [start, end]));
+    }
     merged
+}
+
+/// `text` as XML reads it, each of its references (`&quot;`, `&#34;`, `&#x22;`) replaced by its
+/// character ([`crate::vsi::listing::xml_reference`]), in ASCII lowercase; and whether it held one.
+fn xml_view(text: &str) -> (String, bool) {
+    let mut view = String::with_capacity(text.len());
+    let (mut rest, mut referenced) = (text, false);
+    while let Some(at) = rest.find('&') {
+        view.push_str(&rest[..at]);
+        let reference = crate::vsi::listing::xml_reference(&rest[at..]);
+        referenced |= reference.is_some();
+        let (c, length) = reference.unwrap_or(('&', 1));
+        view.push(c);
+        rest = &rest[at + length..];
+    }
+    view.push_str(rest);
+    view.make_ascii_lowercase();
+    (view, referenced)
+}
+
+/// Moves `offsets` of [`xml_view`]`(text)`, in order, to the offsets of `text` they read from.
+fn view_to_text<'a>(text: &str, offsets: impl Iterator<Item = &'a mut usize>) {
+    let mut offsets = offsets.peekable();
+    // How many bytes more `text` holds than its view, up to the next reference.
+    let (mut shift, mut from) = (0, 0);
+    while let Some(at) = text[from..].find('&').map(|i| from + i) {
+        from = at + 1;
+        let Some((c, length)) = crate::vsi::listing::xml_reference(&text[at..]) else { continue };
+        while let Some(offset) = offsets.next_if(|offset| **offset <= at - shift) {
+            *offset += shift;
+        }
+        shift += length - c.len_utf8();
+        from = at + length;
+    }
+    offsets.for_each(|offset| *offset += shift);
 }
 
 /// `text` with each of its `spans` (in order, apart) shown as `<redacted>`, cut to `limit` bytes on
@@ -5677,13 +5721,15 @@ pub(crate) mod tests {
     }
 
     /// Catches a service's reply, quoted in an error, repeating what follows the `?` or `#` of the
-    /// request's own names (an object key, a URL): each echo, raw, XML-escaped, percent-decoded or
-    /// percent-encoded (in either case), is shown up to its `?` or `#`, and a credential-length
-    /// value escaped otherwise is redacted; the rest of the reply, a short value elsewhere, and a
-    /// name without a query stay as they are. Echoes that overlap (a name's query the start of
+    /// request's own names (an object key, a URL): each echo, raw, XML-escaped (with entities or
+    /// decimal, hexadecimal or zero-padded character references, as serializers write quotes and
+    /// apostrophes; also of a name that holds a reference), percent-decoded or percent-encoded (in
+    /// either case), is shown up to its `?` or `#`, and a credential-length value escaped otherwise
+    /// is redacted, a quoted one too; the rest of the reply, a short value elsewhere, and a name
+    /// without a query stay as they are. Echoes that overlap (a name's query the start of
     /// another's, a value the start of another, a value repeated over itself) are redacted whole,
     /// whatever the names' order, and no part of a token is left at the excerpt's end, also when
-    /// an echo runs past the reply's first 4096 bytes.
+    /// an echo, raw or written with references, runs past the reply's first 4096 bytes.
     #[test]
     fn quoted_replies_show_the_requests_names_without_what_follows_their_query() {
         let key = "dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN";
@@ -5715,6 +5761,12 @@ pub(crate) mod tests {
             ("<Code>AccessDenied</Code><Key>plain.tif</Key>", "plain.tif", "<Code>AccessDenied</Code><Key>plain.tif</Key>"),
             ("<Message>ABABABABAB</Message>", "x.tif?k=ABABABAB", "<Message><redacted></Message>"),
             ("<Message>sig=AB%2FCD1234</Message>", "x.tif?sig=AB/CD1234", "<Message>sig=<redacted></Message>"),
+            ("<Key>q.tif?n=&#34;FAKE&#34;&amp;sig=1</Key>", "q.tif?n=\"FAKE\"&sig=1", "<Key>q.tif?<redacted></Key>"),
+            ("<Key>q.tif?n=&#x27;FAKE&#X27;&#038;sig=1</Key>", "q.tif?n='FAKE'&sig=1", "<Key>q.tif?<redacted></Key>"),
+            ("<Key>q.tif?n=\"FAKE\"&amp;sig=1</Key>", "q.tif?n=\"FAKE\"&sig=1", "<Key>q.tif?<redacted></Key>"),
+            ("<Message>sig=&#34;FAKE-TOKEN&#34;</Message>", "x.tif?sig=\"FAKE-TOKEN\"", "<Message>sig=<redacted></Message>"),
+            (r#"{"url":"/api?a=1&amp;sig=FAKE"}"#, "/api?a=1&amp;sig=FAKE", r#"{"url":"/api?<redacted>"}"#),
+            ("<Key>a.tif?n=1&amp;amp;sig=FAKE</Key>", "a.tif?n=1&amp;sig=FAKE", "<Key>a.tif?<redacted></Key>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
         }
@@ -5746,6 +5798,9 @@ pub(crate) mod tests {
         assert_eq!(quoted, format!("{near}dem.tif?"));
         let long = format!("k.tif?sig=FAKE{}", "A".repeat(5000));
         let quoted = quoted_reply(format!("<Key>{long}</Key>").repeat(3).as_bytes(), &[&long]);
+        assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));
+        let quotes = format!("k.tif?sig=FAKE{}", "\"".repeat(1000));
+        let quoted = quoted_reply(format!("<Key>k.tif?sig=FAKE{}</Key>", "&#34;".repeat(1000)).repeat(3).as_bytes(), &[&quotes]);
         assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));
         let (base, _) = test_routes(vec![(
             "/api".into(),
