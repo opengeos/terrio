@@ -1,5 +1,7 @@
 """spatial_join against GeoPandas' sjoin, from data in memory and from files."""
 
+import json
+
 import numpy as np
 import pytest
 
@@ -86,11 +88,14 @@ def test_embeddings_joined_from_a_file_stay_lists(tmp_path, extension):
     table = pa.table({"embedding": embedding, "geometry": pa.array(geometry, pa.binary())})
     pq.write_table(table.replace_schema_metadata({b"geo": geo}), right)
     assert terrio.spatial_join(src, right, dst, how="left") is None
-    joined = pq.read_table(dst)
-    assert joined["label"].to_pylist() == ["a", "b", "b", "c"]
-    assert joined.schema.field("embedding").type == pa.list_(pa.float32(), 3)
-    expected = pa.chunked_array([embedding.take(pa.array([0, 0, 1, None]))])
-    assert joined["embedding"].to_pylist() == expected.to_pylist()
+    assert pq.read_table(dst, columns=["label"])["label"].to_pylist() == ["a", "b", "b", "c"]
+    assert pq.read_schema(dst).field("embedding").type == pa.list_(pa.float32(), 3)
+    expected = embedding.take(pa.array([0, 0, 1, None])).to_pylist()
+    joined = terrio.open_vector(dst)[0].columns()["embedding"]
+    assert [value and json.loads(value) for value in joined] == expected
+    # Older versions (20, 23) cannot read null lists of fixed size, even from their own files.
+    if int(pa.__version__.split(".")[0]) >= 26:
+        assert pq.read_table(dst)["embedding"].to_pylist() == expected
 
 
 def test_refuses_what_it_cannot_join(tmp_path):
