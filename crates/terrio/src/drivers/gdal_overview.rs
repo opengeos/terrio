@@ -2574,9 +2574,16 @@ pub(crate) fn converted(data: RasterData, t: DataType) -> RasterData {
     if data.data_type() == t {
         return data;
     }
-    let mut vals = data.to_f64_vec();
-    round_to(t, &mut vals, false);
-    RasterData::from_f64_vec(t, vals)
+    match (data, t) {
+        // Not through `f64`, which rounds values past 2^53.
+        (RasterData::I64(v), DataType::U64) => RasterData::U64(v.into_iter().map(|v| v.max(0) as u64).collect()),
+        (RasterData::U64(v), DataType::I64) => RasterData::I64(v.into_iter().map(|v| i64::try_from(v).unwrap_or(i64::MAX)).collect()),
+        (data, _) => {
+            let mut vals = data.to_f64_vec();
+            round_to(t, &mut vals, false);
+            RasterData::from_f64_vec(t, vals)
+        }
+    }
 }
 
 /// The largest value of samples of `bits` bits of an unsigned type (GDAL's `NBITS`), when they

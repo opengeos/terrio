@@ -2201,6 +2201,10 @@ mod tests {
         };
         let out = translate(&source, &options).unwrap();
         assert!(matches!(&out.raster.data, RasterData::U64(v) if v[..] == [NODATA as u64, 5]), "{:?}", out.raster.data.to_f64_vec());
+        // Mode picks a valid value, as exact.
+        source.raster.data = RasterData::I64(vec![NODATA + 2, NODATA + 2, 4, 4]);
+        let out = translate(&source, &TranslateOptions { resampling: Some(Resampling::Mode), ..options }).unwrap();
+        assert!(matches!(&out.raster.data, RasterData::U64(v) if v[..] == [NODATA as u64 + 2, 4]), "{:?}", out.raster.data.to_f64_vec());
     }
 
     /// GDAL 3.13.3 reads a resized output of another type from the overview `RasterIO` chooses.
