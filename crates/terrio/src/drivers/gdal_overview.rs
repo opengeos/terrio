@@ -1474,7 +1474,7 @@ fn average_span(start: f64, end: f64, min: i64, max: i64) -> (i64, i64) {
 /// Each intersecting pixel contributes equally. Alpha zero and the declared nodata
 /// index exclude an entry from both the footprint and the RGB nearest-color search.
 /// As GDAL's `GDALResampleChunk_AverageOrRMS_T` palette branch does, mixed validity
-/// masks are ignored here; `read_t` separately skips wholly invalid RasterIO blocks.
+/// masks are ignored here; `read_blocks` separately skips wholly invalid RasterIO blocks.
 fn average_palette<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T], palette: &[[u8; 4]]) -> Vec<f64> {
     let nodata = a.nodata.map(T::cast).map(AvgSrc::d);
     let excluded = nodata.filter(|_| a.nodata.is_some_and(|v| v >= 0.0)).map(|v| v as usize);
@@ -2521,7 +2521,7 @@ impl ResampledRead {
 pub(crate) enum Mask {
     All,
     /// Those without this nodata value, or without the exact one of a 64-bit integer band, as
-    /// `GDALNoDataMaskBand` tells them: all of them when the band's type cannot hold the value.
+    /// `GDALNoDataMaskBand` tells them: every pixel is valid when the band's type cannot hold the value.
     Nodata(f64, Option<i128>),
     /// Their weights, 0 for an invalid pixel.
     Weights(Vec<u8>),
@@ -2882,6 +2882,69 @@ mod tests {
             BlockMask::Valid => None,
             BlockMask::Masked => Some(vec![0; values.len()]),
             BlockMask::Mixed(weights) => Some(weights),
+        }
+    }
+
+    /// A block without a valid pixel is filled with the nodata value in the buffer's type: rounded and
+    /// clamped to it, as GDAL 3.13.3 gives it, but exact between 64-bit integers, where GDAL goes
+    /// through `f64`. Mode, which picks a value of the source, gives the same.
+    #[test]
+    fn a_block_without_valid_pixels_is_the_nodata_value_in_the_buffers_type() {
+        let two53 = 1i64 << 53;
+        let exact = two53 + 1;
+        // The pixels, all of them nodata, the nodata value, the exact one, and what each buffer holds.
+        let cases = [
+            (
+                RasterData::U8(vec![255; 16]),
+                255.0,
+                None,
+                vec![RasterData::I8(vec![127]), RasterData::U16(vec![255]), RasterData::F32(vec![255.0])],
+            ),
+            (
+                RasterData::I16(vec![-9999; 16]),
+                -9999.0,
+                None,
+                vec![RasterData::U8(vec![0]), RasterData::U64(vec![0]), RasterData::F32(vec![-9999.0])],
+            ),
+            (
+                RasterData::F32(vec![-1.5e30; 16]),
+                f64::from(-1.5e30f32),
+                None,
+                vec![RasterData::I16(vec![i16::MIN]), RasterData::F64(vec![f64::from(-1.5e30f32)])],
+            ),
+            (
+                RasterData::I64(vec![exact; 16]),
+                exact as f64,
+                Some(exact.into()),
+                vec![RasterData::I64(vec![exact]), RasterData::U64(vec![exact as u64]), RasterData::F64(vec![two53 as f64])],
+            ),
+            (RasterData::I64(vec![-5; 16]), -5.0, Some(-5), vec![RasterData::U64(vec![0]), RasterData::I32(vec![-5])]),
+            (
+                RasterData::U64(vec![u64::MAX; 16]),
+                u64::MAX as f64,
+                Some(u64::MAX.into()),
+                vec![RasterData::U64(vec![u64::MAX]), RasterData::I64(vec![i64::MAX]), RasterData::U8(vec![255])],
+            ),
+        ];
+        for method in ["average", "bilinear", "mode"] {
+            let read = crate::ops::rasterio::ResampledWindow {
+                resampling: method.into(),
+                raster: (4, 4),
+                window: (0, 0, 4, 4),
+                fwindow: (0.0, 0.0, 4.0, 4.0),
+                buf: (1, 1),
+                block_width: 4,
+                dataset: false,
+            };
+            for (pixels, nodata, integer_nodata, expected) in &cases {
+                for expected in expected {
+                    let mut out = RasterData::new_filled(expected.data_type(), 1, 1.0);
+                    let inputs = BandResampling { nodata: Some(*nodata), integer_nodata: *integer_nodata, palette: &[] };
+                    let mask = [Mask::Nodata(*nodata, *integer_nodata)];
+                    read.read().unwrap().read_rows_into(pixels, (0, 0, 4, 4), 0..1, &mask, inputs, 0..1, &mut out, (0, 1), None).unwrap();
+                    assert_eq!(format!("{out:?}"), format!("{expected:?}"), "{method} of {:?}", pixels.data_type());
+                }
+            }
         }
     }
 

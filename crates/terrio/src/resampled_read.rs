@@ -1936,8 +1936,9 @@ fn resample(
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
         if let Some(t) = buffer {
-            // The output, the strip's rows of it, a band's `f64` results (its blocks', then gathered), the
-            // strip with a mask for each band, and what the kernels hold.
+            // The output; for the strip, a band's results before they are stored and, as a margin, its rows
+            // of the output, which are written in place; the source strip with a mask for each band; and
+            // what the kernels hold.
             let what = "a resampled read";
             let output = fallible::len(&[bands, bw, bh, t.size_bytes()], what)?;
             let strip = fallible::len(&[bw, rows.len(), KERNEL_RESULT_BYTES + bands * t.size_bytes()], what)?;
