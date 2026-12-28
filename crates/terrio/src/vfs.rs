@@ -125,7 +125,7 @@ pub(crate) fn invalid_store_location(name: &str) -> Option<String> {
         return None;
     }
     let name = crate::vsi::redact_diagnostic_location(name);
-    Some(format!("'{name}' is not a valid {store} location: it holds a `:` or `@` in or before the name of its {part}"))
+    Some(format!("'{name}' is not a valid {store} location: the name of its {part} holds a colon or an at sign"))
 }
 
 /// Why a name that looks like an Azure location is not one, for names [`Location::parse`] leaves

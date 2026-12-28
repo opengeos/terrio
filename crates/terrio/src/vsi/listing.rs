@@ -103,7 +103,7 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
         let azure = ["az://", "azure://", "/vsiaz/", "/vsiaz_streaming/", "/vsiadls/", "/vsiadls_streaming/"];
         if url[end..].starts_with('/') && azure.iter().any(|prefix| url[..authority].ends_with(prefix)) {
             let next = end + 1;
-            let end = url[next..].find(['/', '?', '#']).map_or(url.len(), |end| next + end);
+            let end = url[next..].find(['/', '?', '#', '\'', '"', '`']).map_or(url.len(), |end| next + end);
             if let Some(after) = password_end(&url[next..end]) {
                 redacted.push_str(&url[copied..next]);
                 copied = next + after;
@@ -972,6 +972,7 @@ mod tests {
             ("/vsiaz/account/user:FAKE@container", "/vsiaz/account/container"),
             ("az://u:FAKE@account/user:FAKE@container/a.tif?sig=FAKE", "az://account/container/a.tif?<redacted>"),
             ("/vsiaz/container/v@2/a.tif", "/vsiaz/container/v@2/a.tif"),
+            ("'az://container/a.tif' holds a `:` or `@`", "'az://container/a.tif' holds a `:` or `@`"),
             ("gs://bucket/a:b@c/d.tif", "gs://bucket/a:b@c/d.tif"),
         ] {
             assert_eq!(super::redact_url(name), shown);
