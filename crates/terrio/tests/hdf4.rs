@@ -206,6 +206,64 @@ fn the_hdf4_entry_opens_these_files_alone() {
     ] {
         assert!(error.to_string().contains("is not an HDF4 file"), "{error}");
     }
-    assert!(terrio::hdf4::open(&fixture("hdf4/none.hdf")).is_err());
+    let missing = terrio::hdf4::open(&fixture("hdf4/none.hdf")).err().unwrap();
+    assert!(!missing.to_string().contains("is not an HDF4 file"), "{missing}");
     assert!(terrio::hdf4::open_bytes(bytes[..100].to_vec(), "cut.hdf").is_err());
+
+    // Archive members without a subdataset selector open directly, while non-HDF4 members fail cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("bundle.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut archive = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        archive.start_file("grids.hdf", opts).unwrap();
+        std::io::Write::write_all(&mut archive, &bytes).unwrap();
+        archive.start_file("note.txt", opts).unwrap();
+        std::io::Write::write_all(&mut archive, b"not hdf4").unwrap();
+        archive.finish().unwrap();
+    }
+    let member = format!("/vsizip/{}/grids.hdf", zip_path.display());
+    assert_eq!(window(terrio::hdf4::open(&member).unwrap()), window(LazyRaster::open(&file).unwrap()));
+    let bad_member = format!("/vsizip/{}/note.txt", zip_path.display());
+    let err = terrio::hdf4::open(&bad_member).err().unwrap();
+    assert!(err.to_string().contains("is not an HDF4 file"), "{err}");
+
+    // Allow-list: `open_bytes` applies the same by-name policy as `open` and `open_raster_lazy_bytes`.
+    struct PopScope;
+    impl Drop for PopScope {
+        fn drop(&mut self) {
+            terrio::config::pop_scope();
+        }
+    }
+    terrio::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("HDF4".to_string()))]));
+    let _guard = PopScope;
+    assert!(terrio::hdf4::open_bytes(bytes.clone(), "a.hdf").is_ok());
+    assert!(terrio::hdf4::open_bytes(bytes.clone(), &grid("a.hdf", "MOD Grid", "ybx")).is_ok());
+    let refused = terrio::hdf4::open_bytes(bytes, "a.tif").err().unwrap();
+    assert!(matches!(refused, terrio::Error::Unsupported(_)), "{refused}");
+}
+
+/// Over HTTP, [`terrio::hdf4::open`] opens URLs without a `.hdf` extension and propagates server errors.
+#[cfg(feature = "remote")]
+#[test]
+fn the_hdf4_entry_handles_remote_urls_without_extension_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(fixture("hdf4/grids.hdf"), dir.path().join("payload.dat")).unwrap();
+    std::fs::write(dir.path().join("other.dat"), b"plain text").unwrap();
+    let (url, _, _) = serve::serve(dir.path().to_path_buf());
+
+    let mut remote = terrio::hdf4::open(&format!("{url}/payload.dat")).unwrap();
+    let mut local = LazyRaster::open(&fixture("hdf4/grids.hdf")).unwrap();
+    let all = Window::new(0, 0, local.width(), local.height());
+    assert_eq!(
+        remote.read_window(all, &WindowOptions::default()).unwrap().raster.data.to_f64_vec(),
+        local.read_window(all, &WindowOptions::default()).unwrap().raster.data.to_f64_vec(),
+    );
+
+    let wrong = terrio::hdf4::open(&format!("{url}/other.dat")).err().unwrap();
+    assert!(wrong.to_string().contains("is not an HDF4 file"), "{wrong}");
+
+    let missing = terrio::hdf4::open(&format!("{url}/missing.hdf")).err().unwrap();
+    assert!(!missing.to_string().contains("is not an HDF4 file"), "{missing}");
 }

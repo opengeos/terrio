@@ -5,7 +5,7 @@
 //! as a web page, stays smaller by calling these.
 
 use crate::formats::{Kind, RasterDriver};
-use crate::{Error, LazyRaster, Result};
+use crate::{LazyRaster, Result};
 
 /// Opens an HDF4 file, or one of its subdatasets by the name [`LazyRaster::subdatasets`] gives, as
 /// [`LazyRaster::open`] does, without looking for `.ovr` and `.msk` files beside it.
@@ -15,7 +15,7 @@ use crate::{Error, LazyRaster, Result};
 /// When the file can't be read, isn't an HDF4 file, or declares more than the limits set allow.
 pub fn open(path: &str) -> Result<LazyRaster> {
     crate::formats::check_allowed(path, Some(Kind::Raster))?;
-    let raster = crate::drivers::hdf4::open_lazy(path).unwrap_or_else(|| Err(not_hdf4(path)))?;
+    let raster = crate::drivers::hdf4::open_lazy_only(path)?;
     crate::declared::check_lazy(&raster)?;
     Ok(raster)
 }
@@ -26,16 +26,13 @@ pub fn open(path: &str) -> Result<LazyRaster> {
 ///
 /// As [`open`].
 pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {
+    crate::formats::check_allowed_bytes(name, &bytes, Some(Kind::Raster))?;
     if !crate::drivers::hdf4::shows_hdf4(&bytes) {
-        return Err(not_hdf4(name));
+        return Err(crate::drivers::hdf4::not_hdf4(name));
     }
     crate::drivers::check_recognised(RasterDriver::HDF4, name)?;
     let (file, selected) = crate::drivers::hdf4::parse_subdataset(name).map_or((name.to_string(), None), |(f, s)| (f, Some(s)));
     let raster = crate::drivers::hdf4::open_lazy_bytes(bytes, &file, selected.as_ref())?;
     crate::declared::check_lazy(&raster)?;
     Ok(raster)
-}
-
-fn not_hdf4(name: &str) -> Error {
-    Error::InvalidData(format!("'{}' is not an HDF4 file", crate::vsi::redact_diagnostic_location(name)))
 }
