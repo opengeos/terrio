@@ -76,6 +76,10 @@ pub(crate) struct Topic {
     pub extends: Option<String>,
     /// `OID AS` or `BASKET OID AS`: the objects or baskets of the topic have explicit identifiers.
     pub has_oid: bool,
+    /// `OID AS INTERLIS.UUIDOID;` alone (not counted in `has_oid`).
+    pub uuid_oid: bool,
+    /// The topics named by `DEPENDS ON`.
+    pub depends: Vec<String>,
     pub domains: Vec<Domain>,
     /// Classes and structures.
     pub classes: Vec<Class>,
@@ -1041,10 +1045,36 @@ impl Parser {
                         return Ok(topic);
                     }
                     "OID" | "BASKET" => {
-                        topic.has_oid = true;
+                        // `OID AS INTERLIS.UUIDOID;` is the one form `--ili2db` writes: a `T_Ili_Tid TEXT(36)` column.
+                        let uuid = matches!(
+                            (self.peek_at(0), self.peek_at(1), self.peek_at(2), self.peek_at(3), self.peek_at(4), self.peek_at(5)),
+                            (
+                                Some(Tok::Id(o)),
+                                Some(Tok::Id(a)),
+                                Some(Tok::Id(i)),
+                                Some(Tok::Sym(".")),
+                                Some(Tok::Id(u)),
+                                Some(Tok::Sym(";"))
+                            ) if o == "OID" && a == "AS" && i == "INTERLIS" && u == "UUIDOID"
+                        );
+                        if uuid {
+                            topic.uuid_oid = true;
+                        } else {
+                            topic.has_oid = true;
+                        }
                         self.skip_statement()?;
                     }
-                    "DEPENDS" => self.skip_statement()?,
+                    "DEPENDS" => {
+                        self.i += 1;
+                        self.expect_kw("ON")?;
+                        loop {
+                            topic.depends.push(self.qname()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym(";")?;
+                    }
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
                     "ASSOCIATION" => {
                         let mut association = self.association()?;
