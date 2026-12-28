@@ -600,6 +600,9 @@ jobs:
         run: |
           cargo test -p terrio --no-default-features --features netcdf-hdf5 --test hdf_readers --locked
           cargo test -p terrio --no-default-features --features hecras --test hdf_readers --locked
+      # The other test jobs run it with `json-order`.
+      - name: GeoJSON without json-order
+        run: cargo test -p terrio --no-default-features --test geojson_key_order --locked
       # Separate invocations avoid feature unification with Terrio, which enables
       # the projection fallback for backward compatibility.
       - name: Standalone CRS configurations

@@ -2344,10 +2344,17 @@ mod tests {
         }
         // The member follows `type`, as GDAL writes it; a field the layer lacks writes no `id`.
         let layer = parse(mixed.as_bytes(), "l").unwrap();
-        let options = GeoJsonOptions { id_field: Some("id".into()), ..Default::default() };
-        assert!(to_string(&layer, &options).unwrap().contains(r#"{"type":"Feature","id":"pole-17","properties":{"name":"a"}"#));
-        let options = GeoJsonOptions { id_field: Some("nope".into()), ..Default::default() };
-        assert!(to_string(&layer, &options).unwrap().contains(r#"{"type":"Feature","properties":{"id":"pole-17","name":"a"}"#));
+        let [with_id, without] = ["id", "nope"].map(|field| {
+            let options = GeoJsonOptions { id_field: Some(field.into()), ..Default::default() };
+            to_string(&layer, &options).unwrap()
+        });
+        let first = |text: &str| serde_json::from_str::<Value>(text).unwrap()["features"][0].clone();
+        assert_eq!((&first(&with_id)["id"], &first(&with_id)["properties"]), (&json!("pole-17"), &json!({"name": "a"})));
+        assert_eq!((first(&without).get("id"), &first(&without)["properties"]), (None, &json!({"id": "pole-17", "name": "a"})));
+        if cfg!(feature = "json-order") {
+            assert!(with_id.contains(r#"{"type":"Feature","id":"pole-17","properties":{"name":"a"}"#));
+            assert!(without.contains(r#"{"type":"Feature","properties":{"id":"pole-17","name":"a"}"#));
+        }
         assert!(GeoJsonOptions::default().set("ID_TYPE", "Float").is_err());
     }
 
@@ -2375,6 +2382,8 @@ mod tests {
         assert_eq!(l.features[0].attributes[0], FieldValue::Text("東京都千代田区".into()));
     }
 
+    // The fields in the order of the file.
+    #[cfg(feature = "json-order")]
     #[test]
     fn reads_like_gdal() {
         let text = r#"{"type":"FeatureCollection","name":"places","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::32633"}},
@@ -2624,6 +2633,8 @@ mod tests {
         assert!(reserve_parse_memory(1 << 20, "GeoJSON").is_ok());
     }
 
+    // The fields in the order of the file.
+    #[cfg(feature = "json-order")]
     #[test]
     fn types_fields_as_gdal_widens_them() {
         let text = r#"{"type":"FeatureCollection","features":[

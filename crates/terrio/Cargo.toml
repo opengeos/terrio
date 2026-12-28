@@ -398,6 +398,10 @@ name = "gdal_backend"
 path = "tests/gdal_backend.rs"
 
 [[test]]
+name = "geojson_key_order"
+path = "tests/geojson_key_order.rs"
+
+[[test]]
 name = "geostationary"
 path = "tests/geostationary.rs"
 
