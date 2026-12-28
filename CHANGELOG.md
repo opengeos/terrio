@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.16.0 (2026-12-27)
+## 0.16.0 (2026-12-28)
 
 ### Breaking changes
 
@@ -47,11 +47,25 @@
   `tr_assign_crs()`, `tr_clip()`, `tr_write_raster()` and `tr_write_vector()`. `tr_read()` returns a
   rows × cols × bands array, and `tr_warp()` takes `cutline` and `crop_to_cutline`. The old names
   are removed without aliases (#2096).
+- **Behavior:** `terrio translate` gives GDAL's pixel values when it resamples and changes the data
+  type in one step (`-r` with `--ot`), and reads such outputs from overviews, so these outputs
+  change. Before, valid pixels could become nodata, `mode` of floating-point rasters picked other
+  values, `rms` of Byte and UInt16 rasters was rounded differently, and a small output of a large or
+  remote raster was resampled from full resolution. Averaging a palette raster into another type,
+  which was refused, gives the palette indices, as GDAL does (#2432).
+- **Breaking (Rust API):** a build with `default-features = false` reads and writes the properties
+  of each GeoJSON feature sorted by name; a layer's fields follow the order in which these sorted
+  properties first appear across the features. Add the new `json-order` feature, on by default, to
+  keep them in file order. The command line and the Python, JavaScript and R packages behave as
+  before (#2434).
 
 ### Features
 
 - terrio opens HDF4 and HDF-EOS2 rasters, including MODIS land products, on the desktop and in the
   browser. Before, they needed GDAL (#2414).
+- A Rust program can use terrio for HDF4 files alone and stay small: `terrio::hdf4::open` and
+  `open_bytes` open only these files, without linking every other driver. Without the `json-order`
+  feature, terrio does not change the order of JSON keys in the rest of the program (#2434).
 - `terrio spatial-join` (Python `spatial_join`, JavaScript `spatialJoin`, Rust `ops::spatial_join`)
   gives each feature of a layer the fields of the features of another layer that it intersects, lies
   within or contains, as GeoPandas' `sjoin`. Between files, the first layer is read and written a
@@ -61,10 +75,11 @@
 - `interlis-import --ili2db` covers much more of the layout `ili2gpkg` 5.3.1 writes: enumeration
   tables, its names for long, reserved or repeated identifiers, class hierarchies, associations,
   structures (also those declared outside a topic), geometry attributes, every model the file's
-  header names and the models they import, and classes and roles that refer to other topics and
-  models. It refused these models before. `T_ILI2DB_MODEL` also records the import of `INTERLIS`,
-  and a model `ili2gpkg` itself does not return from is refused (#2094, #2098, #2113, #2177, #2195,
-  #2236, #2244, #2265, #2285, #2385, #2396, #2405, #2416, #2424).
+  header names and the models they import, classes and roles that refer to other topics and models,
+  `DEPENDS ON` and `EXTENDS` of a topic of an imported model, and topics with `OID AS
+  INTERLIS.UUIDOID`. It refused these models before. `T_ILI2DB_MODEL` also records the import of
+  `INTERLIS`, and a model `ili2gpkg` itself does not return from is refused (#2094, #2098, #2113,
+  #2177, #2195, #2236, #2244, #2265, #2285, #2385, #2396, #2405, #2416, #2424, #2429).
 - `.terrio.to_raster(path, append_dim="band")` appends an array, a dask one block by block, to the
   bands of an existing local Zarr store, as xarray's `to_zarr(append_dim=...)` does. The array must
   cover the store's rows and columns with its data type, nodata, CRS, grid, scale and leading
@@ -500,6 +515,21 @@
 - terrio now asks for `zrip` 0.8.30 or newer. It asked for 0.8.25, but uses a function 0.8.30 added,
   so a project whose lock file held an older `zrip` failed to compile with "no method named
   `decompress_to_slice`" (#2430).
+- Writers of `.vrt` files (`mosaic`, `warp`, `pansharpen`, `dem` and Python's
+  `terrio.rio.shutil.copy`) refuse a destination that is not local, such as `s3://bucket/out.vrt`,
+  before they write or request anything, as `translate` and `convert` do. They wrote it under the
+  working directory when a directory of that name existed there. `rpftoc-create` refuses such an
+  input or output too (#2440).
+- Writers of netCDF, XYZ, raster index and vector index files that cannot stage their output in a
+  directory written as a location, such as `ftp://user:password@example.com/dir`, name it without
+  its userinfo in the error (#2441).
+- Errors that quote a service's reply also leave out the request's query when the reply writes it
+  with XML character references, such as `&#34;` for a quote. Before, a quoted value, a signature
+  among them, could be shown (#2442).
+- A `user:password@` before the bucket or container of a `/vsis3/`, `/vsigs/` or `/vsiaz/` name is
+  left out of errors, as it is for the `s3://` form. A `gs://`, `az://`, `/vsigs/` or `/vsiaz/` name
+  that holds one is refused without a request; it was sent to the store in the request's path
+  (#2445).
 
 ### Performance
 
@@ -705,6 +735,12 @@
 - Resampling a raster with a convolution or average method takes up to 4% fewer instructions: the
   exact nodata value of 64-bit integers is looked up once for each block, not for each pixel of
   every data type (#2428).
+- Resampling a raster writes each block straight into the output, in its data type. Reducing a 6144
+  × 6144 raster to half its size with `terrio translate` and 4 threads took 15 to 36% less time and
+  25 to 33% less memory without a change of data type, with the same pixels (#2444). The `average`
+  method then takes a further 9 to 25% less time, `rms` 8 to 11%, and `bilinear` and `mode` 2 to
+  11%, with up to 26% less peak memory on small rasters: averages are stored a few rows at a time
+  (#2447).
 
 ### Documentation
 
