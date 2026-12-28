@@ -2479,12 +2479,11 @@ fn echoes_redacted(text: &str, names: &[&str]) -> String {
 /// shown before its `<redacted>`.
 fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
     const MIN_VALUE_NEEDLE: usize = 8;
-    let mut needles = Vec::new();
     // Push both the lowercased spelling (matching a raw reply or one that XML-escaped a name
     // already holding a reference) and its XML-decoded view (matching a reply where references in
     // the name are decoded). Standalone value needles (`separator == 0`) must stay at least 8
     // bytes after percent- or XML-decoding so short decoded forms cannot alter unrelated text.
-    let mut push = |separator: usize, form: String| {
+    fn push_needle(needles: &mut Vec<(usize, String)>, separator: usize, form: String) {
         let decoded = form.contains('&').then(|| xml_view(&form)).filter(|(_, referenced)| *referenced).map(|(view, _)| view);
         let raw = form.to_ascii_lowercase();
         if separator > 0 || raw.len() >= MIN_VALUE_NEEDLE {
@@ -2495,50 +2494,106 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
         {
             needles.push((separator, decoded));
         }
-    };
+    }
+    fn push_value(needles: &mut Vec<(usize, String)>, value: &str) {
+        if value.len() < MIN_VALUE_NEEDLE {
+            return;
+        }
+        for form in [
+            value.to_string(),
+            crate::vsi::listing::percent_decoded(value),
+            crate::vsi::listing::uri_encode(value, false),
+            crate::vsi::listing::uri_encode(value, true),
+        ] {
+            push_needle(needles, 0, form);
+        }
+    }
+
+    let mut needles = Vec::new();
     for name in names {
-        let mut at = name.find(['?', '#']);
-        while let Some(pos) = at {
+        for pos in private_separators(name).into_iter().flatten() {
             let (separator, private) = (&name[pos..=pos], &name[pos + 1..]);
-            if !private.is_empty() {
-                let encoded = if separator == "?" { "%3F" } else { "%23" };
-                let decoded = crate::vsi::listing::percent_decoded(private);
-                let sent = crate::vsi::listing::uri_encode(private, false);
-                let sent_slashes = crate::vsi::listing::uri_encode(private, true);
-                for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
-                    push(separator.len(), format!("{separator}{form}"));
-                }
-                let private_view = xml_view(private).0;
-                for value in
-                    private_view.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= MIN_VALUE_NEEDLE)
-                {
-                    for form in [
-                        value.to_string(),
-                        crate::vsi::listing::percent_decoded(value),
-                        crate::vsi::listing::uri_encode(value, false),
-                        crate::vsi::listing::uri_encode(value, true),
-                    ] {
-                        push(0, form);
+            if private.is_empty() {
+                continue;
+            }
+            let encoded = if separator == "?" { "%3F" } else { "%23" };
+            let decoded = crate::vsi::listing::percent_decoded(private);
+            let sent = crate::vsi::listing::uri_encode(private, false);
+            let sent_slashes = crate::vsi::listing::uri_encode(private, true);
+            for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
+                push_needle(&mut needles, separator.len(), format!("{separator}{form}"));
+            }
+            for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
+                push_value(&mut needles, value);
+            }
+            if private.contains('&') {
+                let (private_view, referenced) = xml_view(private);
+                if referenced {
+                    for value in private_view.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
+                        push_value(&mut needles, value);
+                    }
+                    for value in split_params_preserving_refs(private).into_iter().map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
+                        push_value(&mut needles, value);
                     }
                 }
             }
-            // If `#` belongs to a numeric character reference in the name (for example
-            // `report&#39;s.tif?note=FAKE`), also inspect any `?` or `#` after the reference so
-            // replies that decode the reference or escape the query still redact what follows `?`.
-            at = if separator == "#"
-                && pos > 0
-                && let Some((_, length)) = reply_xml_reference(&name[pos - 1..])
-            {
-                let next = pos - 1 + length;
-                name[next..].find(['?', '#']).map(|i| next + i)
-            } else {
-                None
-            };
         }
     }
     needles.sort_unstable();
     needles.dedup();
     needles
+}
+
+/// The byte offset of the first `?` or `#` in `name` (keeping the raw `#` redaction consistent
+/// with [`crate::vsi::listing::redact_url`]) and, when that first `#` belongs to a numeric
+/// character reference (such as `report&#39;s.tif?note=FAKE`), the first `?` or `#` after any
+/// such references so replies that decode the reference or escape the query still redact what
+/// follows `?`. Scanning past reference-internal `#` positions yields at most two offsets per
+/// name.
+fn private_separators(name: &str) -> [Option<usize>; 2] {
+    let Some(first) = name.find(['?', '#']) else { return [None, None] };
+    let mut at = first;
+    while name.as_bytes()[at] == b'#'
+        && at > 0
+        && name.as_bytes()[at - 1] == b'&'
+        && let Some((_, length)) = reply_xml_reference(&name[at - 1..])
+    {
+        let next = at - 1 + length;
+        let Some(after) = name[next..].find(['?', '#']).map(|i| next + i) else {
+            return [Some(first), None];
+        };
+        at = after;
+    }
+    [Some(first), (at != first).then_some(at)]
+}
+
+/// Splits `s` on `&` and `;` outside recognized XML/HTML references (`&#38;`, `&#45;`, `&quot;`),
+/// so a reference inside a parameter value does not fragment it.
+fn split_params_preserving_refs(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let (mut start, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'&' => {
+                if let Some((_, length)) = reply_xml_reference(&s[i..]) {
+                    i += length;
+                } else {
+                    parts.push(&s[start..i]);
+                    i += 1;
+                    start = i;
+                }
+            }
+            b';' => {
+                parts.push(&s[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// Where `text` holds the `needles`, ASCII case aside, either as written or as XML reads it
@@ -5865,9 +5920,19 @@ pub(crate) mod tests {
             (r#"{"error":"denied","code":"AccessDenied"}"#, "/api?q=%26quot%3B", r#"{"error":"denied","code":"AccessDenied"}"#),
             ("<Message>/api?q=%26%23x41%3B</Message>", "/api?q=%26%23x41%3B", "<Message>/api?<redacted></Message>"),
             ("<Message>/api?q=A</Message>", "/api?q=%26%23x41%3B", "<Message>/api?<redacted></Message>"),
+            ("<Key>é#sig=FAKE-TOKEN</Key>", "é#sig=FAKE-TOKEN", "<Key>é#<redacted></Key>"),
+            ("<Code>AccessDenied</Code>", "é#", "<Code>AccessDenied</Code>"),
+            ("<Key>café#1.tif?sig=FAKE</Key>", "café#1.tif?sig=FAKE", "<Key>café#<redacted></Key>"),
+            ("<Key>a'b.tif?note=FAKE</Key>", "a&#X27;b.tif?note=FAKE", "<Key>a'b.tif?<redacted></Key>"),
+            ("<Message>abcdefg&amp;hijklmn</Message>", "x.tif?sig=abcdefg&#38;hijklmn", "<Message><redacted></Message>"),
+            ("<Message>12345678</Message>", "x.tif?sig=12345678&#34;rest", "<Message><redacted></Message>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
         }
+        // Scanning past repeated character references before `?` produces at most two offsets.
+        let many_refs = format!("k{}?x=1", "&#39;".repeat(200));
+        assert_eq!(private_separators(&many_refs), [Some(2), Some(1 + 5 * 200)]);
+        assert_eq!(echoes_redacted("<Key>k?x=1</Key>", &[&many_refs]), "<Key>k?<redacted></Key>");
         // Listing XML decoding remains case-sensitive for named entities.
         assert_eq!(crate::vsi::listing::xml_unescape("&QUOT;&AMP;"), "&QUOT;&AMP;");
         let (to, from) = ("a.tif?sig=FAKE1234", "b.tif?sig=FAKE1234TAIL5678");
