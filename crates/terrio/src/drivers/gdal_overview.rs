@@ -1204,6 +1204,7 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     // The SSE2 code of 8 columns (`GDALResampleConvolutionVertical_8cols`) for a work type of
     // `float`, unless the source is `float` and its sums are rescaled.
     let eight = T::SINGLE && (!rescale || T::SSE);
+    let invalid_fill = if a.integer_nodata.is_some() { f64::NAN } else { twork(nodata, T::SINGLE) };
     rows_in_pieces(&mut out, None, dst_w, a.pieces, vec![0.0f64; taps], move |w, i, row, _| {
         let yd = a.dy0 + i as i64;
         let c = (yd as f64 + 0.5) * a.ry + a.sdy;
@@ -1303,7 +1304,6 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                     ws += dw;
                     j += dst_w;
                 }
-                let invalid_fill = if a.integer_nodata.is_some() { f64::NAN } else { twork(nodata, T::SINGLE) };
                 if neg && best.max(run) < n as i64 / 2 {
                     *o = invalid_fill;
                     continue;
@@ -1910,14 +1910,13 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[
     let Some(wt) = work(method, T::DT) else {
         return if method == Method::Mode { mode(a, win) } else { near(a, win) };
     };
-    let exact_nd = T::exact_nodata(a.integer_nodata);
     let (vals, single) = work_values(method, wt, a, win, palette);
-    vals.into_iter()
-        .map(|v| match exact_nd {
-            Some(exact) if v.is_nan() => exact,
-            _ => T::from_work(v, single),
-        })
-        .collect()
+    // The kernels leave NaN where the exact nodata value goes. Without one, the loop has no such test, which
+    // would keep it from converting several values at once.
+    match T::exact_nodata(a.integer_nodata) {
+        Some(exact) => vals.into_iter().map(|v| if v.is_nan() { exact } else { T::from_work(v, single) }).collect(),
+        None => vals.into_iter().map(|v| T::from_work(v, single)).collect(),
+    }
 }
 
 /// Rounds and clamps work values to the values of `t` they are stored as ([`Sample::from_work`]).
