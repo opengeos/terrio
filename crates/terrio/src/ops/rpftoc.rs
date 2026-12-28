@@ -113,7 +113,8 @@ pub struct RpfTocReport {
 }
 
 /// Recursively inspect local CADRG files and atomically write an A.TOC (default:
-/// input/A.TOC). Symlinks are skipped. Output must be in the input directory or
+/// input/A.TOC). An input or output named as an object or a URL is refused, before anything is
+/// read or written. Symlinks are skipped. Output must be in the input directory or
 /// one of its ancestors, keeping all frame references traversal-free and portable.
 /// All frames and the complete TOC are validated before creating the temporary file.
 /// Input/output directory trees must remain stable during the call; callers must

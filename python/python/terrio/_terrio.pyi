@@ -219,6 +219,7 @@ __all__ = [
     "_interpolate_na",
     "_nearest_valid",
     "_redact_diagnostic_location",
+    "_ensure_local_output",
     "usable_memory",
     "_set_http_retry_logger",
     "_redact_diagnostic_location",
@@ -1392,6 +1393,7 @@ def _redact_diagnostic_location(location: str) -> str:
     """
     ...
 
+def _ensure_local_output(path: str) -> None: ...
 def _set_warp_nodata_logger(callback: object) -> None: ...
 def _polygons_to_cf(
     wkb: list[bytes],
