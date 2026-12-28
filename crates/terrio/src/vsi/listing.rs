@@ -19,10 +19,16 @@ type EntryIndex = HashMap<(String, bool), usize>;
 
 /// The offsets in `text` where the bucket or container of a `/vsi` object store name starts, in
 /// order: after `/vsis3/`, `/vsigs/`, `/vsiaz/`, `/vsiadls/`, `/vsioss/` or `/vsiswift/`, or their
-/// `_streaming` forms.
+/// `_streaming` forms. The prefix starts a name: the text, or what follows a delimiter (a space, a
+/// quote, the `/` or `{` of `/vsizip//vsis3/...`, ...) or another `/vsi` prefix
+/// (`/vsizip/vsis3/...`). In `data/vsis3/a@b.tif` it is a directory of a local path.
 fn vsi_store_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
     const STORES: [&str; 6] = ["s3", "gs", "az", "adls", "oss", "swift"];
-    text.match_indices("/vsi").filter_map(|(start, prefix)| {
+    let starts_a_name = |before: &str| {
+        before.chars().next_back().is_none_or(|c| c.is_whitespace() || "/\"'`{([<,:;=|".contains(c))
+            || before.rfind('/').is_some_and(|slash| before[slash..].starts_with("/vsi"))
+    };
+    text.match_indices("/vsi").filter(move |&(start, _)| starts_a_name(&text[..start])).filter_map(|(start, prefix)| {
         let name = start + prefix.len();
         let store = STORES.iter().find(|s| text[name..].starts_with(**s))?;
         let rest = &text[name + store.len()..];
@@ -914,12 +920,23 @@ mod tests {
                     format!("https://u:FAKE@a.example/x to /vsi{store}/user:FAKE@bucket/a.tif, then ftp://u:FAKE@b.example/y"),
                     format!("https://a.example/x to /vsi{store}/bucket/a.tif, then ftp://b.example/y"),
                 ),
+                (format!("cannot read '/vsi{store}/user:FAKE@bucket/a.tif'"), format!("cannot read '/vsi{store}/bucket/a.tif'")),
+                (format!("/vsizip/{{/vsi{store}/user:FAKE@bucket/a.zip}}/a.tif"), format!("/vsizip/{{/vsi{store}/bucket/a.zip}}/a.tif")),
+                (format!("/vsisubfile/0_10,/vsi{store}/user:FAKE@bucket/a"), format!("/vsisubfile/0_10,/vsi{store}/bucket/a")),
+                (format!("GTIFF_DIR:1:/vsi{store}/user:FAKE@bucket/a.tif"), format!("GTIFF_DIR:1:/vsi{store}/bucket/a.tif")),
                 (format!("/vsi{store}/bucket/a@b.tif"), format!("/vsi{store}/bucket/a@b.tif")),
             ] {
                 assert_eq!(super::redact_url(&name), shown, "{name}");
             }
         }
-        for name in ["/vsimem/a@b/x.tif", "/vsis3x/a@b/x.tif", "/vsicurl/a@b/x.tif"] {
+        for name in [
+            "/vsimem/a@b/x.tif",
+            "/vsis3x/a@b/x.tif",
+            "/vsicurl/a@b/x.tif",
+            "data/vsis3/a@b/c.tif",
+            "/data/vsigs/a@b/c.tif",
+            "cannot read '/data.d/vsiaz/a@b/c.tif'",
+        ] {
             assert_eq!(super::redact_url(name), name);
         }
         assert!(super::redact_url("https://example.com/f.tif?password=hunter2").ends_with("?<redacted>"));
