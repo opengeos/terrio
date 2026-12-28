@@ -1129,10 +1129,11 @@ mod tests {
         assert!((c - 3.0).abs() < 1e-12 && (r - 4.0).abs() < 1e-12);
     }
 
-    /// The writers that stage their output beside it or create its directory refuse an output that
-    /// is not a local file before creating anything, and name it without its credentials: an
-    /// `s3://`, `gs://` or `https://` name is not written under the working directory, which would
-    /// read it as `s3:/bucket/...`, `gs:/...` or `https:/...`.
+    /// The writers that stage their output beside it or create its directory, and those that write a
+    /// VRT file or an RPF table of contents themselves, refuse an output that is not a local file
+    /// before creating anything, and name it without its credentials: an `s3://`, `gs://` or
+    /// `https://` name is not written under the working directory, which would read it as
+    /// `s3:/bucket/...`, `gs:/...` or `https:/...`.
     #[cfg(all(feature = "netcdf-hdf5", feature = "zarr"))]
     #[test]
     fn writers_refuse_remote_outputs_before_creating_anything() {
@@ -1206,6 +1207,29 @@ mod tests {
         // A remote destination with options a plan refuses: the destination is refused first.
         let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
         let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
+        // The writers of VRT files and of an RPF table of contents, which write the file itself rather
+        // than through a raster writer. A copy without bands, which its XML would refuse, is refused
+        // as an output first.
+        let header = lazy.header();
+        let mosaic_vrt = mosaic::build_vrt(&[mosaic::MosaicSource { path: tif.into(), ds: &header }], &Default::default(), None).unwrap();
+        let copy_vrt = vrt::VrtCopySpec {
+            source: tif.into(),
+            source_base_dir: None,
+            width: 2,
+            height: 2,
+            srs: None,
+            geo_transform: None,
+            metadata: Vec::new(),
+            metadata_domains: Vec::new(),
+            gcps: Vec::new(),
+            gcp_srs: None,
+            bands: Vec::new(),
+            has_mask: false,
+            mask_block_size: (2, 2),
+        };
+        let pansharpen_vrt = pansharpen::vrt::PansharpenVrt::from_paths(tif, &[(tif.into(), 1)], &Default::default()).unwrap();
+        let https_vrt = "https://user:FAKE-TOKEN@example.com/dir/out.vrt";
+        let https_toc = "https://user:FAKE-TOKEN@example.com/dir/A.TOC";
         let errors = [
             ("Dataset::write(.zarr)", "https://example.com/dir/out.zarr", cube.write(https_zarr).err()),
             ("Dataset::write(.nc)", "https://example.com/dir/out.nc", cube.write(https_nc).err()),
@@ -1289,11 +1313,32 @@ mod tests {
             ),
             ("Dataset::write(subdataset https)", "NETCDF:\"https://example.com/x.nc\":var", cube.write(subdataset_https_nc).err()),
             ("Dataset::write(uppercase HTTPS)", "HTTPS://example.com/dir/out.zarr", cube.write(upper_https_zarr).err()),
+            (
+                "warp_to_path(.vrt)",
+                "https://example.com/dir/out.vrt",
+                warp::warp_to_path(&[tif.into()], &Default::default(), https_vrt, &Default::default()).err(),
+            ),
+            ("VrtDataset::write", "s3://bucket/dir/out.vrt", mosaic_vrt.write("s3://bucket/dir/out.vrt").err()),
+            ("VrtCopySpec::write", "gs://bucket/dir/out.vrt", copy_vrt.write("gs://bucket/dir/out.vrt").err()),
+            ("PansharpenVrt::write", "az://account/container/out.vrt", pansharpen_vrt.write("az://account/container/out.vrt").err()),
+            (
+                "rpftoc::create",
+                "https://example.com/dir/A.TOC",
+                rpftoc::create(dir.path(), Some(Path::new(https_toc)), &Default::default(), false).err(),
+            ),
         ];
         for (writer, shown, error) in errors {
             let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
             assert!(matches!(error, crate::Error::Unsupported(_)), "{writer}: {error}");
             assert_eq!(error.to_string(), format!("cannot write to '{shown}': only local outputs are supported"), "{writer}");
+        }
+        // The frames of an RPF table of contents are read from a local directory, not from a location.
+        let inputs =
+            [("s3://bucket/frames", "s3://bucket/frames"), ("https://user:FAKE-TOKEN@example.com/frames", "https://example.com/frames")];
+        for (input, shown) in inputs {
+            let error = rpftoc::create(Path::new(input), None, &Default::default(), false).unwrap_err();
+            assert!(matches!(error, crate::Error::Unsupported(_)), "{input}: {error}");
+            assert_eq!(error.to_string(), format!("cannot index '{shown}': RPF frames are read from local directories only"));
         }
         for root in ROOTS {
             assert!(!Path::new(root).exists(), "a writer created '{root}' in the working directory");
@@ -1314,6 +1359,23 @@ mod tests {
         let local = dir.path().join("parts.zip");
         partition::partition_to_dir(&[layer], local.to_str().unwrap(), &parts, &geojson, Default::default()).unwrap();
         assert!(local.join(".terrio-partition").is_file());
+        // Bare local archive-named VRT outputs stay writable across the VRT writers.
+        let mosaic_zip = dir.path().join("mosaic.zip");
+        mosaic_vrt.write(mosaic_zip.to_str().unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&mosaic_zip).unwrap().contains("<VRTDataset"));
+        let pansharpen_zip = dir.path().join("pansharpen.zip");
+        pansharpen_vrt.write(pansharpen_zip.to_str().unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&pansharpen_zip).unwrap().contains("<VRTDataset"));
+        let warp_zip = dir.path().join("warp.zip");
+        let vrt_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::VRT), ..Default::default() };
+        warp::warp_to_path(&[tif.into()], &Default::default(), warp_zip.to_str().unwrap(), &vrt_opts).unwrap();
+        assert!(std::fs::read_to_string(&warp_zip).unwrap().contains("<VRTDataset"));
+        // Query-suffixed remote `.vrt` destinations are refused before reading a missing source.
+        let missing = dir.path().join("does-not-exist.tif").to_string_lossy().into_owned();
+        let query_vrt = "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET";
+        let err = warp::warp_to_path(&[missing], &Default::default(), query_vrt, &Default::default()).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "{err}");
+        assert_eq!(err.to_string(), "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported");
     }
 
     /// A name terrio reads as a local path but written as a location (`ftp://...`, a scheme it does
