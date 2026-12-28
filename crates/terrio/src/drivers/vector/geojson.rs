@@ -2382,8 +2382,6 @@ mod tests {
         assert_eq!(l.features[0].attributes[0], FieldValue::Text("東京都千代田区".into()));
     }
 
-    // The fields in the order of the file.
-    #[cfg(feature = "json-order")]
     #[test]
     fn reads_like_gdal() {
         let text = r#"{"type":"FeatureCollection","name":"places","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::32633"}},
@@ -2392,21 +2390,26 @@ mod tests {
             {"type":"Feature","id":"b","properties":{"name":null,"n":2,"k":2,"when":"2020-01-03T10:00:00Z","flag":true},"geometry":null}]}"#;
         let l = parse(text.as_bytes(), "file").unwrap();
         assert_eq!((l.name.as_str(), l.crs_epsg()), ("places", Some(32633)));
-        let t: Vec<(&str, FieldType)> = l.schema.fields().iter().map(|f| (f.name.as_str(), f.field_type)).collect();
-        assert_eq!(
-            t,
-            [
-                ("id", FieldType::Text),
-                ("name", FieldType::Text),
-                ("n", FieldType::Float),
-                ("k", FieldType::Integer),
-                ("when", FieldType::DateTime),
-                ("tags", FieldType::Json),
-                ("flag", FieldType::Boolean)
-            ]
-        );
-        assert_eq!(l.features[0].attributes[1], FieldValue::Text("Côte d'Ivoire".into()));
-        assert_eq!(l.features[0].attributes[2], FieldValue::Float(3.0));
+        let mut got: Vec<(&str, FieldType)> = l.schema.fields().iter().map(|f| (f.name.as_str(), f.field_type)).collect();
+        let mut expected = [
+            ("id", FieldType::Text),
+            ("name", FieldType::Text),
+            ("n", FieldType::Float),
+            ("k", FieldType::Integer),
+            ("when", FieldType::DateTime),
+            ("tags", FieldType::Json),
+            ("flag", FieldType::Boolean),
+        ];
+        if !cfg!(feature = "json-order") {
+            got.sort_by_key(|(name, _)| *name);
+            expected.sort_by_key(|(name, _)| *name);
+        }
+        assert_eq!(got, expected);
+        fn attr<'a>(layer: &'a Layer, feat: usize, name: &str) -> &'a FieldValue {
+            &layer.features[feat].attributes[layer.schema.field_index(name).unwrap()]
+        }
+        assert_eq!(attr(&l, 0, "name"), &FieldValue::Text("Côte d'Ivoire".into()));
+        assert_eq!(attr(&l, 0, "n"), &FieldValue::Float(3.0));
 
         // GDAL's default keeps the coordinates and names the CRS.
         let out = to_string(&l, &GeoJsonOptions::default()).unwrap();
@@ -2414,7 +2417,14 @@ mod tests {
         let back = parse(out.as_bytes(), "file").unwrap();
         assert_eq!(back.crs_epsg(), Some(32633));
         assert_eq!(back.features[0].geometry, Some(Geometry::point(500000.0, 10.0)));
-        assert_eq!(back.features[0].attributes, l.features[0].attributes);
+        if cfg!(feature = "json-order") {
+            assert_eq!(back.features[0].attributes, l.features[0].attributes);
+        } else {
+            assert_eq!(back.schema.fields().len(), l.schema.fields().len());
+            for field in l.schema.fields() {
+                assert_eq!(attr(&back, 0, &field.name), attr(&l, 0, &field.name));
+            }
+        }
         // RFC 7946: WGS 84.
         let out = to_string(&l, &GeoJsonOptions { rfc7946: true, ..Default::default() }).unwrap();
         let back = parse(out.as_bytes(), "file").unwrap();
@@ -2633,19 +2643,30 @@ mod tests {
         assert!(reserve_parse_memory(1 << 20, "GeoJSON").is_ok());
     }
 
-    // The fields in the order of the file.
-    #[cfg(feature = "json-order")]
     #[test]
     fn types_fields_as_gdal_widens_them() {
         let text = r#"{"type":"FeatureCollection","features":[
             {"type":"Feature","properties":{"bi":true,"br":false,"is":1,"t":"10:20:30","bad":"2020-13-45","u":"2020-01-0é 10:20:30"},"geometry":null},
             {"type":"Feature","properties":{"bi":3,"br":1.5,"is":"x","t":"23:59:59","bad":"x","u":"y"},"geometry":null}]}"#;
         let l = parse(text.as_bytes(), "f").unwrap();
-        let t: Vec<FieldType> = l.schema.fields().iter().map(|f| f.field_type).collect();
-        assert_eq!(t, [FieldType::Integer, FieldType::Float, FieldType::Json, FieldType::Text, FieldType::Text, FieldType::Text]);
-        assert_eq!(l.features[0].attributes[0], FieldValue::Integer(1));
-        assert_eq!(l.features[1].attributes[1], FieldValue::Float(1.5));
-        assert_eq!(l.features[0].attributes[2], FieldValue::Text("1".into()));
+        let mut got: Vec<(&str, FieldType)> = l.schema.fields().iter().map(|f| (f.name.as_str(), f.field_type)).collect();
+        let mut expected = [
+            ("bi", FieldType::Integer),
+            ("br", FieldType::Float),
+            ("is", FieldType::Json),
+            ("t", FieldType::Text),
+            ("bad", FieldType::Text),
+            ("u", FieldType::Text),
+        ];
+        if !cfg!(feature = "json-order") {
+            got.sort_by_key(|(name, _)| *name);
+            expected.sort_by_key(|(name, _)| *name);
+        }
+        assert_eq!(got, expected);
+        let attr = |feat: usize, name: &str| &l.features[feat].attributes[l.schema.field_index(name).unwrap()];
+        assert_eq!(attr(0, "bi"), &FieldValue::Integer(1));
+        assert_eq!(attr(1, "br"), &FieldValue::Float(1.5));
+        assert_eq!(attr(0, "is"), &FieldValue::Text("1".into()));
         assert!(
             parse(
                 br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":9223372036854775808},"geometry":null}]}"#,
