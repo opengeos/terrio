@@ -1925,27 +1925,6 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[
     }
 }
 
-/// Rounds and clamps work values to the values of `t` they are stored as ([`Sample::from_work`]).
-fn round_to(t: DataType, vals: &mut [f64], single: bool) {
-    fn round<T: Sample>(vals: &mut [f64], single: bool) {
-        vals.iter_mut().for_each(|v| *v = T::from_work(*v, single).to_f64());
-    }
-    match t {
-        DataType::U8 => round::<u8>(vals, single),
-        DataType::I8 => round::<i8>(vals, single),
-        DataType::U16 => round::<u16>(vals, single),
-        DataType::I16 => round::<i16>(vals, single),
-        DataType::U32 => round::<u32>(vals, single),
-        DataType::I32 => round::<i32>(vals, single),
-        DataType::U64 => round::<u64>(vals, single),
-        DataType::I64 => round::<i64>(vals, single),
-        DataType::F32 if single => round::<f32>(vals, single),
-        // GDAL 3.13's `GDALCopyWords` stores a `double` past the type's largest value as that value.
-        DataType::F32 => vals.iter_mut().for_each(|v| *v = f64::from(v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)),
-        DataType::F64 => {}
-    }
-}
-
 /// What `GDALRegenerateOverviewsMultiBand` weights each band of a level by when it resamples
 /// with a mask (`pabyChunkNodataMask`): a band that is a mask band (`IsMaskBand`: an alpha band)
 /// by its own values, the others by their mask band (`GetMaskBand`) — the per-dataset mask
@@ -2392,70 +2371,89 @@ impl ResampledRead {
         try_read!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
     }
 
-    /// Band `band` (from 0) of a source `region` of several bands, resampled into a buffer of type
-    /// `buffer`: [`Self::read_rows_cancellable`] of that band, the rows `rows`. As in GDAL 3.13
-    /// (`bOperateInBufType`), the kernels work in the type the *source* sets and their results go to
-    /// the buffer without passing through the source's type; the nodata value they keep off is that
-    /// value in the *buffer's* type, so that a valid result does not become nodata as it is rounded or
-    /// clamped to it. Mode computes no value: it picks one of the source's, converted.
+    /// Bands `bands` (from 0) of a source `region` of several, resampled as
+    /// [`Self::read_rows_cancellable`] does into the buffer `out`, of the source's type or another: the
+    /// rows `rows` of the first band from the value `at`, and each band `stride` values after the one
+    /// before. `masks` holds the masks of `bands`. As in GDAL 3.13 (`bOperateInBufType`), the kernels work
+    /// in the type the *source* sets and their results go to the buffer without passing through the
+    /// source's type; the nodata value they keep off is that value in the *buffer's* type, so that a
+    /// valid result does not become nodata as it is rounded or clamped to it. Mode computes no value: it
+    /// picks one of the source's, converted.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn read_band_as(
+    pub(crate) fn read_rows_into(
         &self,
         src: &RasterData,
-        band: usize,
         region: (usize, usize, usize, usize),
-        mask: &Option<Vec<u8>>,
+        bands: std::ops::Range<usize>,
+        masks: &[Option<Vec<u8>>],
         inputs: BandResampling<'_>,
         rows: std::ops::Range<usize>,
-        buffer: DataType,
+        out: &mut RasterData,
+        (at, stride): (usize, usize),
         cancel: Option<&crate::cancel::Cancellation>,
-    ) -> crate::Result<RasterData> {
+    ) -> crate::Result<()> {
         let n = region.2 * region.3;
-        let masks = std::slice::from_ref(mask);
-        let source = src.data_type();
-        if source == buffer || work(self.method, source).is_none() {
+        let bw = self.buf.0;
+        let values = bands.start * n..bands.end * n;
+        let (source, buffer) = (src.data_type(), out.data_type());
+        macro_rules! same_type {
+            ($($variant:ident),*) => {
+                match (src, &mut *out) {
+                    $((RasterData::$variant(v), RasterData::$variant(o)) => {
+                        for (job, part) in self.read_native(&v[values.clone()], region, bands.len(), masks, inputs, &rows, cancel)? {
+                            place_block(&mut o[at..], &part, job, bw, rows.start, stride);
+                        }
+                        return Ok(());
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+        if work(self.method, source).is_none() {
             let picked: RasterData = crate::pixel::map_data!(src, v => {
-                self.read_t(&v[band * n..(band + 1) * n], region, 1, masks, inputs, rows, cancel)?
+                self.read_t(&v[values], region, bands.len(), masks, inputs, rows.clone(), cancel)?
             });
-            return Ok(converted(picked, buffer));
+            let picked = converted(picked, buffer);
+            let len = bw * rows.len();
+            for b in 0..bands.len() {
+                crate::resampled_read::copy_into(out, at + b * stride, &picked, b * len, len);
+            }
+            return Ok(());
         }
-        let mut fill = [if self.dataset { 0.0 } else { inputs.nodata.unwrap_or(0.0) }];
-        // An infinite nodata value stays infinite in Float32.
-        round_to(buffer, &mut fill, buffer == DataType::F32);
-        // The kernels leave NaN where the exact 64-bit nodata value goes: kept until the blocks are gathered.
+        // The kernels leave NaN where the exact 64-bit nodata value goes.
         let exact = if self.dataset { None } else { inputs.integer_nodata.filter(|_| matches!(source, DataType::I64 | DataType::U64)) };
-        let stored_nodata = fill[0];
-        if exact.is_some() {
-            fill[0] = f64::NAN;
-        }
-        let values = crate::pixel::with_data!(src, v => {
-            self.read_blocks(&v[band * n..(band + 1) * n], region, 1, masks, inputs, rows, buffer, fill[0], cancel, |a, win| {
-                let wt = work(self.method, source).unwrap_or(Work::F64);
-                let (mut vals, single) = work_values(self.method, wt, a, win, inputs.palette);
-                let holes: Vec<usize> = match exact {
-                    Some(_) => vals.iter().enumerate().filter(|(_, v)| v.is_nan()).map(|(i, _)| i).collect(),
-                    None => Vec::new(),
-                };
-                round_to(buffer, &mut vals, single);
-                holes.into_iter().for_each(|i| vals[i] = f64::NAN);
-                vals
-            })?
+        let nodata = if self.dataset { 0.0 } else { inputs.nodata.unwrap_or(0.0) };
+        let blocks = crate::pixel::with_data!(src, v => {
+            self.read_blocks(
+                &v[values],
+                region,
+                bands.len(),
+                masks,
+                inputs,
+                &rows,
+                buffer,
+                cancel,
+                |n| fill_block(buffer, n, nodata, exact),
+                |a, win| {
+                    let wt = work(self.method, source).unwrap_or(Work::F64);
+                    let (vals, single) = work_values(self.method, wt, a, win, inputs.palette);
+                    store_block(buffer, vals, single, nodata, exact)
+                },
+            )?
         });
-        let Some(exact) = exact else {
-            // Values of the buffer's type already: stored as they are.
-            return Ok(RasterData::from_f64_vec(buffer, values));
-        };
-        Ok(match buffer {
-            DataType::I64 => {
-                let nodata = exact.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-                RasterData::I64(values.into_iter().map(|v| if v.is_nan() { nodata } else { v as i64 }).collect())
-            }
-            DataType::U64 => {
-                let nodata = exact.clamp(0, u64::MAX.into()) as u64;
-                RasterData::U64(values.into_iter().map(|v| if v.is_nan() { nodata } else { v as u64 }).collect())
-            }
-            _ => RasterData::from_f64_vec(buffer, values.into_iter().map(|v| if v.is_nan() { stored_nodata } else { v }).collect()),
-        })
+        macro_rules! place {
+            ($($variant:ident),*) => {
+                for (job, part) in blocks {
+                    match (&part, &mut *out) {
+                        $((RasterData::$variant(p), RasterData::$variant(o)) => place_block(&mut o[at..], p, job, bw, rows.start, stride),)*
+                        _ => unreachable!("blocks of the buffer's type"),
+                    }
+                }
+            };
+        }
+        place!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2469,31 +2467,51 @@ impl ResampledRead {
         rows: std::ops::Range<usize>,
         cancel: Option<&crate::cancel::Cancellation>,
     ) -> crate::Result<Vec<T>> {
-        let exact_nd = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata) };
-        // A fully masked block: the nodata value (0 without), preserving exact 64-bit integer
-        // sentinels when provided.
-        let fill = if self.dataset { T::default() } else { exact_nd.unwrap_or_else(|| T::from_work(inputs.nodata.unwrap_or(0.0), false)) };
-        self.read_blocks(src, region, bands, masks, inputs, rows, T::DT, fill, cancel, |a, win| {
-            resample_block(self.method, a, win, inputs.palette)
-        })
+        let blocks = self.read_native(src, region, bands, masks, inputs, &rows, cancel)?;
+        let (bw, n) = (self.buf.0, rows.len());
+        let mut out = vec![T::default(); bands * bw * n];
+        for (job, part) in blocks {
+            place_block(&mut out, &part, job, bw, rows.start, bw * n);
+        }
+        Ok(out)
     }
 
-    /// The blocks of a read ([`Self::read_rows_cancellable`]) that `block` resamples for a buffer of
-    /// type `buffer`, with `fill` where a block is masked whole.
+    /// The blocks of a read ([`Self::read_rows_cancellable`]) into a buffer of the source's type.
     #[allow(clippy::too_many_arguments)]
-    fn read_blocks<T: Sample, V: Copy + Default + Send + Sync>(
+    fn read_native<T: Sample>(
         &self,
         src: &[T],
         region: (usize, usize, usize, usize),
         bands: usize,
         masks: &[Option<Vec<u8>>],
         inputs: BandResampling<'_>,
-        rows: std::ops::Range<usize>,
-        buffer: DataType,
-        fill: V,
+        rows: &std::ops::Range<usize>,
         cancel: Option<&crate::cancel::Cancellation>,
-        block: impl Fn(&Args, &Vec<T>) -> Vec<V> + Sync,
-    ) -> crate::Result<Vec<V>> {
+    ) -> crate::Result<Blocks<Vec<T>>> {
+        let exact_nd = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata) };
+        // A fully masked block: the nodata value (0 without), preserving exact 64-bit integer
+        // sentinels when provided.
+        let fill = if self.dataset { T::default() } else { exact_nd.unwrap_or_else(|| T::from_work(inputs.nodata.unwrap_or(0.0), false)) };
+        let block = |a: &Args, win: &Vec<T>| resample_block(self.method, a, win, inputs.palette);
+        self.read_blocks(src, region, bands, masks, inputs, rows, T::DT, cancel, |n| vec![fill; n], block)
+    }
+
+    /// The blocks of a read ([`Self::read_rows_cancellable`]), with the band of each, that `block`
+    /// resamples for a buffer of type `buffer`; `masked` gives the values of one masked whole.
+    #[allow(clippy::too_many_arguments)]
+    fn read_blocks<T: Sample, P: Send>(
+        &self,
+        src: &[T],
+        region: (usize, usize, usize, usize),
+        bands: usize,
+        masks: &[Option<Vec<u8>>],
+        inputs: BandResampling<'_>,
+        rows: &std::ops::Range<usize>,
+        buffer: DataType,
+        cancel: Option<&crate::cancel::Cancellation>,
+        masked: impl Fn(usize) -> P + Sync,
+        block: impl Fn(&Args, &Vec<T>) -> P + Sync,
+    ) -> crate::Result<Blocks<P>> {
         let g = self.geometry();
         let (bw, bh) = self.buf;
         let (rx0, ry0, rw, rh) = region;
@@ -2503,7 +2521,7 @@ impl ResampledRead {
         let jobs: Vec<(usize, ReadBlock)> = (0..bands).flat_map(|b| blocks.iter().map(move |k| (b, *k))).collect();
         let parts = crate::par::map_range(jobs.len(), |j| {
             if cancel.is_some_and(crate::cancel::Cancellation::is_cancelled) {
-                return Vec::new();
+                return masked(0);
             }
             let (b, k) = jobs[j];
             let band = &src[b * rw * rh..(b + 1) * rw * rh];
@@ -2521,11 +2539,10 @@ impl ResampledRead {
             });
             // GDAL skips fully masked blocks, and resamples fully valid ones without the mask.
             if let Some(m) = &mask
-                && let Some(first) = m.first()
-                && m.iter().all(|v| v == first)
+                && let Some(first) = uniform(m)
             {
-                if *first == 0 {
-                    return vec![fill; k.dxn * k.dyn_];
+                if first == 0 {
+                    return masked(k.dxn * k.dyn_);
                 }
                 mask = None;
             }
@@ -2558,15 +2575,92 @@ impl ResampledRead {
         if let Some(c) = cancel {
             c.check()?;
         }
-        let n = rows.len();
-        let mut out = vec![V::default(); bands * bw * n];
-        for ((b, k), part) in jobs.iter().zip(parts) {
-            for r in 0..k.dyn_ {
-                out[b * bw * n + (k.dy0 - rows.start + r) * bw + k.dx0..][..k.dxn].copy_from_slice(&part[r * k.dxn..][..k.dxn]);
-            }
-        }
-        Ok(out)
+        Ok(jobs.into_iter().zip(parts).collect())
     }
+}
+
+/// The blocks of a read, each with its band and its values.
+type Blocks<P> = Vec<((usize, ReadBlock), P)>;
+
+/// The value of all of `mask`, if it holds one. Compared by pieces, which the compiler does many
+/// bytes at once.
+fn uniform(mask: &[u8]) -> Option<u8> {
+    let first = *mask.first()?;
+    mask.chunks(256).all(|piece| piece.iter().fold(0, |d, v| d | (v ^ first)) == 0).then_some(first)
+}
+
+/// Copies the values `part` of block `k` of band `b` to their rows of `out`: bands `stride` values
+/// apart, of rows of `bw` values from the buffer's row `first`.
+fn place_block<V: Copy>(out: &mut [V], part: &[V], (b, k): (usize, ReadBlock), bw: usize, first: usize, stride: usize) {
+    for r in 0..k.dyn_ {
+        out[b * stride + (k.dy0 - first + r) * bw + k.dx0..][..k.dxn].copy_from_slice(&part[r * k.dxn..][..k.dxn]);
+    }
+}
+
+/// Runs `$body` for the sample type of `$t`, its conversion of a nodata value being `$nodata`, and
+/// gives its values as [`RasterData`]. The exact nodata value of 64-bit sources is clamped to the
+/// 64-bit types; others take the rounded one.
+macro_rules! in_type {
+    ($t:expr, $value:expr, $exact:expr, $nodata:ident: $v:ident => $body:expr) => {{
+        macro_rules! rounded {
+            ($sample:ty, $variant:ident) => {{
+                type $v = $sample;
+                // An infinite nodata value stays infinite in Float32.
+                let $nodata = <$sample as Sample>::from_work($value, <$sample as Sample>::DT == DataType::F32);
+                RasterData::$variant($body)
+            }};
+        }
+        macro_rules! exact {
+            ($sample:ty, $variant:ident) => {{
+                type $v = $sample;
+                let $nodata = match $exact {
+                    Some(v) => i128::clamp(v, <$sample>::MIN.into(), <$sample>::MAX.into()) as $sample,
+                    None => <$sample as Sample>::from_work($value, false),
+                };
+                RasterData::$variant($body)
+            }};
+        }
+        match $t {
+            DataType::U8 => rounded!(u8, U8),
+            DataType::I8 => rounded!(i8, I8),
+            DataType::U16 => rounded!(u16, U16),
+            DataType::I16 => rounded!(i16, I16),
+            DataType::U32 => rounded!(u32, U32),
+            DataType::I32 => rounded!(i32, I32),
+            DataType::U64 => exact!(u64, U64),
+            DataType::I64 => exact!(i64, I64),
+            DataType::F32 => rounded!(f32, F32),
+            DataType::F64 => rounded!(f64, F64),
+        }
+    }};
+}
+
+/// `n` nodata values of type `t` (see [`store_block`]).
+fn fill_block(t: DataType, n: usize, nodata: f64, exact: Option<i128>) -> RasterData {
+    in_type!(t, nodata, exact, nodata: V => { let v: Vec<V> = vec![nodata; n]; v })
+}
+
+/// Work values as samples of `t` ([`Sample::from_work`]). With an `exact` nodata value of 64 bits,
+/// the kernels left NaN where it goes, stored as that value, or as `nodata` in types of fewer bits.
+fn store_block(t: DataType, vals: Vec<f64>, single: bool, nodata: f64, exact: Option<i128>) -> RasterData {
+    if t == DataType::F32 && !single {
+        // GDAL 3.13's `GDALCopyWords` stores a `double` past the type's largest value as that value.
+        let hole = nodata as f32;
+        let stored = |v: f64| if exact.is_some() && v.is_nan() { hole } else { clamped_f32(v) };
+        return RasterData::F32(vals.into_iter().map(stored).collect());
+    }
+    in_type!(t, nodata, exact, nodata: V => {
+        let stored: Vec<V> = match exact {
+            Some(_) => vals.into_iter().map(|v| if v.is_nan() { nodata } else { V::from_work(v, single) }).collect(),
+            None => vals.into_iter().map(|v| V::from_work(v, single)).collect(),
+        };
+        stored
+    })
+}
+
+/// A `double` as `float`, one past the type's largest value as that value.
+fn clamped_f32(v: f64) -> f32 {
+    v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
 }
 
 /// Samples converted to `t` as `GDALCopyWords` converts them (GDAL 3.13.3).
@@ -2578,11 +2672,7 @@ pub(crate) fn converted(data: RasterData, t: DataType) -> RasterData {
         // Not through `f64`, which rounds values past 2^53.
         (RasterData::I64(v), DataType::U64) => RasterData::U64(v.into_iter().map(|v| v.max(0) as u64).collect()),
         (RasterData::U64(v), DataType::I64) => RasterData::I64(v.into_iter().map(|v| i64::try_from(v).unwrap_or(i64::MAX)).collect()),
-        (data, _) => {
-            let mut vals = data.to_f64_vec();
-            round_to(t, &mut vals, false);
-            RasterData::from_f64_vec(t, vals)
-        }
+        (data, _) => store_block(t, data.to_f64_vec(), false, 0.0, None),
     }
 }
 

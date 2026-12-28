@@ -1476,8 +1476,8 @@ fn resampled_read(read: &Read, request: Request, dataset: bool, block_width: usi
     }
 }
 
-/// The bytes [`ResampledRead::read_band_as`] holds of each result before storing it in the buffer's
-/// type: an `f64` in its block, and one where the blocks are gathered.
+/// The most bytes [`ResampledRead::read_rows_into`] holds of each result beside the buffer: an `f64`,
+/// and the value stored in its block, of at most 8 bytes.
 pub(crate) const KERNEL_RESULT_BYTES: usize = 16;
 
 /// The largest value kernels may write in the type `buffer` (the source's when `None`) from samples
@@ -1545,7 +1545,10 @@ pub(crate) fn resample_held(
         .map_err(Error::ResourceLimit)?;
     let mask = nodata.and_then(|nd| nodata_mask(data, band, n, nd, || integer_nodata));
     let inputs = BandResampling { nodata, integer_nodata: exact_nodata(integer_nodata, nodata), palette: &[] };
-    read.read_band_as(data, band, region, &mask, inputs, 0..window.out_size.1, buffer, None)
+    let len = window.out_size.0 * window.out_size.1;
+    let mut out = RasterData::new_filled(buffer, len, 0.0);
+    read.read_rows_into(data, region, band..band + 1, &[mask], inputs, 0..window.out_size.1, &mut out, (0, len), None)?;
+    Ok(out)
 }
 
 /// Whether a method is one of the interpolating kernels, which `GDALDataset::IRasterIO`
@@ -1944,11 +1947,13 @@ fn resample(
         if let Some(c) = cancel {
             c.check()?;
         }
-        let part = if resampled.dataset && buffer.is_none_or(|t| t == src.data_type()) {
-            resampled.read_rows_cancellable(&src, region, bands, &masks, BandResampling::default(), rows.clone(), cancel)?
+        // The blocks go to their rows of the output, band after band.
+        let out = out.get_or_insert_with(|| RasterData::new_filled(buffer.unwrap_or(src.data_type()), bands * bw * bh, 0.0));
+        let first = rows.start * bw;
+        if resampled.dataset && buffer.is_none_or(|t| t == src.data_type()) {
+            let place = (first, bw * bh);
+            resampled.read_rows_into(&src, region, 0..bands, &masks, BandResampling::default(), rows, out, place, cancel)?;
         } else {
-            let n = w * (end - y);
-            let mut parts: Vec<RasterData> = Vec::with_capacity(bands);
             for b in 0..bands {
                 if let Some(c) = cancel {
                     c.check()?;
@@ -1959,18 +1964,9 @@ fn resample(
                 }
                 let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
                 let band = BandResampling { nodata: nodata[b], integer_nodata: integer_nodata[b], palette };
-                parts.push(match buffer {
-                    Some(t) => request.read_band_as(&src, b, region, &masks[b], band, rows.clone(), t, cancel)?,
-                    None => request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?,
-                });
+                let place = (b * bw * bh + first, bw * bh);
+                request.read_rows_into(&src, region, b..b + 1, &masks[b..b + 1], band, rows.clone(), out, place, cancel)?;
             }
-            concat(parts)
-        };
-        let out = out.get_or_insert_with(|| RasterData::new_filled(part.data_type(), bands * bw * bh, 0.0));
-        // The part's rows, band after band, into the buffer's.
-        let m = rows.len() * bw;
-        for b in 0..bands {
-            copy_into(out, b * bw * bh + rows.start * bw, &part, b * m, m);
         }
         i = j;
     }
@@ -2121,15 +2117,25 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
 /// the value is the nodata value, else 255; `None` when the nodata value is not one of the
 /// type's values (the band is then all valid). Only 64-bit integer buffers can use `native`.
 fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: impl FnOnce() -> Option<i128>) -> Option<Vec<u8>> {
+    fn marked<T: Sample>(v: &[T], is_nodata: impl Fn(T) -> bool + Sync + Send) -> Vec<u8> {
+        let mut mask = vec![0u8; v.len()];
+        let size = crate::par::chunk_len(v.len(), 1 << 16);
+        crate::par::chunks_mut(&mut mask, size, |i, part| {
+            for (m, &x) in part.iter_mut().zip(&v[i * size..]) {
+                *m = if is_nodata(x) { 0 } else { 255 };
+            }
+        });
+        mask
+    }
     fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
-        T::nodata_in_range(nd).then(|| v.iter().map(move |x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
+        T::nodata_in_range(nd).then(|| marked(v, |x| x.is_nodata(nd)))
     }
     fn int64_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
         // A native value the type cannot hold is out of range, as `nodata_in_range` finds of
         // the float value it equals: no pixel is nodata.
         if let Some(native) = exact_nodata(native, Some(nd)) {
             let native = T::try_from(native).ok()?;
-            Some(v.iter().map(move |&x| if x == native { 0 } else { 255 }).collect())
+            Some(marked(v, |x| x == native))
         } else {
             mask(v, nd)
         }
