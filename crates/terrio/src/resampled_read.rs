@@ -29,28 +29,23 @@
 use crate::cancel::Cancellation;
 use crate::cog::{MAX_PREFETCH_CHUNKS, read_bands};
 use crate::dataset::{exact_nodata, fallible};
-use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, nbits_max};
+use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, converted, nbits_max};
 use crate::ops::Resampling;
 use crate::ops::overview::OverviewSelection;
 use crate::ops::translate::round_if_close;
-use crate::pixel::Pixel;
+use crate::ops::warp::KernelVersion;
 use crate::raster::DataType;
 use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 use std::ops::Range;
 use std::sync::Arc;
 
-/// GDAL 3.13.2 keeps physical kernel precision separate from the requested buffer type.
-pub(crate) fn kernel_working_type(source: DataType, buffer: DataType, resampling: Resampling) -> Option<DataType> {
-    if !matches!(buffer, DataType::F32 | DataType::F64) || matches!(resampling, Resampling::Nearest | Resampling::Mode) {
-        return None;
-    }
-    match source {
-        DataType::F32 | DataType::F64 => None,
-        DataType::U8 | DataType::U16 if matches!(resampling, Resampling::Average | Resampling::Rms) => None,
-        DataType::U8 | DataType::I8 | DataType::U16 | DataType::I16 => Some(DataType::F32),
-        DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64 => Some(DataType::F64),
-    }
+/// The type GDAL's kernels write their results in for a read of samples of type `source` into a
+/// buffer of type `buffer`, when it is not the source's: from GDAL 3.13 the buffer's
+/// (`bOperateInBufType` of `GDALRasterIOExtraArg`). GDAL 3.12 rounds the results to the source's
+/// type and converts them after, so its profile (`TERRIO_GDAL_COMPAT=3.12`) gives `None`.
+pub(crate) fn kernel_buffer_type(source: DataType, buffer: DataType) -> Option<DataType> {
+    (source != buffer && KernelVersion::configured() == KernelVersion::Gdal313).then_some(buffer)
 }
 
 /// What [`LazyRaster::read_resampled`] reads: bands of a source window, into an output of a given
@@ -197,7 +192,8 @@ struct Read {
     resampling: Resampling,
     fixed: Option<Option<usize>>,
     window_sampling: WindowSampling,
-    working_type: Option<DataType>,
+    /// The type the values are read in (GDAL's `eBufType`), when not each band's own.
+    buffer_type: Option<DataType>,
     cancel: Option<Cancellation>,
 }
 
@@ -467,6 +463,30 @@ impl LazyRaster {
     }
 
     /// Reads as [`LazyRaster::read_resampled`] does, each band through its own `RasterIO`, as
+    /// [`LazyRaster::read_resampled`] (`together`) or [`LazyRaster::read_resampled_by_band`] into a
+    /// buffer of type `buffer`, as GDAL 3.13 resamples into a type other than the source's
+    /// ([`kernel_buffer_type`]): the pixels, and the dataset of the read without them, whose data
+    /// type is the source's.
+    pub(crate) fn read_resampled_into(
+        &mut self,
+        options: &ResampledReadOptions,
+        together: bool,
+        buffer: DataType,
+    ) -> Result<(RasterDataset, RasterData)> {
+        let _scope = self.enter_asset_read()?;
+        let mut read = self.check_resampled(options, WindowSampling::Fractional, true)?;
+        // The output; `resample` checks what the kernels hold beside it, a strip at a time.
+        Self::check_resampled_buffer(read.buf, read.bands.len(), read.bands.len() * buffer.size_bytes(), "a resampled read")?;
+        read.buffer_type = Some(buffer);
+        let kinds = self.mask_kinds(&read.bands);
+        let data = if together { self.resample_bands(&read, &kinds)? } else { self.resample_each_band(&read, &kinds)? };
+        let mut dataset = self.resampled_dataset(&read, data)?;
+        let source_type = self.data_type();
+        let data = std::mem::replace(&mut dataset.raster.data, RasterData::new_filled(source_type, 0, 0.0));
+        dataset.raster.data_type = source_type;
+        Ok((dataset, data))
+    }
+
     /// GDAL's virtual datasets read bands that are not the dataset's first ones in order: never
     /// resampled together.
     pub(crate) fn read_resampled_by_band(&mut self, options: &ResampledReadOptions) -> Result<RasterDataset> {
@@ -486,6 +506,12 @@ impl LazyRaster {
             read.full.window = window;
         }
         let kinds = self.mask_kinds(&read.bands);
+        let data = self.resample_each_band(&read, &kinds)?;
+        self.resampled_dataset(&read, data)
+    }
+
+    /// The bands of a read, each resampled alone.
+    fn resample_each_band(&mut self, read: &Read, kinds: &[MaskKind]) -> Result<RasterData> {
         let n = read.buf.0 * read.buf.1;
         let mut data: Option<RasterData> = None;
         for (k, &b) in read.bands.iter().enumerate() {
@@ -498,25 +524,23 @@ impl LazyRaster {
             let data = data.get_or_insert_with(|| RasterData::new_filled(band.data_type(), read.bands.len() * n, 0.0));
             place(data, &band, k * n);
         }
-        let data = data.ok_or_else(|| Error::InvalidArgument("no band to read".into()))?;
-        self.resampled_dataset(&read, data)
+        data.ok_or_else(|| Error::InvalidArgument("no band to read".into()))
     }
 
-    /// Resamples a VRT source into its working buffer. Build validity from the source's own
-    /// samples before widening integer samples for a floating-point buffer.
+    /// Resamples a VRT source into a buffer of type `buffer_type` (the source's own when `None`).
     pub(crate) fn read_vrt_source(
         &mut self,
         options: &ResampledReadOptions,
         window: (usize, usize, usize, usize),
-        working_type: Option<DataType>,
+        buffer_type: Option<DataType>,
     ) -> Result<RasterData> {
         let _scope = self.enter_asset_read()?;
         let mut read = self.check_resampled(options, WindowSampling::Fractional, true)?;
-        if let Some(dtype) = working_type {
+        if let Some(dtype) = buffer_type {
             Self::check_resampled_buffer(read.buf, 1, dtype.size_bytes(), "a VRT source read")?;
         }
         read.full.window = window;
-        read.working_type = working_type;
+        read.buffer_type = buffer_type;
         let kinds = self.mask_kinds(&read.bands);
         self.resample_bands(&read, &kinds)
     }
@@ -589,7 +613,7 @@ impl LazyRaster {
             OverviewSelection::None => Some(None),
             selection => fixed_level(selection, &self.overviews(), bw),
         };
-        Ok(Read { bands, full, buf: o.size, resampling: o.resampling, fixed, window_sampling, working_type: None, cancel: None })
+        Ok(Read { bands, full, buf: o.size, resampling: o.resampling, fixed, window_sampling, buffer_type: None, cancel: None })
     }
 
     /// The output masks and the buffers retained while producing them. All-valid masks
@@ -703,7 +727,7 @@ impl LazyRaster {
             if vrt && read.resampling != Resampling::Nearest {
                 // A VRT decides whether to forward the read to its sources for each band.
                 if read.bands.len() == 1 {
-                    if let Some(data) = self.source_read_resampled_as(&options, read.working_type)? {
+                    if let Some(data) = self.source_read_resampled_as(&options, read.buffer_type)? {
                         return Ok(data);
                     }
                 } else {
@@ -711,7 +735,7 @@ impl LazyRaster {
                     for &band in &read.bands {
                         options.bands.clear();
                         options.bands.push(band);
-                        forwarded.push(self.source_read_resampled_as(&options, read.working_type)?);
+                        forwarded.push(self.source_read_resampled_as(&options, read.buffer_type)?);
                     }
                     if forwarded.iter().any(Option::is_some) {
                         let mut parts = Vec::with_capacity(read.bands.len());
@@ -732,7 +756,7 @@ impl LazyRaster {
                         return Ok(concat(parts));
                     }
                 }
-            } else if !vrt && let Some(data) = self.source_read_resampled_as(&options, read.working_type)? {
+            } else if !vrt && let Some(data) = self.source_read_resampled_as(&options, read.buffer_type)? {
                 return Ok(data);
             }
         }
@@ -740,13 +764,6 @@ impl LazyRaster {
     }
 
     fn read_resampled_parts(&mut self, read: &Read, kinds: &[MaskKind]) -> Result<RasterData> {
-        // Derived and composited VRTs may decline typed forwarding. Their native samples still
-        // use native kernel precision before the caller converts the resulting buffer.
-        let adjusted = read.working_type.and_then(|buffer| {
-            let working_type = kernel_working_type(self.band_data_type(read.bands[0]), buffer, read.resampling);
-            (working_type != read.working_type).then(|| Read { working_type, ..read.clone() })
-        });
-        let read = adjusted.as_ref().unwrap_or(read);
         let parts = self.plan(read, kinds);
         let n = read.buf.0 * read.buf.1;
         let mut out: Option<RasterData> = None;
@@ -1006,8 +1023,17 @@ impl LazyRaster {
         placed_overview_request(base, level, overviews[level], read.window_sampling, placed)
     }
 
-    /// Reads a part of a read.
+    /// Reads a part of a read, in the read's buffer type.
     fn read_part(&mut self, read: &Read, kinds: &[MaskKind], part: &Part) -> Result<RasterData> {
+        let data = self.read_part_unconverted(read, kinds, part)?;
+        Ok(match read.buffer_type {
+            Some(buffer) => converted(data, buffer),
+            None => data,
+        })
+    }
+
+    /// Reads a part of a read: kernels write the read's buffer type, copies the source's.
+    fn read_part_unconverted(&mut self, read: &Read, kinds: &[MaskKind], part: &Part) -> Result<RasterData> {
         let bands: Vec<usize> = read.bands[part.bands.clone()].to_vec();
         let request = part.request;
         let options = WindowOptions { bands: bands.clone(), overview: request.level };
@@ -1058,7 +1084,9 @@ impl LazyRaster {
                     self.dataset().map(|ds| {
                         bands
                             .iter()
-                            .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
+                            .map(|&band| {
+                                ds.band_sample_bits(band - 1).and_then(|bits| kernel_max(bits, ds.raster.data_type, read.buffer_type))
+                            })
                             .collect()
                     })
                 } else {
@@ -1084,26 +1112,11 @@ impl LazyRaster {
                 let kinds: Vec<MaskKind> =
                     kinds[part.bands.clone()].iter().zip(&bands).map(|(&k, &b)| self.kind_at(k, b, request.level)).collect();
                 let kinds = &kinds;
-                let working_type = read.working_type;
-                let source_bytes = self.band_data_type(bands[0]).size_bytes();
-                let sample_bytes = working_type.map_or(source_bytes, |dtype| source_bytes + dtype.size_bytes());
-                resample(&resampled, &nodata, &integer_nodata, maxima.as_deref(), &palettes, sample_bytes, read.cancel.as_ref(), &mut |w| {
-                    let mut data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
+                let sample_bytes = self.band_data_type(bands[0]).size_bytes();
+                let inputs = Inputs { nodata: &nodata, integer_nodata: &integer_nodata, maxima: maxima.as_deref(), palettes: &palettes };
+                resample(&resampled, inputs, read.buffer_type, sample_bytes, read.cancel.as_ref(), &mut |w| {
+                    let data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
                     let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
-                    if let Some(dtype) = working_type.filter(|&dtype| dtype != data.data_type()) {
-                        let what = "a VRT source kernel working buffer";
-                        data = if dtype == DataType::F32 {
-                            let mut samples = Vec::new();
-                            fallible::reserve(&mut samples, data.len(), what)?;
-                            crate::pixel::with_data!(&data, values => samples.extend(values.iter().map(|&v| v.to_f64() as f32)));
-                            RasterData::F32(samples)
-                        } else {
-                            let mut samples = Vec::new();
-                            fallible::reserve(&mut samples, data.len(), what)?;
-                            crate::pixel::with_data!(&data, values => samples.extend(values.iter().copied().map(Pixel::to_f64)));
-                            RasterData::F64(samples)
-                        };
-                    }
                     Ok((data, masks))
                 })
             }
@@ -1123,7 +1136,7 @@ impl LazyRaster {
     fn resampled_read(&self, read: &Read, request: Request, dataset: bool) -> ResampledRead {
         let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
         // The clamp of the level read, whose band's `NBITS` GDAL's `RasterIOResampled` takes.
-        let max = self.level_sample_bits(request.level).and_then(|bits| nbits_max(u32::from(bits), self.data_type()));
+        let max = self.level_sample_bits(request.level).and_then(|bits| kernel_max(bits, self.data_type(), read.buffer_type));
         resampled_read(read, request, dataset, block_width, max)
     }
 
@@ -1356,7 +1369,7 @@ impl LazyRaster {
             self.prefetch_mask_band_window(Window::new(x, y, w, h), request.level)?;
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
-            resample(&resampled, &[None], &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| {
+            resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| {
                 Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
             })?
         };
@@ -1405,7 +1418,7 @@ impl LazyRaster {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, &[None], &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1461,6 +1474,78 @@ fn resampled_read(read: &Read, request: Request, dataset: bool, block_width: usi
         // `TERRIO_GDAL_COMPAT=3.12` selects 3.12, as for the other `RasterIO` kernels.
         nan_aware: crate::ops::warp::KernelVersion::configured() == crate::ops::warp::KernelVersion::Gdal313,
     }
+}
+
+/// The bytes [`ResampledRead::read_band_as`] holds of each result before storing it in the buffer's
+/// type: an `f64` in its block, and one where the blocks are gathered.
+pub(crate) const KERNEL_RESULT_BYTES: usize = 16;
+
+/// The largest value kernels may write in the type `buffer` (the source's when `None`) from samples
+/// of `bits` bits of type `source`: a limit only when the samples are narrower than their type, as
+/// GDAL reports `NBITS` only then. Plain Byte samples resampled into UInt16 may pass 255.
+fn kernel_max(bits: u16, source: DataType, buffer: Option<DataType>) -> Option<f64> {
+    let bits = u32::from(bits);
+    nbits_max(bits, source).and_then(|_| nbits_max(bits, buffer.unwrap_or(source)))
+}
+
+/// Whether [`resample_held`] has the kernel of a method.
+pub(crate) fn has_kernel(m: Resampling) -> bool {
+    interpolates(m) || matches!(m, Resampling::Average | Resampling::Rms | Resampling::Mode)
+}
+
+/// The read of a window of a raster of `size` pixels held in memory ([`resample_held`]), whose values
+/// are at most `max`.
+pub(crate) fn held_read(size: (usize, usize), window: &crate::ops::vrt::Window, resampling: Resampling, max: Option<f64>) -> ResampledRead {
+    ResampledRead {
+        method: kernel(resampling),
+        raster: size,
+        window: (window.req_off.0 as i64, window.req_off.1 as i64, window.req_size.0 as i64, window.req_size.1 as i64),
+        fwindow: (window.dreq_off.0, window.dreq_off.1, window.dreq_size.0, window.dreq_size.1),
+        buf: window.out_size,
+        block_width: size.0,
+        dataset: false,
+        max,
+        nan_aware: KernelVersion::configured() == KernelVersion::Gdal313,
+    }
+}
+
+/// Resamples a window of band `band` (from 0) of a raster held in memory, whole or in part, into a
+/// buffer of type `buffer`, as `GDALRasterBand::RasterIO` reads a band alone from full resolution.
+/// `data` holds the pixels of `region` (`(x, y, width, height)`) of each band of a raster of `size`
+/// pixels, enough for the kernel's taps around the window. `retained` is the bytes of the caller's
+/// output, held meanwhile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resample_held(
+    data: &RasterData,
+    band: usize,
+    region: (usize, usize, usize, usize),
+    size: (usize, usize),
+    window: &crate::ops::vrt::Window,
+    resampling: Resampling,
+    (nodata, integer_nodata): (Option<f64>, Option<i128>),
+    sample_bits: Option<u16>,
+    buffer: DataType,
+    retained: usize,
+) -> Result<RasterData> {
+    let read = held_read(size, window, resampling, sample_bits.and_then(|bits| kernel_max(bits, data.data_type(), Some(buffer))));
+    let (x, y, w, h) = read.region();
+    if x < region.0 || y < region.1 || x + w > region.0 + region.2 || y + h > region.1 + region.3 {
+        return Err(Error::InvalidData(format!("a read needs {w} x {h} pixels at {x}, {y}, but holds {region:?}")));
+    }
+    let n = region.2 * region.3;
+    let what = "a resampled read";
+    // The kernels' results, and those stored as `buffer`.
+    let bytes = fallible::len(&[window.out_size.0, window.out_size.1, KERNEL_RESULT_BYTES + buffer.size_bytes()], what)?;
+    // The mask of the pixels held, and what the kernels hold of them.
+    let scratch = read
+        .scratch_bytes(&(0..window.out_size.1), data.data_type().size_bytes())
+        .saturating_add(if nodata.is_some() { n } else { 0 })
+        .saturating_add(retained);
+    fallible::check_usable(bytes.checked_add(scratch), || format!("{what} of {:?} pixels is too large to allocate", window.out_size))
+        .map_err(Error::ResourceLimit)?;
+    let mask = nodata.and_then(|nd| nodata_mask(data, band, n, nd, || integer_nodata));
+    let inputs = BandResampling { nodata, integer_nodata: exact_nodata(integer_nodata, nodata), palette: &[] };
+    read.read_band_as(data, band, region, &mask, inputs, 0..window.out_size.1, buffer, None)
 }
 
 /// Whether a method is one of the interpolating kernels, which `GDALDataset::IRasterIO`
@@ -1791,17 +1876,29 @@ fn sample_by_blocks(
 /// [`ResampledRead::read_rows_cancellable`]).
 type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
 
+/// What the kernels of a read take for each band, beside its pixels.
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    nodata: &'a [Option<f64>],
+    integer_nodata: &'a [Option<i128>],
+    maxima: Option<&'a [Option<f64>]>,
+    palettes: &'a [Arc<[[u8; 4]]>],
+}
+
+impl Inputs<'_> {
+    /// One band without a nodata value, a sample maximum or a palette.
+    const UNMASKED: Self = Self { nodata: &[None], integer_nodata: &[None], maxima: None, palettes: &[] };
+}
+
 /// Resamples with `resampled`, reading the source through `read` a strip of rows of blocks at a
 /// time: `(bands, rows, cols)`. Bands read band by band take their own nodata value from
 /// `nodata` and their palette from `palettes` (empty when not paletted); materialized sources
 /// also supply each band's declared sample maximum.
-#[allow(clippy::too_many_arguments)]
+/// The kernels write the type `buffer`, the source's when `None`.
 fn resample(
     resampled: &ResampledRead,
-    nodata: &[Option<f64>],
-    integer_nodata: &[Option<i128>],
-    maxima: Option<&[Option<f64>]>,
-    palettes: &[Arc<[[u8; 4]]>],
+    Inputs { nodata, integer_nodata, maxima, palettes }: Inputs<'_>,
+    buffer: Option<DataType>,
     sample_bytes: usize,
     cancel: Option<&Cancellation>,
     read: &mut dyn FnMut(Window) -> Result<Weighted>,
@@ -1830,11 +1927,24 @@ fn resample(
         let rows = blocks[i].0.start..blocks[j - 1].0.end;
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
+        if let Some(t) = buffer {
+            // The output, the strip's rows of it, a band's `f64` results (its blocks', then gathered), the
+            // strip with a mask for each band, and what the kernels hold.
+            let what = "a resampled read";
+            let output = fallible::len(&[bands, bw, bh, t.size_bytes()], what)?;
+            let strip = fallible::len(&[bw, rows.len(), KERNEL_RESULT_BYTES + bands * t.size_bytes()], what)?;
+            let source =
+                fallible::len(&[w, end - y, bands, sample_bytes + 1], what)?.saturating_add(resampled.scratch_bytes(&rows, sample_bytes));
+            fallible::check_usable(output.checked_add(strip).and_then(|b| b.checked_add(source)), || {
+                format!("{what} of {bw} x {bh} pixels in {bands} band(s) is too large to allocate")
+            })
+            .map_err(Error::ResourceLimit)?;
+        }
         let (src, masks) = read(window)?;
         if let Some(c) = cancel {
             c.check()?;
         }
-        let part = if resampled.dataset {
+        let part = if resampled.dataset && buffer.is_none_or(|t| t == src.data_type()) {
             resampled.read_rows_cancellable(&src, region, bands, &masks, BandResampling::default(), rows.clone(), cancel)?
         } else {
             let n = w * (end - y);
@@ -1844,12 +1954,15 @@ fn resample(
                     c.check()?;
                 }
                 let mut request = resampled.clone();
-                if let Some(maxima) = maxima {
+                if let Some(maxima) = maxima.filter(|_| !resampled.dataset) {
                     request.max = maxima[b];
                 }
                 let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
                 let band = BandResampling { nodata: nodata[b], integer_nodata: integer_nodata[b], palette };
-                parts.push(request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?);
+                parts.push(match buffer {
+                    Some(t) => request.read_band_as(&src, b, region, &masks[b], band, rows.clone(), t, cancel)?,
+                    None => request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?,
+                });
             }
             concat(parts)
         };
@@ -1936,7 +2049,7 @@ macro_rules! with_pair {
 }
 
 /// Copies `len` values of `src` from `from` into `dst` at `at`; `src` in `dst`'s type.
-fn copy_into(dst: &mut RasterData, at: usize, src: &RasterData, from: usize, len: usize) {
+pub(crate) fn copy_into(dst: &mut RasterData, at: usize, src: &RasterData, from: usize, len: usize) {
     let converted;
     let src = if src.data_type() == dst.data_type() {
         src
@@ -2044,6 +2157,7 @@ fn alpha_mask(values: &RasterData) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::dataset::Gcp;
+    use crate::pixel::Pixel;
 
     /// A raster in memory of `bands` bands of `cols` x `rows` pixels holding `data`.
     fn raster(data: RasterData, cols: usize, rows: usize, bands: usize, nodata: Option<f64>) -> LazyRaster {
@@ -2448,8 +2562,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.color_table[1], [0, 255, 0, 255]);
+        // An output of another type holds the same indices, as GDAL 3.13.3 writes them.
+        let retyped = crate::ops::translate::translate_path(
+            path.to_str().unwrap(),
+            &crate::ops::translate::TranslateOptions {
+                out_size: Some((crate::ops::translate::Size::Pixels(1), crate::ops::translate::Size::Pixels(1))),
+                resampling: Some(Resampling::Average),
+                output_type: Some(DataType::F32),
+                ..Default::default()
+            },
+            OverviewSelection::Auto,
+        )
+        .unwrap();
+        assert_eq!(retyped.raster.data.to_f64_vec(), result.raster.data.to_f64_vec());
         for options in [
-            crate::ops::translate::TranslateOptions { output_type: Some(DataType::F32), ..Default::default() },
             crate::ops::translate::TranslateOptions { scale: Some(Default::default()), ..Default::default() },
             crate::ops::translate::TranslateOptions { exponent: Some(1.0), ..Default::default() },
             crate::ops::translate::TranslateOptions { src_win: Some((-1.0, 0.0, 4.0, 4.0)), ..Default::default() },

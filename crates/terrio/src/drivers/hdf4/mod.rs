@@ -634,6 +634,20 @@ fn open_local(path: &Path, name: &str, selected: Option<&Selected>, keep: Box<dy
 /// of an archive, unpacked first) found by its content, or a remote one, read by range. `None` when
 /// `path` is neither.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
+    open_lazy_inner(path, false)
+}
+
+/// Opens `path` as HDF4 alone: resolves local files, archive members and remote URLs of any
+/// extension, propagates I/O and remote read errors, and rejects other formats as not HDF4.
+pub(crate) fn open_lazy_only(path: &str) -> Result<crate::LazyRaster> {
+    open_lazy_inner(path, true).unwrap_or_else(|| Err(not_hdf4(path)))
+}
+
+pub(crate) fn not_hdf4(name: &str) -> Error {
+    Error::InvalidData(format!("'{}' is not an HDF4 file", crate::vsi::redact_diagnostic_location(name)))
+}
+
+fn open_lazy_inner(path: &str, explicit: bool) -> Option<Result<crate::LazyRaster>> {
     use crate::vfs::Location;
     let named = parse_subdataset(path);
     let (file, selected) = match &named {
@@ -642,11 +656,21 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     };
     let location = Location::parse(file);
     let lazy = |(ds, window): (RasterDataset, Hdf4Window)| crate::LazyRaster::from_source(ds, Box::new(window));
-    // What its first bytes don't show is another driver's, unless the name is one of this driver's.
-    let refused = || named.is_some().then(|| Err(invalid(&crate::vsi::redact_diagnostic_location(file), "not an HDF4 file")));
+    let only = explicit || named.is_some();
+    // What its first bytes don't show is another driver's, unless the name is one of this driver's
+    // or the caller asked for HDF4 alone.
+    let refused = || {
+        if explicit {
+            Some(Err(not_hdf4(path)))
+        } else if named.is_some() {
+            Some(Err(invalid(&crate::vsi::redact_diagnostic_location(file), "not an HDF4 file")))
+        } else {
+            None
+        }
+    };
     #[cfg(remote)]
     if let Some(remote) = location.remote().filter(|_| matches!(location, Location::Url(_) | Location::S3 { .. })) {
-        if named.is_none() && !crate::formats::extension(&location.file_name()).is_some_and(|e| e.eq_ignore_ascii_case("hdf")) {
+        if !only && !crate::formats::extension(&location.file_name()).is_some_and(|e| e.eq_ignore_ascii_case("hdf")) {
             return None;
         }
         let mut options = crate::http::HttpOptions::from_env();
@@ -655,13 +679,13 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         }
         let reader = match crate::http::RangeReader::open_with(&remote, options) {
             Ok(reader) => reader,
-            Err(e) => return named.is_some().then_some(Err(e)),
+            Err(e) => return only.then_some(Err(e)),
         };
         let src = source::RemoteFile(reader);
         match src.read(0, SIGNATURE.len()) {
             Ok(head) if shows_hdf4(&head) => {}
             // A server's error isn't a statement about the file.
-            Err(e @ source::Error::Other(_)) if named.is_some() => {
+            Err(e @ source::Error::Other(_)) if only => {
                 return Some(Err(e.of(&crate::vsi::redact_diagnostic_location(file))));
             }
             _ => return refused(),
@@ -669,13 +693,16 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(super::check_recognised(RasterDriver::HDF4, path).and_then(|()| open(Box::new(src), file, selected)).map(lazy));
     }
     if let Location::Local(p) = &location {
-        if !is_hdf4(p) {
-            return match std::fs::File::open(p) {
-                Err(e) if named.is_some() => Some(Err(Error::Io(e).naming_local_file(file))),
-                _ => refused(),
-            };
+        use std::io::Read;
+        let mut head = [0; 4];
+        match std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)) {
+            Ok(()) if shows_hdf4(&head) => {}
+            Err(e) if only && e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Some(Err(Error::Io(e).naming_local_file(file)));
+            }
+            _ => return refused(),
         }
-    } else if named.is_none() {
+    } else if !only {
         // The member of an archive or a virtual file: its reader is given a local copy.
         return None;
     }

@@ -1081,6 +1081,12 @@ fn scale_h<T: ConvSrc>(v: f64, mul: f64, neg: bool, inputs: &[T]) -> f64 {
     v
 }
 
+/// The weights [`convolution`] keeps for each destination column or row, for kernels reaching
+/// `x_rad` and `y_rad` source pixels.
+fn convolution_taps(x_rad: f64, y_rad: f64) -> usize {
+    ((4.0 + 2.0 * x_rad.max(y_rad)) as usize).saturating_add(8)
+}
+
 /// `GDALResampleChunk_ConvolutionT`: the values of the destination block, in the work type.
 fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let radius = method.radius() as f64;
@@ -1102,7 +1108,7 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let nan = a.nan_aware && T::FLOAT && a.mask.is_some() && chunk.iter().any(|v| v.d().is_nan());
     let mut hf = vec![0.0f64; ny * dst_w];
     let mut hm = if a.mask.is_some() { vec![0u8; ny * dst_w] } else { Vec::new() };
-    let taps = (4.0 + 2.0 * x_rad.max(y_rad)) as usize + 8;
+    let taps = convolution_taps(x_rad, y_rad);
 
     // First pass: horizontal filter. The weights of each destination column are computed as
     // GDAL computes them, then applied row by row (GDAL loops over columns, then rows: each
@@ -1872,9 +1878,11 @@ fn as_work<T: Sample, W: Copy + 'static>(win: &Vec<T>, f: impl Fn(&T) -> W) -> s
     }
 }
 
-/// Resamples one destination block of one band from its source window (`win`, in the source
-/// type), as the job of `GDALRegenerateOverviewsMultiBand` does.
-fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[[u8; 4]]) -> Vec<T> {
+/// What the kernels that compute in a work type ([`work`], not nearest neighbour nor mode) make of
+/// one destination block of one band, before its conversion to the destination's type: the values,
+/// and whether the work type is single precision for that conversion ([`Sample::from_work`]).
+#[allow(clippy::ptr_arg)]
+fn work_values<T: Sample>(method: Method, wt: Work, a: &Args, win: &Vec<T>, palette: &[[u8; 4]]) -> (Vec<f64>, bool) {
     fn run<W: ConvSrc + AvgSrc>(m: Method, a: &Args, w: &[W], palette: &[[u8; 4]]) -> Vec<f64> {
         match m {
             Method::Average | Method::Rms if !palette.is_empty() => average_palette(m == Method::Rms, a, w, palette),
@@ -1883,20 +1891,9 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[
             _ => convolution(m, a, w),
         }
     }
-    let Some(wt) = work(method, T::DT) else {
-        return if method == Method::Mode { mode(a, win) } else { near(a, win) };
-    };
-    // The kernels leave NaN where the exact nodata value goes. Without one, the loop has no such test, which
-    // would keep it from converting several values at once.
-    let to_samples = |vals: Vec<f64>, single: bool| -> Vec<T> {
-        match T::exact_nodata(a.integer_nodata) {
-            Some(exact) => vals.into_iter().map(|v| if v.is_nan() { exact } else { T::from_work(v, single) }).collect(),
-            None => vals.into_iter().map(|v| T::from_work(v, single)).collect(),
-        }
-    };
     if method == Method::Gauss {
         // A `double` buffer, converted to the overview's type by `GDALCopyWords`.
-        return to_samples(gauss(a, &as_work(win, |v| v.to_f64())), false);
+        return (gauss(a, &as_work(win, |v| v.to_f64())), false);
     }
     let mut vals = match wt {
         Work::U8 => run(method, a, &as_work(win, |v| v.to_f64() as u8), palette),
@@ -1910,8 +1907,43 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[
     {
         vals.iter_mut().filter(|v| **v > max).for_each(|v| *v = max);
     }
-    let single = wt != Work::F64;
-    to_samples(vals, single)
+    (vals, wt != Work::F64)
+}
+
+/// Resamples one destination block of one band from its source window (`win`, in the source
+/// type), as the job of `GDALRegenerateOverviewsMultiBand` does.
+fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[[u8; 4]]) -> Vec<T> {
+    let Some(wt) = work(method, T::DT) else {
+        return if method == Method::Mode { mode(a, win) } else { near(a, win) };
+    };
+    let (vals, single) = work_values(method, wt, a, win, palette);
+    // The kernels leave NaN where the exact nodata value goes. Without one, the loop has no such test, which
+    // would keep it from converting several values at once.
+    match T::exact_nodata(a.integer_nodata) {
+        Some(exact) => vals.into_iter().map(|v| if v.is_nan() { exact } else { T::from_work(v, single) }).collect(),
+        None => vals.into_iter().map(|v| T::from_work(v, single)).collect(),
+    }
+}
+
+/// Rounds and clamps work values to the values of `t` they are stored as ([`Sample::from_work`]).
+fn round_to(t: DataType, vals: &mut [f64], single: bool) {
+    fn round<T: Sample>(vals: &mut [f64], single: bool) {
+        vals.iter_mut().for_each(|v| *v = T::from_work(*v, single).to_f64());
+    }
+    match t {
+        DataType::U8 => round::<u8>(vals, single),
+        DataType::I8 => round::<i8>(vals, single),
+        DataType::U16 => round::<u16>(vals, single),
+        DataType::I16 => round::<i16>(vals, single),
+        DataType::U32 => round::<u32>(vals, single),
+        DataType::I32 => round::<i32>(vals, single),
+        DataType::U64 => round::<u64>(vals, single),
+        DataType::I64 => round::<i64>(vals, single),
+        DataType::F32 if single => round::<f32>(vals, single),
+        // GDAL 3.13's `GDALCopyWords` stores a `double` past the type's largest value as that value.
+        DataType::F32 => vals.iter_mut().for_each(|v| *v = f64::from(v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)),
+        DataType::F64 => {}
+    }
 }
 
 /// What `GDALRegenerateOverviewsMultiBand` weights each band of a level by when it resamples
@@ -2298,6 +2330,27 @@ impl ResampledRead {
         (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize)
     }
 
+    /// About the most bytes the kernels hold for the buffer's rows `rows` beside their source and
+    /// output, samples taking `size` bytes: for each block resampled at once, its source window, mask
+    /// and work-type copy (or, for mode, the values counted), and a convolution's horizontal pass with
+    /// the weights and source span of each column.
+    pub(crate) fn scratch_bytes(&self, rows: &std::ops::Range<usize>, size: usize) -> usize {
+        let g = self.geometry();
+        let blocks: Vec<&ReadBlock> = g.blocks.iter().filter(|b| rows.contains(&b.dy0)).collect();
+        let radius = self.method.radius() as f64;
+        let taps = convolution_taps(radius * g.rx.max(1.0), radius * g.ry.max(1.0));
+        let largest = blocks.iter().map(|b| {
+            let source = (b.qxn.max(0) as usize).saturating_mul(b.qyn.max(0) as usize);
+            let columns = if radius > 0.0 {
+                b.dxn.saturating_mul((b.qyn.max(0) as usize).saturating_mul(9).saturating_add(taps.saturating_mul(8) + 16))
+            } else {
+                0
+            };
+            source.saturating_mul(size + 1 + size.max(4) + 4).saturating_add(columns)
+        });
+        largest.max().unwrap_or(0).saturating_mul(blocks.len().min(crate::par::threads()))
+    }
+
     /// The rows of the buffer in the blocks the read resamples them in, top to bottom, each with
     /// the source rows its blocks read: `(rows, (y, height))`, `y` in the level's pixels.
     pub(crate) fn row_blocks(&self) -> Vec<(std::ops::Range<usize>, (usize, usize))> {
@@ -2339,6 +2392,72 @@ impl ResampledRead {
         try_read!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
     }
 
+    /// Band `band` (from 0) of a source `region` of several bands, resampled into a buffer of type
+    /// `buffer`: [`Self::read_rows_cancellable`] of that band, the rows `rows`. As in GDAL 3.13
+    /// (`bOperateInBufType`), the kernels work in the type the *source* sets and their results go to
+    /// the buffer without passing through the source's type; the nodata value they keep off is that
+    /// value in the *buffer's* type, so that a valid result does not become nodata as it is rounded or
+    /// clamped to it. Mode computes no value: it picks one of the source's, converted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_band_as(
+        &self,
+        src: &RasterData,
+        band: usize,
+        region: (usize, usize, usize, usize),
+        mask: &Option<Vec<u8>>,
+        inputs: BandResampling<'_>,
+        rows: std::ops::Range<usize>,
+        buffer: DataType,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> crate::Result<RasterData> {
+        let n = region.2 * region.3;
+        let masks = std::slice::from_ref(mask);
+        let source = src.data_type();
+        if source == buffer || work(self.method, source).is_none() {
+            let picked: RasterData = crate::pixel::map_data!(src, v => {
+                self.read_t(&v[band * n..(band + 1) * n], region, 1, masks, inputs, rows, cancel)?
+            });
+            return Ok(converted(picked, buffer));
+        }
+        let mut fill = [if self.dataset { 0.0 } else { inputs.nodata.unwrap_or(0.0) }];
+        // An infinite nodata value stays infinite in Float32.
+        round_to(buffer, &mut fill, buffer == DataType::F32);
+        // The kernels leave NaN where the exact 64-bit nodata value goes: kept until the blocks are gathered.
+        let exact = if self.dataset { None } else { inputs.integer_nodata.filter(|_| matches!(source, DataType::I64 | DataType::U64)) };
+        let stored_nodata = fill[0];
+        if exact.is_some() {
+            fill[0] = f64::NAN;
+        }
+        let values = crate::pixel::with_data!(src, v => {
+            self.read_blocks(&v[band * n..(band + 1) * n], region, 1, masks, inputs, rows, buffer, fill[0], cancel, |a, win| {
+                let wt = work(self.method, source).unwrap_or(Work::F64);
+                let (mut vals, single) = work_values(self.method, wt, a, win, inputs.palette);
+                let holes: Vec<usize> = match exact {
+                    Some(_) => vals.iter().enumerate().filter(|(_, v)| v.is_nan()).map(|(i, _)| i).collect(),
+                    None => Vec::new(),
+                };
+                round_to(buffer, &mut vals, single);
+                holes.into_iter().for_each(|i| vals[i] = f64::NAN);
+                vals
+            })?
+        });
+        let Some(exact) = exact else {
+            // Values of the buffer's type already: stored as they are.
+            return Ok(RasterData::from_f64_vec(buffer, values));
+        };
+        Ok(match buffer {
+            DataType::I64 => {
+                let nodata = exact.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+                RasterData::I64(values.into_iter().map(|v| if v.is_nan() { nodata } else { v as i64 }).collect())
+            }
+            DataType::U64 => {
+                let nodata = exact.clamp(0, u64::MAX.into()) as u64;
+                RasterData::U64(values.into_iter().map(|v| if v.is_nan() { nodata } else { v as u64 }).collect())
+            }
+            _ => RasterData::from_f64_vec(buffer, values.into_iter().map(|v| if v.is_nan() { stored_nodata } else { v }).collect()),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn read_t<T: Sample>(
         &self,
@@ -2350,15 +2469,36 @@ impl ResampledRead {
         rows: std::ops::Range<usize>,
         cancel: Option<&crate::cancel::Cancellation>,
     ) -> crate::Result<Vec<T>> {
+        let exact_nd = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata) };
+        // A fully masked block: the nodata value (0 without), preserving exact 64-bit integer
+        // sentinels when provided.
+        let fill = if self.dataset { T::default() } else { exact_nd.unwrap_or_else(|| T::from_work(inputs.nodata.unwrap_or(0.0), false)) };
+        self.read_blocks(src, region, bands, masks, inputs, rows, T::DT, fill, cancel, |a, win| {
+            resample_block(self.method, a, win, inputs.palette)
+        })
+    }
+
+    /// The blocks of a read ([`Self::read_rows_cancellable`]) that `block` resamples for a buffer of
+    /// type `buffer`, with `fill` where a block is masked whole.
+    #[allow(clippy::too_many_arguments)]
+    fn read_blocks<T: Sample, V: Copy + Default + Send + Sync>(
+        &self,
+        src: &[T],
+        region: (usize, usize, usize, usize),
+        bands: usize,
+        masks: &[Option<Vec<u8>>],
+        inputs: BandResampling<'_>,
+        rows: std::ops::Range<usize>,
+        buffer: DataType,
+        fill: V,
+        cancel: Option<&crate::cancel::Cancellation>,
+        block: impl Fn(&Args, &Vec<T>) -> Vec<V> + Sync,
+    ) -> crate::Result<Vec<V>> {
         let g = self.geometry();
         let (bw, bh) = self.buf;
         let (rx0, ry0, rw, rh) = region;
         let nodata = if self.dataset { None } else { inputs.nodata };
-        let exact_nd = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata) };
-        let integer_nodata = exact_nd.and(inputs.integer_nodata);
-        // A fully masked block: the nodata value (0 without), preserving exact 64-bit integer
-        // sentinels when provided.
-        let fill = if self.dataset { T::default() } else { exact_nd.unwrap_or_else(|| T::from_work(nodata.unwrap_or(0.0), false)) };
+        let integer_nodata = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata).and(inputs.integer_nodata) };
         let blocks: Vec<ReadBlock> = g.blocks.iter().filter(|k| rows.contains(&k.dy0)).copied().collect();
         let jobs: Vec<(usize, ReadBlock)> = (0..bands).flat_map(|b| blocks.iter().map(move |k| (b, *k))).collect();
         let parts = crate::par::map_range(jobs.len(), |j| {
@@ -2405,7 +2545,7 @@ impl ResampledRead {
                 mask: mask.as_deref(),
                 nodata,
                 integer_nodata,
-                dt: T::DT,
+                dt: buffer,
                 max: self.max,
                 nan_aware: self.nan_aware,
                 ovr: (g.vx.unwrap_or(0) + bw as i64, g.vy.unwrap_or(0) + bh as i64),
@@ -2413,19 +2553,36 @@ impl ResampledRead {
             };
             // GDAL's palette branch uses palette alpha even when the surrounding
             // RasterIO block has a mixed mask. The fully masked block shortcut above still applies.
-            resample_block(self.method, &args, &win, inputs.palette)
+            block(&args, &win)
         });
         if let Some(c) = cancel {
             c.check()?;
         }
         let n = rows.len();
-        let mut out = vec![T::default(); bands * bw * n];
+        let mut out = vec![V::default(); bands * bw * n];
         for ((b, k), part) in jobs.iter().zip(parts) {
             for r in 0..k.dyn_ {
                 out[b * bw * n + (k.dy0 - rows.start + r) * bw + k.dx0..][..k.dxn].copy_from_slice(&part[r * k.dxn..][..k.dxn]);
             }
         }
         Ok(out)
+    }
+}
+
+/// Samples converted to `t` as `GDALCopyWords` converts them (GDAL 3.13.3).
+pub(crate) fn converted(data: RasterData, t: DataType) -> RasterData {
+    if data.data_type() == t {
+        return data;
+    }
+    match (data, t) {
+        // Not through `f64`, which rounds values past 2^53.
+        (RasterData::I64(v), DataType::U64) => RasterData::U64(v.into_iter().map(|v| v.max(0) as u64).collect()),
+        (RasterData::U64(v), DataType::I64) => RasterData::I64(v.into_iter().map(|v| i64::try_from(v).unwrap_or(i64::MAX)).collect()),
+        (data, _) => {
+            let mut vals = data.to_f64_vec();
+            round_to(t, &mut vals, false);
+            RasterData::from_f64_vec(t, vals)
+        }
     }
 }
 

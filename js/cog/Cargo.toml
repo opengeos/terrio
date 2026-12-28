@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 # GeoTIFF alone: the CRS engine is left out by `LazyRaster::read_geotiff_samples` and `geotiff_epsg`.
 # WebP-compressed COGs are read (`webp`); JPEG XL ones are not. `crs-fallback` keeps the EPSG
 # identification of earlier releases.
-terrio = { path = "../../crates/terrio", default-features = false, features = ["geotiff", "webp", "crs-fallback"] }
+terrio = { path = "../../crates/terrio", default-features = false, features = ["json-order", "geotiff", "webp", "crs-fallback"] }
 terrio-js-fetch = { path = "../fetch" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

@@ -801,15 +801,25 @@ fn geojson_lists_through_gdal_match_the_native_reader() {
     assert_eq!(through.driver, VectorDriver::Gdal);
     let (a, b) = (&native.layers[0], &through.layers[0]);
     let names = |l: &terrio::Layer| l.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    #[cfg(feature = "json-order")]
     assert_eq!(names(a), names(b));
+    #[cfg(not(feature = "json-order"))]
+    {
+        let mut na = names(a);
+        let mut nb = names(b);
+        na.sort();
+        nb.sort();
+        assert_eq!(na, nb);
+    }
     assert_eq!(native.list_types[&a.name], through.list_types[&b.name]);
     for i in 0..a.schema.len() {
         let name = &a.schema.fields()[i].name;
+        let j = b.schema.fields().iter().position(|f| f.name == *name).unwrap();
         let t = native.ogr_type(a, i);
-        assert_eq!(through.ogr_type(b, i), t, "type of {name}");
+        assert_eq!(through.ogr_type(b, j), t, "type of {name}");
         if t.field_type.is_list() {
-            let values = |l: &terrio::Layer| l.features.iter().map(|f| f.attributes[i].clone()).collect::<Vec<_>>();
-            assert_eq!(values(b), values(a), "values of {name}");
+            let values = |l: &terrio::Layer, col: usize| l.features.iter().map(|f| f.attributes[col].clone()).collect::<Vec<_>>();
+            assert_eq!(values(b, j), values(a, i), "values of {name}");
         }
     }
 }

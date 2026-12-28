@@ -340,6 +340,7 @@ pub(super) fn table(
         display_name: None,
         columns,
         types: None,
+        oid: false,
         kind: "ASSOCIATION",
         foreign_keys,
         autoindexes,

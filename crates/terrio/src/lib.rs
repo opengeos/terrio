@@ -303,6 +303,9 @@ pub use drivers::vector::ili2db::import_interlis_ili2db_bytes;
 pub use drivers::vector::interlis_gpkg::import_interlis_gpkg;
 #[cfg(feature = "sqlite")]
 pub use drivers::vector::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField, import_interlis_gpkg_bytes};
+#[cfg(feature = "hdf4")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hdf4")))]
+pub mod hdf4;
 mod hugepage_alloc;
 pub use hugepage_alloc::HugePageAllocator;
 #[cfg(remote)]
