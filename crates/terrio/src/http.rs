@@ -2468,43 +2468,72 @@ fn quoted_reply(body: &[u8], names: &[&str]) -> String {
 /// `&#34;`, `&#x22;`), percent-decoded or percent-encoded, is shown up to its `?` or `#`
 /// (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter value long
 /// enough to be a credential (8 bytes or more) is redacted wherever else the reply repeats it,
-/// however it escapes the parameters around it. Echoes are found in `text` as XML reads it
-/// ([`xml_view`]), and those that overlap are redacted as one, whatever the order of `names`.
+/// however it escapes the parameters around it. Echoes are found in `text` both as written and as
+/// XML reads it ([`xml_view`]), and those that overlap are redacted as one, whatever the order of
+/// `names`.
 fn echoes_redacted(text: &str, names: &[&str]) -> String {
     redacted(text, &echo_spans(text, &echo_needles(names)), usize::MAX).0
 }
 
-/// What [`echoes_redacted`] looks for, as [`xml_view`] reads it, each with the length of the
-/// separator shown before its `<redacted>`.
+/// What [`echoes_redacted`] looks for, in ASCII lowercase, each with the length of the separator
+/// shown before its `<redacted>`.
 fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
+    const MIN_VALUE_NEEDLE: usize = 8;
     let mut needles = Vec::new();
-    // The view holds an escaped echo of a form as the form, and a raw one as the form reads as XML.
+    // Push both the lowercased spelling (matching a raw reply or one that XML-escaped a name
+    // already holding a reference) and its XML-decoded view (matching a reply where references in
+    // the name are decoded). Standalone value needles (`separator == 0`) must stay at least 8
+    // bytes after percent- or XML-decoding so short decoded forms cannot alter unrelated text.
     let mut push = |separator: usize, form: String| {
-        needles.push((separator, xml_view(&form).0));
-        needles.push((separator, form.to_ascii_lowercase()));
+        let decoded = form.contains('&').then(|| xml_view(&form)).filter(|(_, referenced)| *referenced).map(|(view, _)| view);
+        let raw = form.to_ascii_lowercase();
+        if separator > 0 || raw.len() >= MIN_VALUE_NEEDLE {
+            needles.push((separator, raw));
+        }
+        if let Some(decoded) = decoded
+            && (separator > 0 || decoded.len() >= MIN_VALUE_NEEDLE)
+        {
+            needles.push((separator, decoded));
+        }
     };
     for name in names {
-        let Some(at) = name.find(['?', '#']) else { continue };
-        let (separator, private) = (&name[at..=at], &name[at + 1..]);
-        if private.is_empty() {
-            continue;
-        }
-        let encoded = if separator == "?" { "%3F" } else { "%23" };
-        let decoded = crate::vsi::listing::percent_decoded(private);
-        let sent = crate::vsi::listing::uri_encode(private, false);
-        let sent_slashes = crate::vsi::listing::uri_encode(private, true);
-        for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
-            push(separator.len(), format!("{separator}{form}"));
-        }
-        for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= 8) {
-            for form in [
-                value.to_string(),
-                crate::vsi::listing::percent_decoded(value),
-                crate::vsi::listing::uri_encode(value, false),
-                crate::vsi::listing::uri_encode(value, true),
-            ] {
-                push(0, form);
+        let mut at = name.find(['?', '#']);
+        while let Some(pos) = at {
+            let (separator, private) = (&name[pos..=pos], &name[pos + 1..]);
+            if !private.is_empty() {
+                let encoded = if separator == "?" { "%3F" } else { "%23" };
+                let decoded = crate::vsi::listing::percent_decoded(private);
+                let sent = crate::vsi::listing::uri_encode(private, false);
+                let sent_slashes = crate::vsi::listing::uri_encode(private, true);
+                for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
+                    push(separator.len(), format!("{separator}{form}"));
+                }
+                let private_view = xml_view(private).0;
+                for value in
+                    private_view.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= MIN_VALUE_NEEDLE)
+                {
+                    for form in [
+                        value.to_string(),
+                        crate::vsi::listing::percent_decoded(value),
+                        crate::vsi::listing::uri_encode(value, false),
+                        crate::vsi::listing::uri_encode(value, true),
+                    ] {
+                        push(0, form);
+                    }
+                }
             }
+            // If `#` belongs to a numeric character reference in the name (for example
+            // `report&#39;s.tif?note=FAKE`), also inspect any `?` or `#` after the reference so
+            // replies that decode the reference or escape the query still redact what follows `?`.
+            at = if separator == "#"
+                && pos > 0
+                && let Some((_, length)) = reply_xml_reference(&name[pos - 1..])
+            {
+                let next = pos - 1 + length;
+                name[next..].find(['?', '#']).map(|i| next + i)
+            } else {
+                None
+            };
         }
     }
     needles.sort_unstable();
@@ -2512,19 +2541,38 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
     needles
 }
 
-/// Where `text` holds the `needles`, ASCII case aside, as XML reads it ([`xml_view`]): each
-/// occurrence from the end of its separator to its own end, in order, those that overlap or touch
-/// merged.
+/// Where `text` holds the `needles`, ASCII case aside, either as written or as XML reads it
+/// ([`xml_view`]): each occurrence from the end of its separator to its own end, in order, those
+/// that overlap or touch merged.
 fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
-    let (view, referenced) = xml_view(text);
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (separator, needle) in needles {
-        let mut from = 0;
-        while let Some(at) = view[from..].find(needle.as_str()).map(|i| from + i) {
-            spans.push((at + separator, at + needle.len()));
-            from = at + view[at..].chars().next().map_or(1, char::len_utf8);
+    let lower = text.to_ascii_lowercase();
+    let mut spans = find_spans(&lower, needles);
+    if text.contains('&') {
+        let (view, referenced) = xml_view(text);
+        if referenced {
+            let mut view_spans = merge_spans(find_spans(&view, needles));
+            view_to_text(text, view_spans.iter_mut().flat_map(|(start, end)| [start, end]));
+            spans.extend(view_spans);
         }
     }
+    merge_spans(spans)
+}
+
+/// All occurrences of `needles` in `haystack`, each from the end of its separator to its own end.
+fn find_spans(haystack: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (separator, needle) in needles {
+        let mut from = 0;
+        while let Some(at) = haystack[from..].find(needle.as_str()).map(|i| from + i) {
+            spans.push((at + separator, at + needle.len()));
+            from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    spans
+}
+
+/// `spans` sorted and with overlapping or touching spans merged.
+fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for (start, end) in spans {
@@ -2533,20 +2581,45 @@ fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
             _ => merged.push((start, end)),
         }
     }
-    if referenced {
-        view_to_text(text, merged.iter_mut().flat_map(|(start, end)| [start, end]));
-    }
     merged
 }
 
-/// `text` as XML reads it, each of its references (`&quot;`, `&#34;`, `&#x22;`) replaced by its
-/// character ([`crate::vsi::listing::xml_reference`]), in ASCII lowercase; and whether it held one.
+/// The character that the XML or HTML entity or numeric reference starting `text` stands for, and
+/// its length in bytes. Recognizes ASCII case variants of the predefined named entities (`&QUOT;`,
+/// `&AMP;`) in addition to [`crate::vsi::listing::xml_reference`], so HTML error pages are matched
+/// without relaxing `vsi::listing`'s case-sensitive XML decoding.
+fn reply_xml_reference(text: &str) -> Option<(char, usize)> {
+    if let Some(decoded) = crate::vsi::listing::xml_reference(text) {
+        return Some(decoded);
+    }
+    let rest = text.strip_prefix('&')?;
+    let end = rest.bytes().take(5).position(|b| b == b';')?;
+    let name = &rest[..end];
+    let c = if name.eq_ignore_ascii_case("lt") {
+        '<'
+    } else if name.eq_ignore_ascii_case("gt") {
+        '>'
+    } else if name.eq_ignore_ascii_case("quot") {
+        '"'
+    } else if name.eq_ignore_ascii_case("apos") {
+        '\''
+    } else if name.eq_ignore_ascii_case("amp") {
+        '&'
+    } else {
+        return None;
+    };
+    Some((c, end + 2))
+}
+
+/// `text` as XML/HTML reads it, each of its references (`&quot;`, `&QUOT;`, `&#34;`, `&#x22;`)
+/// replaced by its character ([`reply_xml_reference`]), in ASCII lowercase; and whether it held
+/// one.
 fn xml_view(text: &str) -> (String, bool) {
     let mut view = String::with_capacity(text.len());
     let (mut rest, mut referenced) = (text, false);
     while let Some(at) = rest.find('&') {
         view.push_str(&rest[..at]);
-        let reference = crate::vsi::listing::xml_reference(&rest[at..]);
+        let reference = reply_xml_reference(&rest[at..]);
         referenced |= reference.is_some();
         let (c, length) = reference.unwrap_or(('&', 1));
         view.push(c);
@@ -2557,14 +2630,15 @@ fn xml_view(text: &str) -> (String, bool) {
     (view, referenced)
 }
 
-/// Moves `offsets` of [`xml_view`]`(text)`, in order, to the offsets of `text` they read from.
+/// Moves `offsets` of [`xml_view`]`(text)`, which must be in non-decreasing order, to the offsets
+/// of `text` they read from.
 fn view_to_text<'a>(text: &str, offsets: impl Iterator<Item = &'a mut usize>) {
     let mut offsets = offsets.peekable();
     // How many bytes more `text` holds than its view, up to the next reference.
     let (mut shift, mut from) = (0, 0);
     while let Some(at) = text[from..].find('&').map(|i| from + i) {
         from = at + 1;
-        let Some((c, length)) = crate::vsi::listing::xml_reference(&text[at..]) else { continue };
+        let Some((c, length)) = reply_xml_reference(&text[at..]) else { continue };
         while let Some(offset) = offsets.next_if(|offset| **offset <= at - shift) {
             *offset += shift;
         }
@@ -5767,9 +5841,35 @@ pub(crate) mod tests {
             ("<Message>sig=&#34;FAKE-TOKEN&#34;</Message>", "x.tif?sig=\"FAKE-TOKEN\"", "<Message>sig=<redacted></Message>"),
             (r#"{"url":"/api?a=1&amp;sig=FAKE"}"#, "/api?a=1&amp;sig=FAKE", r#"{"url":"/api?<redacted>"}"#),
             ("<Key>a.tif?n=1&amp;amp;sig=FAKE</Key>", "a.tif?n=1&amp;sig=FAKE", "<Key>a.tif?<redacted></Key>"),
+            ("<Message>sig=&QUOT;FAKE-TOKEN&QUOT;</Message>", "/api?sig=\"FAKE-TOKEN\"", "<Message>sig=<redacted></Message>"),
+            ("<Key>q.tif?n=1&AMP;sig=FAKE</Key>", "q.tif?n=1&sig=FAKE", "<Key>q.tif?<redacted></Key>"),
+            ("<Key>report&#39;s.tif?note=FAKE</Key>", "report&#39;s.tif?note=FAKE", "<Key>report&#<redacted></Key>"),
+            ("<Key>report&#39;s.tif?note=&#34;FAKE&#34;</Key>", "report&#39;s.tif?note=\"FAKE\"", "<Key>report&#39;s.tif?<redacted></Key>"),
+            ("<Key>report's.tif?note=FAKE</Key>", "report&#39;s.tif?note=FAKE", "<Key>report's.tif?<redacted></Key>"),
+            ("invalid a.tif?k=1&amp; retry", "a.tif?k=1&amp", "invalid a.tif?<redacted>; retry"),
+            (
+                "<Message>X-Amz-Signature=FAKE-1234</Message>",
+                "s3://b/a.tif?X-Amz-Signature=FAKE&#45;1234",
+                "<Message>X-Amz-Signature=<redacted></Message>",
+            ),
+            (
+                "<Message>X-Amz-Signature=FAKE&#45;1234</Message>",
+                "s3://b/a.tif?X-Amz-Signature=FAKE&#45;1234",
+                "<Message>X-Amz-Signature=<redacted></Message>",
+            ),
+            (
+                "<Code>AccessDenied</Code><Message>bad request</Message>",
+                "/api?q=%26%23x41%3B",
+                "<Code>AccessDenied</Code><Message>bad request</Message>",
+            ),
+            (r#"{"error":"denied","code":"AccessDenied"}"#, "/api?q=%26quot%3B", r#"{"error":"denied","code":"AccessDenied"}"#),
+            ("<Message>/api?q=%26%23x41%3B</Message>", "/api?q=%26%23x41%3B", "<Message>/api?<redacted></Message>"),
+            ("<Message>/api?q=A</Message>", "/api?q=%26%23x41%3B", "<Message>/api?<redacted></Message>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
         }
+        // Listing XML decoding remains case-sensitive for named entities.
+        assert_eq!(crate::vsi::listing::xml_unescape("&QUOT;&AMP;"), "&QUOT;&AMP;");
         let (to, from) = ("a.tif?sig=FAKE1234", "b.tif?sig=FAKE1234TAIL5678");
         let reply = "<Key>b.tif?sig=FAKE1234TAIL5678</Key><Key>a.tif?sig=FAKE1234</Key>";
         for names in [[to, from], [from, to]] {
