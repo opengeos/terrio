@@ -11455,8 +11455,32 @@ pub(crate) mod tests {
                 errors.push((name.clone(), crate::LazyRaster::open(&name).map(|_| ()).unwrap_err()));
             }
             errors.push((name.into(), crate::vsi::list(name, &Default::default()).map(|_| ()).unwrap_err()));
-            errors.push((name.into(), crate::vsi::copy("/vsimem/none.bin", name, &Default::default()).map(|_| ()).unwrap_err()));
         }
+        let source = "/vsimem/user-name-before-a-container.bin";
+        crate::memfs::write(std::path::Path::new(source), b"data").unwrap();
+        for name in [
+            "az://user:FAKE@c/a.bin",
+            "/vsiaz/user:FAKE@c/a.bin",
+            "gs://user:FAKE@b/a.bin",
+            "/vsigs/user:FAKE@b/a.bin",
+            "s3://user:FAKE@b/a.bin",
+        ] {
+            for name in [name.to_string(), format!("/vsicurl/{name}")] {
+                let error = crate::vsi::copy(source, &name, &Default::default()).map(|_| ()).unwrap_err();
+                assert!(matches!(error, crate::Error::InvalidArgument(_)), "{name}: {error}");
+                errors.push((name, error));
+            }
+        }
+        crate::config::pop_scope();
+        // Without a configured account, the first component is the account.
+        crate::config::push_scope(scope(&[("AZURE_STORAGE_SAS_TOKEN", "sig=FAKE"), ("CPL_AZURE_ENDPOINT", &base)]));
+        for name in ["az://account/user:FAKE@c/a.tif", "/vsiaz/account/user:FAKE@c/a.tif", "az://account/user:FAKE@c"] {
+            assert!(crate::vfs::Location::parse(name).is_local(), "{name}");
+            errors.push((name.into(), crate::LazyRaster::open(name).map(|_| ()).unwrap_err()));
+            errors.push((name.into(), crate::vsi::list(name, &Default::default()).map(|_| ()).unwrap_err()));
+        }
+        let root_blob = crate::vfs::Location::parse("az://account/logo@2x.png");
+        assert!(matches!(&root_blob, crate::vfs::Location::Url(url) if url.contains("/logo@2x.png")), "{root_blob:?}");
         crate::config::pop_scope();
         for (name, error) in errors {
             let error = error.to_string();

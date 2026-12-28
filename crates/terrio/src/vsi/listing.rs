@@ -24,9 +24,18 @@ type EntryIndex = HashMap<(String, bool), usize>;
 /// (`/vsizip/vsis3/...`). In `data/vsis3/a@b.tif` it is a directory of a local path.
 fn vsi_store_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
     const STORES: [&str; 6] = ["s3", "gs", "az", "adls", "oss", "swift"];
-    let starts_a_name = |before: &str| {
-        before.chars().next_back().is_none_or(|c| c.is_whitespace() || "/\"'`{([<,:;=|".contains(c))
-            || before.rfind('/').is_some_and(|slash| before[slash..].starts_with("/vsi"))
+    let starts_a_name = |mut before: &str| {
+        for _ in 0..crate::vfs::MAX_SUBFILE_DEPTH {
+            if before.chars().next_back().is_none_or(|c| c.is_whitespace() || "/\"'`{([<,:;=|".contains(c)) {
+                return true;
+            }
+            // The prefix this one follows must itself start a name.
+            match before.rfind('/').filter(|&slash| before[slash..].starts_with("/vsi")) {
+                Some(slash) => before = &before[..slash],
+                None => return false,
+            }
+        }
+        true
     };
     text.match_indices("/vsi").filter(move |&(start, _)| starts_a_name(&text[..start])).filter_map(|(start, prefix)| {
         let name = start + prefix.len();
@@ -42,6 +51,21 @@ fn vsi_store_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
 /// must not be sent to the store in the path of a request.
 pub(crate) fn names_a_store(path: &str) -> bool {
     !path.split(['/', '?', '#']).next().unwrap_or_default().contains([':', '@'])
+}
+
+/// Whether what follows the account of an `az://` name can start with a container. A component with
+/// a `/` after it is one, and holds no `:` or `@`; the last can be a blob of the root container
+/// (`logo@2x.png`), and is refused only when written as `user:password@`.
+pub(crate) fn names_a_container(path: &str) -> bool {
+    let end = path.find(['/', '?', '#']).unwrap_or(path.len());
+    let name = &path[..end];
+    if path[end..].starts_with('/') { !name.contains([':', '@']) } else { password_end(name).is_none() }
+}
+
+/// The offset after the `user:password@` that starts `component`, if one does.
+fn password_end(component: &str) -> Option<usize> {
+    let at = component.rfind('@')?;
+    component[..at].contains(':').then_some(at + 1)
 }
 
 /// Removes credentials from diagnostics and public names: userinfo in every URL authority
@@ -73,6 +97,17 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
         if let Some(at) = url[authority..end].rfind('@') {
             redacted.push_str(&url[copied..authority]);
             copied = authority + at + 1;
+        }
+        // The first component of an Azure name can be the account, and the next one the container.
+        // It can be a directory of a blob too, whose `@` is kept unless a `user:password@` is written.
+        let azure = ["az://", "azure://", "/vsiaz/", "/vsiaz_streaming/", "/vsiadls/", "/vsiadls_streaming/"];
+        if url[end..].starts_with('/') && azure.iter().any(|prefix| url[..authority].ends_with(prefix)) {
+            let next = end + 1;
+            let end = url[next..].find(['/', '?', '#']).map_or(url.len(), |end| next + end);
+            if let Some(after) = password_end(&url[next..end]) {
+                redacted.push_str(&url[copied..next]);
+                copied = next + after;
+            }
         }
     }
     let out = if copied == 0 {
@@ -747,6 +782,9 @@ impl RemoteLister {
             if !(3..=24).contains(&account.len()) || !account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
                 return Err(Error::InvalidArgument("invalid Azure account name in remote listing URL".into()));
             }
+            if !names_a_container(path) {
+                return Err(Error::InvalidArgument("invalid Azure container name in remote listing URL".into()));
+            }
             format!("https://{account}.blob.core.windows.net/{path}")
         } else if url.starts_with("http://") || url.starts_with("https://") {
             url.to_string()
@@ -929,12 +967,23 @@ mod tests {
                 assert_eq!(super::redact_url(&name), shown, "{name}");
             }
         }
+        for (name, shown) in [
+            ("az://account/user:FAKE@container/a@b.tif", "az://account/container/a@b.tif"),
+            ("/vsiaz/account/user:FAKE@container", "/vsiaz/account/container"),
+            ("az://u:FAKE@account/user:FAKE@container/a.tif?sig=FAKE", "az://account/container/a.tif?<redacted>"),
+            ("/vsiaz/container/v@2/a.tif", "/vsiaz/container/v@2/a.tif"),
+            ("gs://bucket/a:b@c/d.tif", "gs://bucket/a:b@c/d.tif"),
+        ] {
+            assert_eq!(super::redact_url(name), shown);
+        }
         for name in [
             "/vsimem/a@b/x.tif",
             "/vsis3x/a@b/x.tif",
             "/vsicurl/a@b/x.tif",
             "data/vsis3/a@b/c.tif",
             "/data/vsigs/a@b/c.tif",
+            "data/vsicache/vsis3/a@b/c.tif",
+            "/data/vsizip/vsis3/a@b/c.tif",
             "cannot read '/data.d/vsiaz/a@b/c.tif'",
         ] {
             assert_eq!(super::redact_url(name), name);
@@ -1046,7 +1095,10 @@ mod tests {
 
     #[test]
     fn a_user_name_before_a_bucket_is_not_listed() {
-        for url in ["s3", "gs", "az"].iter().flat_map(|s| [format!("{s}://user:FAKE@bucket/dir"), format!("/vsi{s}/user:FAKE@bucket/dir")])
+        for url in ["s3", "gs", "az"]
+            .iter()
+            .flat_map(|s| [format!("{s}://user:FAKE@bucket/dir"), format!("/vsi{s}/user:FAKE@bucket/dir")])
+            .chain(["az://account/user:FAKE@container/dir".into(), "/vsiaz/account/user:FAKE@container".into()])
         {
             let Err(error) = super::RemoteLister::new(&url, false, None) else { panic!("{url} is listed") };
             let error = error.to_string();

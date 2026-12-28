@@ -99,15 +99,29 @@ pub(crate) fn valid_azure_account(account: &str) -> bool {
     (3..=24).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// `name` without the `/vsicurl/` prefixes that [`Location::parse`] drops.
+pub(crate) fn without_vsicurl(mut name: &str) -> &str {
+    while let Some(rest) = name.strip_prefix("/vsicurl/") {
+        name = rest;
+    }
+    name
+}
+
 /// Why a `gs://` or `az://` name (or its `/vsigs/` or `/vsiaz/` form) names no object: a
 /// `user:password@` before its bucket, container or account.
 pub(crate) fn invalid_store_location(name: &str) -> Option<String> {
-    let (path, store, part) = if let Some(path) = name.strip_prefix("gs://").or_else(|| name.strip_prefix("/vsigs/")) {
+    let bare = without_vsicurl(name);
+    let (path, store, part) = if let Some(path) = bare.strip_prefix("gs://").or_else(|| bare.strip_prefix("/vsigs/")) {
         (path, "Google Cloud Storage", "bucket")
     } else {
-        (name.strip_prefix("az://").or_else(|| name.strip_prefix("/vsiaz/"))?, "Azure", "container or account")
+        (bare.strip_prefix("az://").or_else(|| bare.strip_prefix("/vsiaz/"))?, "Azure", "container or account")
     };
-    if crate::vsi::listing::names_a_store(path) {
+    // The account comes from the configuration, else from the path, before the container.
+    let container = match path.split_once('/') {
+        Some((_, rest)) if store == "Azure" && crate::config::get("AZURE_STORAGE_ACCOUNT").is_none() => rest,
+        _ => "",
+    };
+    if crate::vsi::listing::names_a_store(path) && crate::vsi::listing::names_a_container(container) {
         return None;
     }
     let name = crate::vsi::redact_diagnostic_location(name);

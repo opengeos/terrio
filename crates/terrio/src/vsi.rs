@@ -336,7 +336,8 @@ impl Node {
         if input.starts_with("/vsi") && !["/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/"].iter().any(|p| input.starts_with(p)) {
             return Err(Error::Unsupported(format!("'{shown}': this virtual file system is not supported")));
         }
-        if let Some(rest) = input.strip_prefix("s3://").or_else(|| input.strip_prefix("/vsis3/")) {
+        let bare = crate::vfs::without_vsicurl(input);
+        if let Some(rest) = bare.strip_prefix("s3://").or_else(|| bare.strip_prefix("/vsis3/")) {
             let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
             if bucket.is_empty() {
                 return Err(Error::InvalidArgument(format!("'{shown}': no bucket")));
