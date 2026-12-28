@@ -273,7 +273,7 @@ def test_a_user_name_before_a_bucket_is_neither_named_nor_sent(prefix, op):
     # A missing local file, as an `s3://` name with an invalid bucket is read, is not named by
     # `open_multidim`.
     if op is not terrio.open_multidim or "s3" not in prefix:
-        assert "bucket/dem.tif'" in str(caught.value)
+        assert "bucket/dem.tif" in str(caught.value)
     assert SECRET not in "".join(traceback.format_exception(caught.value))
     assert terrio.network_stats() == before
 

@@ -53,6 +53,13 @@ pub(crate) fn names_a_store(path: &str) -> bool {
     !path.split(['/', '?', '#']).next().unwrap_or_default().contains([':', '@'])
 }
 
+/// Whether a `/vsi` object store name in `text`, alone or in a subdataset name, holds an `@` before
+/// its bucket or container: GDAL would send what stands there to the store.
+#[cfg(any(test, feature = "gdal"))]
+pub(crate) fn holds_store_userinfo(text: &str) -> bool {
+    vsi_store_offsets(text).any(|start| text[start..].split(['/', '?', '#']).next().unwrap_or_default().contains('@'))
+}
+
 /// Whether what follows the account of an `az://` name can start with a container. A component with
 /// a `/` after it is one, and holds no `:` or `@`; the last can be a blob of the root container
 /// (`logo@2x.png`), and is refused only when written as `user:password@`.
@@ -1091,6 +1098,16 @@ mod tests {
             let lister = super::RemoteLister::new(url, false, None).unwrap();
             let request = lister.api.request_url(None, false).unwrap();
             assert!(request.contains("prefix=a%3Fb%2F"), "{url}: {request}");
+        }
+    }
+
+    #[test]
+    fn a_user_name_before_a_bucket_is_found_in_gdal_names() {
+        for name in ["/vsis3/user:FAKE@b/a.tif", "/vsis3_streaming/user:FAKE@b/a.tif", "NETCDF:\"/vsigs/user:FAKE@b/a.nc\":v"] {
+            assert!(super::holds_store_userinfo(name), "{name}");
+        }
+        for name in ["/vsis3/b/a@b.tif", "NETCDF:\"/vsigs/b/a@b.nc\":v", "data/vsis3/a@b/c.tif", "/vsicurl/https://u:FAKE@h/a.tif"] {
+            assert!(!super::holds_store_userinfo(name), "{name}");
         }
     }
 
