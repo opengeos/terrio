@@ -1480,7 +1480,7 @@ fn resampled_read(read: &Read, request: Request, dataset: bool, block_width: usi
 }
 
 /// The most bytes [`ResampledRead::read_rows_into`] holds of each result beside the buffer: an `f64`,
-/// and the value stored in its block, of at most 8 bytes.
+/// and for mode, which picks values of the source, the value picked, of at most 8 bytes.
 pub(crate) const KERNEL_RESULT_BYTES: usize = 16;
 
 /// The largest value kernels may write in the type `buffer` (the source's when `None`) from samples
