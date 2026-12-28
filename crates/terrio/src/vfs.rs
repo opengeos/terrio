@@ -116,16 +116,20 @@ pub(crate) fn invalid_store_location(name: &str) -> Option<String> {
     } else {
         (bare.strip_prefix("az://").or_else(|| bare.strip_prefix("/vsiaz/"))?, "Azure", "container or account")
     };
-    // The account comes from the configuration, else from the path, before the container.
-    let container = match path.split_once('/') {
-        Some((_, rest)) if store == "Azure" && crate::config::get("AZURE_STORAGE_ACCOUNT").is_none() => rest,
-        _ => "",
+    use crate::vsi::listing::{names_a_container, names_a_store};
+    let valid = if store != "Azure" {
+        names_a_store(path)
+    } else if crate::config::get("AZURE_STORAGE_ACCOUNT").is_some() {
+        names_a_container(path)
+    } else {
+        // The account comes from the path, before the container.
+        names_a_store(path) && names_a_container(path.split_once('/').map_or("", |(_, rest)| rest))
     };
-    if crate::vsi::listing::names_a_store(path) && crate::vsi::listing::names_a_container(container) {
+    if valid {
         return None;
     }
     let name = crate::vsi::redact_diagnostic_location(name);
-    Some(format!("'{name}' is not a valid {store} location: the name of its {part} holds a colon or an at sign"))
+    Some(format!("'{name}' is not a valid {store} location: the name of its {part} holds a colon, an at sign or a percent sign"))
 }
 
 /// Why a name that looks like an Azure location is not one, for names [`Location::parse`] leaves

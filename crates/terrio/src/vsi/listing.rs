@@ -46,18 +46,22 @@ fn vsi_store_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Characters no bucket, container or account name holds: those of a `user:password@`, and `%`, which
+/// starts an escape of them.
+const NOT_IN_STORE_NAMES: [char; 3] = [':', '@', '%'];
+
 /// Whether the first component of `path`, what follows `gs://` or `az://`, can name a bucket, a
 /// container or an account: none holds `:` or `@`, so one that does holds a `user:password@`, which
 /// must not be sent to the store in the path of a request.
 pub(crate) fn names_a_store(path: &str) -> bool {
-    !path.split(['/', '?', '#']).next().unwrap_or_default().contains([':', '@'])
+    !path.split(['/', '?', '#']).next().unwrap_or_default().contains(NOT_IN_STORE_NAMES)
 }
 
 /// Whether a `/vsi` object store name in `text`, alone or in a subdataset name, holds an `@` before
 /// its bucket or container: GDAL would send what stands there to the store.
 #[cfg(any(test, feature = "gdal"))]
 pub(crate) fn holds_store_userinfo(text: &str) -> bool {
-    vsi_store_offsets(text).any(|start| text[start..].split(['/', '?', '#']).next().unwrap_or_default().contains('@'))
+    vsi_store_offsets(text).any(|start| text[start..].split(['/', '?', '#']).next().is_some_and(|name| userinfo_end(name).is_some()))
 }
 
 /// Whether what follows the account of an `az://` name can start with a container. A component with
@@ -66,13 +70,19 @@ pub(crate) fn holds_store_userinfo(text: &str) -> bool {
 pub(crate) fn names_a_container(path: &str) -> bool {
     let end = path.find(['/', '?', '#']).unwrap_or(path.len());
     let name = &path[..end];
-    if path[end..].starts_with('/') { !name.contains([':', '@']) } else { password_end(name).is_none() }
+    if path[end..].starts_with('/') { !name.contains(NOT_IN_STORE_NAMES) } else { password_end(name).is_none() }
 }
 
 /// The offset after the `user:password@` that starts `component`, if one does.
 fn password_end(component: &str) -> Option<usize> {
-    let at = component.rfind('@')?;
-    component[..at].contains(':').then_some(at + 1)
+    let end = userinfo_end(component)?;
+    let user = component[..end].to_ascii_lowercase();
+    (user.contains(':') || user.contains("%3a")).then_some(end)
+}
+
+/// The offset after the last `@` of `component`, or its escape `%40`, if there is one.
+fn userinfo_end(component: &str) -> Option<usize> {
+    component.rfind('@').map(|at| at + 1).max(component.rfind("%40").map(|at| at + 3))
 }
 
 /// Removes credentials from diagnostics and public names: userinfo in every URL authority
@@ -101,9 +111,9 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
         // Raw spaces can occur in malformed userinfo in an error; stopping there would
         // retain password fragments. Prefer conservative redaction until a URL delimiter.
         let end = url[authority..].find(['/', '?', '#']).map_or(url.len(), |end| authority + end);
-        if let Some(at) = url[authority..end].rfind('@') {
+        if let Some(after) = userinfo_end(&url[authority..end]) {
             redacted.push_str(&url[copied..authority]);
-            copied = authority + at + 1;
+            copied = authority + after;
         }
         // The first component of an Azure name can be the account, and the next one the container.
         // It can be a directory of a blob too, whose `@` is kept unless a `user:password@` is written.
@@ -977,6 +987,9 @@ mod tests {
         for (name, shown) in [
             ("az://account/user:FAKE@container/a@b.tif", "az://account/container/a@b.tif"),
             ("/vsiaz/account/user:FAKE@container", "/vsiaz/account/container"),
+            ("gs://user%3AFAKE%40bucket/a.tif", "gs://bucket/a.tif"),
+            ("/vsis3/user:FA%40KE@bucket/a%40b.tif", "/vsis3/bucket/a%40b.tif"),
+            ("az://account/user%3aFAKE%40container/a.tif", "az://account/container/a.tif"),
             ("az://u:FAKE@account/user:FAKE@container/a.tif?sig=FAKE", "az://account/container/a.tif?<redacted>"),
             ("/vsiaz/container/v@2/a.tif", "/vsiaz/container/v@2/a.tif"),
             ("'az://container/a.tif' holds a `:` or `@`", "'az://container/a.tif' holds a `:` or `@`"),

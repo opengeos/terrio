@@ -11449,7 +11449,13 @@ pub(crate) mod tests {
             ("CPL_AZURE_ENDPOINT", &base),
         ]));
         let mut errors = Vec::new();
-        for name in ["az://user:FAKE@c/a.tif", "/vsiaz/user:FAKE@c/a.tif", "gs://user:FAKE@b/a.tif", "/vsigs/user:FAKE@b/a.tif"] {
+        for name in [
+            "az://user:FAKE@c/a.tif",
+            "/vsiaz/user:FAKE@c/a.tif",
+            "gs://user:FAKE@b/a.tif",
+            "/vsigs/user%3AFAKE%40b/a.tif",
+            "az://user%3AFAKE%40c/a.tif",
+        ] {
             for name in [name.to_string(), format!("/vsizip/{{{name}.zip}}/a.tif"), format!("/vsisubfile/0_10,{name}")] {
                 assert!(crate::vfs::Location::parse(&name).is_local_backed(), "{name}");
                 errors.push((name.clone(), crate::LazyRaster::open(&name).map(|_| ()).unwrap_err()));
@@ -11473,14 +11479,20 @@ pub(crate) mod tests {
         }
         crate::config::pop_scope();
         // Without a configured account, the first component is the account.
+        let root_blob = |name: &str| match crate::vfs::Location::parse(name) {
+            crate::vfs::Location::Url(url) => assert!(url.contains("/logo@2x.png"), "{url}"),
+            other => panic!("{name}: {other:?}"),
+        };
+        crate::config::push_scope(scope(&[("AZURE_STORAGE_ACCOUNT", "account")]));
+        root_blob("/vsiaz/logo@2x.png");
+        crate::config::pop_scope();
         crate::config::push_scope(scope(&[("AZURE_STORAGE_SAS_TOKEN", "sig=FAKE"), ("CPL_AZURE_ENDPOINT", &base)]));
         for name in ["az://account/user:FAKE@c/a.tif", "/vsiaz/account/user:FAKE@c/a.tif", "az://account/user:FAKE@c"] {
             assert!(crate::vfs::Location::parse(name).is_local(), "{name}");
             errors.push((name.into(), crate::LazyRaster::open(name).map(|_| ()).unwrap_err()));
             errors.push((name.into(), crate::vsi::list(name, &Default::default()).map(|_| ()).unwrap_err()));
         }
-        let root_blob = crate::vfs::Location::parse("az://account/logo@2x.png");
-        assert!(matches!(&root_blob, crate::vfs::Location::Url(url) if url.contains("/logo@2x.png")), "{root_blob:?}");
+        root_blob("az://account/logo@2x.png");
         crate::config::pop_scope();
         for (name, error) in errors {
             let error = error.to_string();
