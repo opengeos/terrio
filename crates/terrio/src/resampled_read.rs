@@ -475,8 +475,8 @@ impl LazyRaster {
     ) -> Result<(RasterDataset, RasterData)> {
         let _scope = self.enter_asset_read()?;
         let mut read = self.check_resampled(options, WindowSampling::Fractional, true)?;
-        // The kernels' `f64` results, and the output they are stored in.
-        Self::check_resampled_buffer(read.buf, read.bands.len(), read.bands.len() * (8 + buffer.size_bytes()), "a resampled read")?;
+        // The output; `resample` checks what the kernels hold beside it, a strip at a time.
+        Self::check_resampled_buffer(read.buf, read.bands.len(), read.bands.len() * buffer.size_bytes(), "a resampled read")?;
         read.buffer_type = Some(buffer);
         let kinds = self.mask_kinds(&read.bands);
         let data = if together { self.resample_bands(&read, &kinds)? } else { self.resample_each_band(&read, &kinds)? };
@@ -1476,6 +1476,10 @@ fn resampled_read(read: &Read, request: Request, dataset: bool, block_width: usi
     }
 }
 
+/// The bytes [`ResampledRead::read_band_as`] holds of each result before storing it in the buffer's
+/// type: an `f64` in its block, and one where the blocks are gathered.
+pub(crate) const KERNEL_RESULT_BYTES: usize = 16;
+
 /// The largest value kernels may write in the type `buffer` (the source's when `None`) from samples
 /// of `bits` bits of type `source`: a limit only when the samples are narrower than their type, as
 /// GDAL reports `NBITS` only then. Plain Byte samples resampled into UInt16 may pass 255.
@@ -1528,7 +1532,8 @@ pub(crate) fn resample_held(
     }
     let n = region.2 * region.3;
     let what = "a resampled read";
-    let bytes = fallible::len(&[window.out_size.0, window.out_size.1, 8 + buffer.size_bytes()], what)?;
+    // The kernels' results, those stored as `buffer`, and the caller's output they are copied to.
+    let bytes = fallible::len(&[window.out_size.0, window.out_size.1, KERNEL_RESULT_BYTES + 2 * buffer.size_bytes()], what)?;
     // The mask of the pixels held, and what the kernels hold of them.
     let scratch = read.scratch_bytes(data.data_type().size_bytes()).saturating_add(if nodata.is_some() { n } else { 0 });
     fallible::check_usable(bytes.checked_add(scratch), || format!("{what} of {:?} pixels is too large to allocate", window.out_size))
@@ -1917,6 +1922,16 @@ fn resample(
         let rows = blocks[i].0.start..blocks[j - 1].0.end;
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
+        if let Some(t) = buffer {
+            // The output, the strip's rows of it, and a band's `f64` results: its blocks', then gathered.
+            let what = "a resampled read";
+            let output = fallible::len(&[bands, bw, bh, t.size_bytes()], what)?;
+            let strip = fallible::len(&[bw, rows.len(), KERNEL_RESULT_BYTES + bands * t.size_bytes()], what)?;
+            fallible::check_usable(output.checked_add(strip), || {
+                format!("{what} of {bw} x {bh} pixels in {bands} band(s) is too large to allocate")
+            })
+            .map_err(Error::ResourceLimit)?;
+        }
         let (src, masks) = read(window)?;
         if let Some(c) = cancel {
             c.check()?;

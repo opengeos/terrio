@@ -1506,7 +1506,7 @@ impl LazyRead {
         let o = &self.values;
         if self.kernel_buffer_type(src).is_some() {
             // The kernels' `f64` results.
-            return src.data_type().size_bytes().max(8);
+            return crate::resampled_read::KERNEL_RESULT_BYTES;
         }
         let converts = o.scale.is_some()
             || o.exponent.is_some()
