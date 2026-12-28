@@ -1968,10 +1968,10 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &[T], palette: &[[u8
     work_values(method, wt, a, win, palette, usize::MAX, |vals, single| {
         // The kernels leave NaN where the exact nodata value goes. Without one, the loop has no such test,
         // which would keep it from converting several values at once.
-        out = match T::exact_nodata(a.integer_nodata) {
-            Some(exact) => vals.iter().map(|&v| if v.is_nan() { exact } else { T::from_work(v, single) }).collect(),
-            None => vals.iter().map(|&v| T::from_work(v, single)).collect(),
-        };
+        match T::exact_nodata(a.integer_nodata) {
+            Some(exact) => out.extend(vals.iter().map(|&v| if v.is_nan() { exact } else { T::from_work(v, single) })),
+            None => out.extend(vals.iter().map(|&v| T::from_work(v, single))),
+        }
     });
     out
 }
@@ -2465,7 +2465,8 @@ impl ResampledRead {
         buffer: DataType,
         cancel: Option<&crate::cancel::Cancellation>,
     ) -> crate::Result<()> {
-        /// About how many averages are computed before they are stored.
+        /// About how many averages are computed before they are stored: 8192, or at least 16 rows
+        /// when blocks are wider than 512 values.
         const RUN: usize = 8192;
         let g = self.geometry();
         let (bw, bh) = self.buf;
@@ -2530,10 +2531,9 @@ impl ResampledRead {
             match work(self.method, T::DT) {
                 Some(wt) => {
                     // Averages a few rows at a time, which stay in the cache until they are stored.
-                    let (rows, mut at) = ((RUN / k.dxn.max(1)).max(16), 0);
+                    let (rows, mut at) = ((RUN / k.dxn.max(1)).max(16), (0, 0));
                     work_values(self.method, wt, &args, &win, inputs.palette, rows, |vals, single| {
-                        out.store(at, vals, single, (missing, exact), retyped);
-                        at += vals.len();
+                        out.store(&mut at, vals, single, (missing, exact), retyped);
                     });
                 }
                 None => {
@@ -2631,8 +2631,8 @@ macro_rules! block_rows {
                 }
             }
 
-            /// Writes work values as samples, from the block's value `at` ([`store_rows`]).
-            fn store(&mut self, at: usize, vals: &[f64], single: bool, nodata: (f64, Option<i128>), retyped: bool) {
+            /// Writes work values as samples, from the `(row, col)` cursor `at` ([`store_rows`]).
+            fn store(&mut self, at: &mut (usize, usize), vals: &[f64], single: bool, nodata: (f64, Option<i128>), retyped: bool) {
                 match self {
                     $(Self::$variant(rows) => store_rows(rows, at, vals, single, nodata, retyped),)*
                 }
@@ -2648,9 +2648,9 @@ macro_rules! block_rows {
             /// Writes samples of any type ([`converted`]).
             fn convert(&mut self, data: &RasterData) {
                 match (self, data) {
-                    $((Self::$variant(rows), RasterData::$variant(v)) => write_rows(rows, 0, v, |v| v),)*
-                    (Self::U64(rows), RasterData::I64(v)) => write_rows(rows, 0, v, i64_as_u64),
-                    (Self::I64(rows), RasterData::U64(v)) => write_rows(rows, 0, v, u64_as_i64),
+                    $((Self::$variant(rows), RasterData::$variant(v)) => write_rows(rows, &mut (0, 0), v, |v| v),)*
+                    (Self::U64(rows), RasterData::I64(v)) => write_rows(rows, &mut (0, 0), v, i64_as_u64),
+                    (Self::I64(rows), RasterData::U64(v)) => write_rows(rows, &mut (0, 0), v, u64_as_i64),
                     $((Self::$variant(rows), data) => convert_rows(rows, data),)*
                 }
             }
@@ -2696,23 +2696,23 @@ fn split_rows<'a, V>(
     parts
 }
 
-/// Writes `vals`, row after row from the value `at` of the rows, as `f` converts them.
-fn write_rows<S: Copy, V>(rows: &mut [&mut [V]], mut at: usize, mut vals: &[S], f: impl Fn(S) -> V) {
-    for row in rows {
-        let Some(row) = row.get_mut(at..).filter(|row| !row.is_empty()) else {
-            at -= row.len();
-            continue;
-        };
-        at = 0;
+/// Writes `vals`, row after row from `(row, col)` in `rows`, advancing `at` past them.
+fn write_rows<S: Copy, V>(rows: &mut [&mut [V]], at: &mut (usize, usize), mut vals: &[S], f: impl Fn(S) -> V) {
+    let (mut r, mut c) = *at;
+    while !vals.is_empty() && r < rows.len() {
+        let row = &mut rows[r][c..];
         let (these, after) = vals.split_at(row.len().min(vals.len()));
         for (o, &v) in row.iter_mut().zip(these) {
             *o = f(v);
         }
-        if after.is_empty() {
-            return;
+        c += these.len();
+        if c == rows[r].len() {
+            r += 1;
+            c = 0;
         }
         vals = after;
     }
+    *at = (r, c);
 }
 
 /// A nodata value as a sample; the `exact` one of a 64-bit source is clamped to the 64-bit types,
@@ -2726,7 +2726,7 @@ fn stored_nodata<V: Sample>(nodata: f64, exact: Option<i128>) -> V {
 /// kernels left NaN where it goes. `retyped` samples are not of the source's type.
 fn store_rows<V: Sample>(
     rows: &mut [&mut [V]],
-    at: usize,
+    at: &mut (usize, usize),
     vals: &[f64],
     single: bool,
     (nodata, exact): (f64, Option<i128>),
@@ -2755,7 +2755,7 @@ fn convert_rows<V: Sample>(rows: &mut [&mut [V]], data: &RasterData) {
         at = part.end;
         vals.clear();
         crate::pixel::with_data!(data, v => vals.extend(v[part].iter().map(|v| v.to_f64())));
-        store_rows(&mut [piece], 0, &vals, false, (0.0, None), true);
+        store_rows(&mut [piece], &mut (0, 0), &vals, false, (0.0, None), true);
     }
 }
 
@@ -3050,27 +3050,38 @@ mod tests {
     /// it, whether the blocks are as wide as the buffer or not.
     #[test]
     fn averages_stored_by_runs_of_rows_are_those_of_each_row() {
-        const BW: usize = 300;
-        const BH: usize = 70;
-        fn check(values: &RasterData, (w, h): (usize, usize), method: &str, block_width: usize, buffer: DataType) {
+        fn check(
+            values: &RasterData,
+            (w, h): (usize, usize),
+            (bw, bh): (usize, usize),
+            method: &str,
+            block_width: usize,
+            nodata: Option<f64>,
+            buffer: DataType,
+        ) {
             let whole = crate::ops::rasterio::ResampledWindow {
                 resampling: method.into(),
                 raster: (w, h),
                 window: (0, 0, w as i64, h as i64),
                 fwindow: (0.0, 0.0, w as f64, h as f64),
-                buf: (BW, BH),
+                buf: (bw, bh),
                 block_width,
                 dataset: false,
             };
             let whole = whole.read().unwrap();
-            let (inputs, mask) = (BandResampling { nodata: Some(3.0), integer_nodata: None, palette: &[] }, [Mask::Nodata(3.0, None)]);
-            let mut out = RasterData::new_filled(buffer, BW * BH, 0.0);
-            whole.read_rows_into(values, (0, 0, w, h), 0..1, &mask, inputs, 0..BH, &mut out, (0, BW * BH), None).unwrap();
-            // One row at a time, from the kernel itself.
             let g = whole.geometry();
+            if block_width < w {
+                assert!(g.blocks.iter().any(|b| b.dxn < bw), "expected narrow blocks for {w}x{h} with block_width={block_width}");
+            }
+            assert!(g.blocks.iter().any(|b| b.dyn_ > (8192 / b.dxn.max(1)).max(16)), "expected multiple runs per block");
+            let inputs = BandResampling { nodata, integer_nodata: None, palette: &[] };
+            let mask = [nodata.map_or(Mask::All, |nd| Mask::Nodata(nd, None))];
+            let mut out = RasterData::new_filled(buffer, bw * bh, 0.0);
+            whole.read_rows_into(values, (0, 0, w, h), 0..1, &mask, inputs, 0..bh, &mut out, (0, bw * bh), None).unwrap();
+            // One row at a time, from the kernel itself.
             let expected: Vec<f64> = crate::pixel::with_data!(values, v => {
-                let weights: Vec<u8> = v.iter().map(|v| if v.to_f64() == 3.0 { 0 } else { 255 }).collect();
-                (0..BH as i64)
+                let weights: Option<Vec<u8>> = nodata.map(|nd| v.iter().map(|v| if v.to_f64() == nd { 0 } else { 255 }).collect());
+                (0..bh as i64)
                     .flat_map(|dy0| {
                         let a = Args {
                             rx: g.rx,
@@ -3082,35 +3093,45 @@ mod tests {
                             cy0: 0,
                             cyn: h as i64,
                             dx0: 0,
-                            dx1: BW as i64,
+                            dx1: bw as i64,
                             dy0,
                             dy1: dy0 + 1,
-                            mask: Some(&weights),
-                            nodata: Some(3.0),
+                            mask: weights.as_deref(),
+                            nodata,
                             integer_nodata: None,
                             dt: buffer,
                             max: None,
                             nan_aware: true,
-                            ovr: (BW as i64, BH as i64),
+                            ovr: (bw as i64, bh as i64),
                             pieces: 1,
                         };
                         resample_block(whole.method, &a, v, &[]).into_iter().map(|v| v.to_f64()).collect::<Vec<_>>()
                     })
                     .collect()
             });
-            assert_eq!((out.data_type(), out.to_f64_vec()), (buffer, expected), "{method}, blocks of {block_width}");
+            assert_eq!((out.data_type(), out.to_f64_vec()), (buffer, expected), "{method}, blocks of {block_width}, nodata={nodata:?}");
         }
+        const BW: usize = 300;
+        const BH: usize = 70;
         for (w, h) in [(2 * BW, 2 * BH), (2 * BW + 77, 3 * BH - 11)] {
             let bytes: Vec<u8> = (0..w * h).map(|k| (k * k % 251) as u8).collect();
             let shorts = RasterData::U16(bytes.iter().map(|&v| v.into()).collect());
             let bytes = RasterData::U8(bytes);
             for method in ["average", "rms"] {
-                for block_width in [w, 128] {
-                    check(&bytes, (w, h), method, block_width, DataType::U8);
-                    check(&bytes, (w, h), method, block_width, DataType::F32);
-                    check(&shorts, (w, h), method, block_width, DataType::I32);
-                }
+                check(&bytes, (w, h), (BW, BH), method, w, Some(3.0), DataType::U8);
+                check(&bytes, (w, h), (BW, BH), method, w, Some(3.0), DataType::F32);
+                check(&shorts, (w, h), (BW, BH), method, w, Some(3.0), DataType::I32);
             }
+        }
+        // Source over a megapixel with narrow blocks (`dxn < bw`) and width > 512 (the 16-row floor),
+        // exercising separate row slices, cursor advancement across runs, and the unmasked fast path.
+        let (w, h, bw, bh) = (8192, 140, 4096, 70);
+        let bytes = RasterData::U8((0..w * h).map(|k| (k * k % 251) as u8).collect());
+        for method in ["average", "rms"] {
+            for nodata in [Some(3.0), None] {
+                check(&bytes, (w, h), (bw, bh), method, 128, nodata, DataType::U8);
+            }
+            check(&bytes, (w, h), (bw, bh), method, 128, Some(3.0), DataType::F32);
         }
     }
 
