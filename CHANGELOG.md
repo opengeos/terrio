@@ -737,7 +737,10 @@
   every data type (#2428).
 - Resampling a raster writes each block straight into the output, in its data type. Reducing a 6144
   × 6144 raster to half its size with `terrio translate` and 4 threads took 15 to 36% less time and
-  25 to 33% less memory without a change of data type, with the same pixels (#2444).
+  25 to 33% less memory without a change of data type, with the same pixels (#2444). The `average`
+  method then takes a further 9 to 25% less time, `rms` 8 to 11%, and `bilinear` and `mode` 2 to
+  11%, with up to 26% less peak memory on small rasters: averages are stored a few rows at a time
+  (#2447).
 
 ### Documentation
 
