@@ -787,7 +787,7 @@ impl DatasetIndex {
             // The umask applies to this mode, as it does to a newly created file.
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        let mut temp = builder.tempfile_in(parent)?;
+        let mut temp = builder.tempfile_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
         temp.write_all(&bytes)?;
         if let Some(permissions) = existing_permissions {
             crate::vsi::keep_permissions(temp.as_file(), permissions)?;
@@ -809,7 +809,7 @@ impl DatasetIndex {
         }
         let target = std::path::Path::new(path);
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        let stage = tempfile::tempdir_in(parent)?;
+        let stage = tempfile::tempdir_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
         let staged = stage.path().join(target.file_name().ok_or_else(|| invalid("index output needs a filename"))?);
         crate::write_vector(
             std::slice::from_ref(&self.layer),
@@ -830,7 +830,7 @@ impl DatasetIndex {
         let mut created = Vec::new();
         for (source, destination) in parts.iter().zip(destinations) {
             let publish = (|| -> Result<()> {
-                let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
                 std::io::copy(&mut std::fs::File::open(source)?, &mut temp)?;
                 temp.flush()?;
                 temp.as_file().sync_all()?;

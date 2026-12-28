@@ -279,8 +279,8 @@ request URL without what follows them, and that the errors of its copy and batch
 copy report's entries, name it as the rest of terrio does (`s3://bucket/dem.tif?<redacted>`).
 An error that quotes a service's reply (a refused write, copy, deletion or service request) shows
 the keys and URLs the request names up to their `?` or `#` wherever the reply repeats them, raw,
-XML-escaped, percent-decoded or percent-encoded, also where echoes overlap or run across the end of
-the quoted excerpt; each test answers with a reply that does:
+XML-escaped (with entities or character references), percent-decoded or percent-encoded, also where
+echoes overlap or run across the end of the quoted excerpt; each test answers with a reply that does:
 `cargo test -p terrio --lib -- quoted_replies refusals_quote`.
 A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
@@ -304,6 +304,13 @@ SRTM tile, Zarr store), or wrapped in a subdataset name (`NETCDF:"gcs://...":var
 opens are `open`, `open_raster` (eager and lazy), `open_vector` and `info::info_path` (on Unix,
 without the `gdal` feature). It checks that each error names the location without its userinfo,
 query and fragment, and that a local file name, `?` and `#` included, is shown as given.
+`cargo test -p terrio --lib staging_errors_name` (requires `netcdf-hdf5`, on by default) writes a
+netCDF snapshot, an incremental netCDF file, an XYZ file and dataset indexes (a GeoPackage when
+`sqlite` is enabled, and a shapefile, whose files are staged in a directory) under
+`ftp://user:FAKE-TOKEN@example.com/dir` and `ftp://example.com/dir` on Unix, which terrio reads as a
+missing local directory: each error keeps its kind and names the directory as
+`ftp://example.com/dir` without the staging path, while the error of a missing local directory still
+names the staging path.
 
 ## Configuration alias precedence
 

@@ -178,6 +178,18 @@ pub(crate) fn shown_path(path: &Path) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// How `path` is shown when it is written as a location (a URL, a `/vsi<name>/` prefix, or a
+/// subdataset name wrapping one), and `None` when it is an ordinary local path.
+#[cfg(fs)]
+pub(crate) fn shown_location_path(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    if is_local_name(&text, MAX_SUBFILE_DEPTH) && !wraps_location(&text) {
+        None
+    } else {
+        Some(crate::vsi::redact_diagnostic_location(&text).into_owned())
+    }
+}
+
 /// Whether `name` is a subdataset name whose file is written as a location: `PREFIX:` parts of
 /// letters, digits and `_` (the first of two characters or more, unlike a drive letter), then,
 /// after an optional `"`, a non-local name (`NETCDF:"gcs://...":var`, `HDF5:"ftp://...":/path`,

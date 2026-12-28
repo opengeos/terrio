@@ -3032,6 +3032,25 @@ pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
     ensure_local_output(&path.to_string_lossy())
 }
 
+/// The error of creating a staging file or directory in `directory`, the directory of an output.
+/// Its message names the staging path made absolute, which repeats `directory` as given; a
+/// directory written as a location (`ftp://user:password@host/dir` or `ftp://host/dir`) is named
+/// instead as [`vfs::shown_path`] shows it, without its userinfo, query and fragment.
+#[cfg(fs)]
+pub(crate) fn staging_error(directory: &Path, error: std::io::Error) -> Error {
+    let Some(shown) = vfs::shown_location_path(directory) else {
+        return Error::Io(error);
+    };
+    let message = error.to_string();
+    // The temporary file's own message: the operating system's, then " at path " and the path.
+    let reason = match message.split_once(" at path ") {
+        Some((reason, _)) => reason.to_string(),
+        None if error.raw_os_error().is_some() => message,
+        None => error.kind().to_string(),
+    };
+    Error::Io(std::io::Error::new(error.kind(), format!("'{shown}': {reason}")))
+}
+
 /// Removes the `.msk`, `.ovr` and `.msk.ovr` sidecars a GeoTIFF or COG written over another left
 /// beside it: terrio writes a mask inside the file, and a sidecar of the old file would mask the
 /// new one or serve its old overviews (GDAL 3.13.3 deletes the sidecars of a file it creates
