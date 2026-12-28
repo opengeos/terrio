@@ -1477,12 +1477,17 @@ fn compound_among(horizontal: u32, vertical: u32, name: Option<&str>, current: b
 /// between the two: the models give heights in metres, up, which [`Vertical`]'s unit and
 /// direction convert.
 pub(crate) fn geoid_models(vertical: u32) -> Vec<(u32, u32, Vec<Arc<Op>>)> {
+    geoid_models_in(vertical, false)
+}
+
+/// [`geoid_models`], or the models listed when every grid can be found when `all` is true.
+pub(crate) fn geoid_models_in(vertical: u32, all: bool) -> Vec<(u32, u32, Vec<Arc<Op>>)> {
     let t = table();
     let models = |v: u32, list: &[(u32, Lazy<OpLists>)]| -> Vec<(u32, u32, Vec<Arc<Op>>)> {
         list.iter()
             .filter_map(|(g, lazy)| {
                 let (ops, grid_ops) = lazy.get(&t.text, |ids| t.lists(ids));
-                (!(ops.is_empty() && grid_ops.is_empty())).then(|| (*g, v, usable(ops, grid_ops)))
+                (!(ops.is_empty() && grid_ops.is_empty())).then(|| (*g, v, usable_in(ops, grid_ops, all)))
             })
             .collect()
     };

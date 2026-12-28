@@ -69,6 +69,7 @@ us_noaa_conus.tif
 us_noaa_cshpgn.tif
 us_noaa_emhpgn.tif
 us_noaa_ethpgn.tif
+us_noaa_g1999u06.tif
 us_noaa_g2018u0.tif
 us_noaa_gahpgn.tif
 us_noaa_guhpgn.tif

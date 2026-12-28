@@ -914,6 +914,12 @@ those of a geoid model's CRS, from a geographic 3D CRS too), and between CRSs wi
 horizontal grids listed are those between their geographic CRSs. With `ONLY_BEST=YES`, the error for
 a missing grid names it too. (Since terrio-crs 0.3.0.)
 
+For heights, `Transformer::best_operation_grids_3d_at(x, y, z)` lists the grids `transform_3d` needs:
+those of the geoid models too, with the horizontal grids of the operation through the geoid model's
+CRS (from `EPSG:6319` to `EPSG:4269+5703`, GEOID18's and four NADCON5 grids). It is used the same way,
+but ask a transformer built without `ALLOW_BALLPARK=NO`, which already refuses a pair of CRSs whose
+geoid models all miss their grids.
+
 ```rust
 use terrio_crs::{SpatialRef, Transformer, register_grid};
 let (src, dst) = (SpatialRef::parse("EPSG:4267")?, SpatialRef::parse("EPSG:4326")?);
@@ -978,7 +984,10 @@ ellipsoidal heights. Vertical units (US survey feet) and depths are converted. A
 without geoid models of its own uses those of the vertical CRSs of its datum, as PROJ does:
 NAVD88 height (ftUS) (`EPSG:6360`), NAVD88 height (ft) (`EPSG:8228`) and NAVD88 depth go
 through NAVD88 height's GEOID18. A geoid model without grid that EPSG registers (Saba to Saba
-height (1), whose heights are Saba's ellipsoidal heights) is applied as one. When no geoid model
+height (1), whose heights are Saba's ellipsoidal heights) is applied as one. Among geoid models on
+several geographic CRSs, the one used is, as in PROJ, that of the most accurate operation, the datum
+shifts to and from its CRS included: with every grid present, WGS 84 (3D) goes to NAVD88 height by
+GEOID99 through NAD83(HARN), and NAD83(2011) (3D) by GEOID18. When no geoid model
 applies, heights are kept, as PROJ's ballpark vertical transformation does. When the vertical
 CRS has no geoid model or transformation that can be used (their grids missing), PROJ chains that
 ballpark with each horizontal transformation, which makes every one of unknown accuracy, and uses

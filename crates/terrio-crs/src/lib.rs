@@ -2536,6 +2536,9 @@ pub struct Transformer {
     time: Option<f64>,
     /// The height transformation, between CRSs that both have heights.
     heights: Option<Box<Heights>>,
+    /// The same as if every grid could be found (for
+    /// [`Transformer::best_operation_grids_3d_at`]), built on first use.
+    all_heights: std::sync::OnceLock<Box<Heights>>,
     /// Web Mercator to WGS 84, which GDAL computes itself rather than with PROJ.
     web_mercator_to_wgs84: bool,
     /// The reverse of [`web_mercator_to_wgs84`](Self::web_mercator_to_wgs84).
@@ -2589,15 +2592,27 @@ struct Heights {
     dst: Side,
     /// Routes between the ellipsoidal CRSs of both sides, built when first used.
     middle: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<route::Route>>>,
+    /// Whether every grid counts as available, for the grids a point needs.
+    all: bool,
 }
 
 impl Side {
-    fn new(def: &Def, source: bool) -> Self {
+    /// With `all`, the models and routes as if every grid were available (for the grids a point
+    /// needs).
+    fn new(def: &Def, source: bool, all: bool) -> Self {
         let mut s = Side { defs: vec![def.clone()], models: Vec::new(), routes: vec![None] };
         let Some(v) = def.vertical() else { return s };
         let horizontal = def.horizontal();
+        let listed: Vec<(Option<u32>, Vec<std::sync::Arc<datum::Op>>)>;
+        let found = match v.code {
+            Some(code) if all && !v.models.is_empty() => {
+                listed = epsg::geoid_models_in(code, true).into_iter().map(|(g, _, ops)| (Some(g), ops)).collect();
+                &listed
+            }
+            _ => &v.models,
+        };
         // Models on the CRS's own datum first, as PROJ prefers them.
-        let mut models: Vec<&(Option<u32>, Vec<std::sync::Arc<datum::Op>>)> = v.models.iter().collect();
+        let mut models: Vec<&(Option<u32>, Vec<std::sync::Arc<datum::Op>>)> = found.iter().collect();
         let own = |g: &Option<u32>| match g {
             None => true,
             Some(g) => epsg::get(*g).is_some_and(|e| Some(e.geog) == def.geog() || (e.datum != 0 && Some(e.datum) == def.datum_code())),
@@ -2609,7 +2624,8 @@ impl Side {
                 continue;
             }
             let Some(gd) = g.and_then(def_of) else { continue };
-            let r = if source { route::Route::new(&horizontal, &gd) } else { route::Route::new(&gd, &horizontal) };
+            let (from, to) = if source { (&horizontal, &gd) } else { (&gd, &horizontal) };
+            let r = if all { route::Route::all(from, to) } else { route::Route::new(from, to) };
             s.defs.push(gd);
             s.routes.push(Some(r));
             s.models.push((s.defs.len() - 1, ops.clone()));
@@ -2730,10 +2746,66 @@ fn def_of(code: u32) -> Option<Def> {
 }
 
 impl Heights {
+    fn new(src: &Def, dst: &Def, all: bool) -> Self {
+        Heights { src: Side::new(src, true, all), dst: Side::new(dst, false, all), middle: Default::default(), all }
+    }
+
     fn middle(&self, i: usize, j: usize) -> std::sync::Arc<route::Route> {
         let mut m = self.middle.lock().unwrap_or_else(|e| e.into_inner());
-        m.entry((i, j)).or_insert_with(|| std::sync::Arc::new(route::Route::new(&self.src.defs[i], &self.dst.defs[j]))).clone()
+        let (src, dst) = (&self.src.defs[i], &self.dst.defs[j]);
+        let route = || if self.all { route::Route::all(src, dst) } else { route::Route::new(src, dst) };
+        m.entry((i, j)).or_insert_with(|| std::sync::Arc::new(route())).clone()
     }
+
+    /// The source's geoid models in the order PROJ prefers the operations through them at a
+    /// point: by the sum of the accuracies of their transformations up to the target, those of
+    /// unknown accuracy last, as `models` lists them where they are equal.
+    fn source_models(&self, x: f64, y: f64, p: datum::Point) -> Vec<&(usize, Vec<std::sync::Arc<datum::Op>>)> {
+        ranked(&self.src.models, |(i, ops)| {
+            let def = &self.src.defs[0];
+            let to = self.src.routes[*i].as_ref().map_or(0.0, |r| known(r.accuracy_at(def, x, y, p)));
+            let (sx, sy) = if *i == 0 { (x, y) } else { (p.lon.to_degrees(), p.lat.to_degrees()) };
+            let on = if self.dst.models.is_empty() {
+                known(self.middle(*i, 0).accuracy_at(&self.src.defs[*i], sx, sy, p))
+            } else {
+                self.dst.models.iter().map(|m| self.target_accuracy(*i, m, sx, sy, p)).fold(f64::INFINITY, f64::min)
+            };
+            to + model_accuracy(ops, p) + on
+        })
+    }
+
+    /// The target's geoid models in PROJ's order, as [`Self::source_models`], from the source's
+    /// `i`th CRS.
+    fn target_models(&self, i: usize, x: f64, y: f64, p: datum::Point) -> Vec<&(usize, Vec<std::sync::Arc<datum::Op>>)> {
+        ranked(&self.dst.models, |m| self.target_accuracy(i, m, x, y, p))
+    }
+
+    fn target_accuracy(&self, i: usize, (j, ops): &(usize, Vec<std::sync::Arc<datum::Op>>), x: f64, y: f64, p: datum::Point) -> f64 {
+        let on = known(self.middle(i, *j).accuracy_at(&self.src.defs[i], x, y, p));
+        let to = |r: &route::Route| known(r.accuracy_at(&self.dst.defs[*j], p.lon.to_degrees(), p.lat.to_degrees(), p));
+        on + model_accuracy(ops, p) + self.dst.routes[*j].as_ref().map_or(0.0, to)
+    }
+}
+
+/// An accuracy to add up: infinite when unknown.
+fn known(accuracy: f64) -> f64 {
+    if accuracy >= 0.0 { accuracy } else { f64::INFINITY }
+}
+
+/// The accuracy of the geoid model of `ops` that a point uses, infinite when unknown or none.
+fn model_accuracy(ops: &[std::sync::Arc<datum::Op>], p: datum::Point) -> f64 {
+    let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
+    datum::pick_in(ops, |op, _| op.contains(lon, lat)).map_or(f64::INFINITY, |op| known(op.accuracy))
+}
+
+/// `models` by increasing `accuracy`, in their order where it is equal.
+fn ranked<T>(models: &[T], accuracy: impl Fn(&T) -> f64) -> Vec<&T> {
+    if models.len() < 2 {
+        return models.iter().collect();
+    }
+    let mut by: Vec<(f64, &T)> = models.iter().map(|m| (accuracy(m), m)).collect();
+    by.sort_by(|a, b| a.0.total_cmp(&b.0));
+    by.into_iter().map(|(_, m)| m).collect()
 }
 
 /// Whether a geoid model's operation transforms heights: one with steps, or a registered one
@@ -2762,6 +2834,62 @@ fn run_model(ops: &[std::sync::Arc<datum::Op>], p: datum::Point, reverse: bool) 
         },
     )
     .map(|q| (q, applied.get()))
+}
+
+/// The grids of steps, each once, without PROJ's null grid.
+fn grid_uses(names: Vec<(String, bool)>) -> Vec<GridUse> {
+    let mut uses: Vec<GridUse> = Vec::new();
+    for (name, optional) in names.into_iter().filter(|(n, _)| n != "null") {
+        let used = grid::grid_use(&name, optional);
+        match uses.iter_mut().find(|u| u.name == used.name) {
+            // Required when any step requires it.
+            Some(u) => u.optional &= used.optional,
+            None => uses.push(used),
+        }
+    }
+    uses
+}
+
+/// The geoid model a point needs, as [`run_model`] tries them: the best for the point, and while
+/// it does not apply (the point is outside its grid), the next best, up to three; the first whose
+/// grid is missing, with the point as it is, else the one that applies.
+fn needed_model(ops: &[std::sync::Arc<datum::Op>], p: datum::Point, reverse: bool) -> Option<(&datum::Op, datum::Point)> {
+    let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
+    let mut excluded = Vec::new();
+    for _ in 0..3 {
+        let i = datum::pick_index(ops, &excluded, |op, _| op.contains(lon, lat))?;
+        let op = ops[i].as_ref();
+        if !op.available() {
+            return Some((op, p));
+        }
+        if let Some(q) = datum::run_op(op, p, reverse, true) {
+            return Some((op, q));
+        }
+        if op.network_failed() {
+            return Some((op, p));
+        }
+        excluded.push(i);
+    }
+    None
+}
+
+/// The grids a point needs on a route, and the point after it; as it is where one is missing: a
+/// datum shift moves it too little to change the operations that follow, but for a point at the
+/// edge of an area or a grid, which asking again once the grids are there settles.
+fn route_grids(
+    route: &route::Route,
+    src: &Def,
+    x: f64,
+    y: f64,
+    p: datum::Point,
+    three_d: bool,
+) -> Option<(Vec<(String, bool)>, datum::Point)> {
+    let ops = route.grid_operations_at(src, x, y, p);
+    let names = ops.iter().flat_map(|op| op.grids()).collect();
+    if ops.iter().any(|op| !op.available() || op.network_failed()) {
+        return Some((names, p));
+    }
+    route.apply(src, x, y, p, three_d).map(|q| (names, q))
 }
 
 /// A coordinate operation a [`Transformer`] uses for a point: see [`Transformer::operation_at`].
@@ -2926,13 +3054,7 @@ impl Transformer {
             }
             _ => None,
         };
-        let heights = has_heights.then(|| {
-            Box::new(Heights {
-                src: Side::new(&s, true),
-                dst: Side::new(&d, false),
-                middle: std::sync::Mutex::new(std::collections::HashMap::new()),
-            })
-        });
+        let heights = has_heights.then(|| Box::new(Heights::new(&s, &d, false)));
         let src_horizontal = s.horizontal();
         let identity = src.same_as(dst) && motion.is_none();
         let matching_geographic_coordinates = cartesian_src.is_none() && cartesian_dst.is_none() && s.same_geographic_coordinates(&d);
@@ -2950,6 +3072,7 @@ impl Transformer {
             route,
             time,
             heights,
+            all_heights: std::sync::OnceLock::new(),
             motion,
             vertical_ops,
             compound_area: {
@@ -3579,7 +3702,9 @@ impl Transformer {
     /// (VERTCON...) are listed too. Geoid models are not listed (`+geoidgrids`, nor those of a
     /// geoid model's CRS, from a geographic 3D CRS too). Between CRSs with heights (geographic
     /// 3D, compound), the horizontal grids listed are those between their geographic CRSs, which
-    /// the transformations through a geoid model's CRS may not use.
+    /// the transformations through a geoid model's CRS may not use: for those of
+    /// [`transform_3d`](Self::transform_3d), see
+    /// [`best_operation_grids_3d_at`](Self::best_operation_grids_3d_at).
     ///
     /// To find the operation that applies, the point is transformed as by `transform`, so with
     /// the network on, the grids it reads are fetched (their blocks for the point, or whole with
@@ -3622,10 +3747,8 @@ impl Transformer {
         }
         // A transformation between the vertical CRSs of compound CRSs (VERTCON...), as
         // `vertical_height` picks it when every grid can be found.
-        if let (Some((a, b)), Some(v)) = (self.vertical_codes, self.src.vertical()) {
-            let all = self
-                .all_vertical_ops
-                .get_or_init(|| with_vertical_routes(epsg::vertical_transformations_all(a, b), &self.src_horizontal, true));
+        if let (Some(_), Some(v)) = (self.vertical_codes, self.src.vertical()) {
+            let all = self.all_vertical_ops();
             let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
             let p = datum::Point { lon, lat, h: z * v.to_meter, t: self.time };
             // Stops at the first whose grid, or the grid of its route, is missing.
@@ -3645,16 +3768,113 @@ impl Transformer {
                 }
             }
         }
-        let mut uses: Vec<GridUse> = Vec::new();
-        for (name, optional) in names.into_iter().filter(|(n, _)| n != "null") {
-            let used = grid::grid_use(&name, optional);
-            match uses.iter_mut().find(|u| u.name == used.name) {
-                // Required when any step requires it.
-                Some(u) => u.optional &= used.optional,
-                None => uses.push(used),
+        Ok(grid_uses(names))
+    }
+
+    /// The grids [`transform_3d`](Self::transform_3d) uses at a point when every grid is present,
+    /// those that are missing now included: as
+    /// [`best_operation_grids_at`](Self::best_operation_grids_at), with the grids of the geoid
+    /// models between ellipsoidal heights and those of a vertical CRS (or of
+    /// `+geoidgrids`), and the horizontal grids of the operation through the geoid model's CRS.
+    /// From NAD83(2011) (3D) to NAD83 + NAVD88 height, GEOID18's and the four NADCON5 grids from
+    /// NAD83(2011) to NAD83. Between CRSs that do not both have heights, those of
+    /// `best_operation_grids_at`.
+    ///
+    /// The use is the same: register the missing grids, build the transformer again and ask
+    /// again until every grid listed is available. Where the point is outside a grid once it is
+    /// there, the next operation's come up. With every grid listed available, heights are
+    /// converted, unless no geoid model covers the point: they are then kept, or refused with
+    /// [`TransformOptions::allow_ballpark`] off.
+    ///
+    /// Ask a transformer built without that option: with it,
+    /// [`with_options`](Self::with_options) already refuses a pair of CRSs whose geoid models all
+    /// miss their grids.
+    ///
+    /// ```no_run
+    /// use terrio_crs::{SpatialRef, TransformOptions, Transformer, register_grid};
+    /// # fn download(url: &str) -> Vec<u8> { unimplemented!() }
+    /// let (src, dst) = (SpatialRef::parse("EPSG:4979")?, SpatialRef::parse("EPSG:4326+5773")?);
+    /// loop {
+    ///     let grids = Transformer::new(&src, &dst)?.best_operation_grids_3d_at(10.0, 50.0, 100.0)?;
+    ///     let missing: Vec<_> = grids.into_iter().filter(|g| !g.available).collect();
+    ///     if missing.is_empty() {
+    ///         break;
+    ///     }
+    ///     // us_nga_egm96_15.tif, from https://cdn.proj.org/<name>.
+    ///     for g in missing {
+    ///         let url = g.url.as_deref().ok_or_else(|| terrio_crs::Error::MissingGrid(g.name.clone()))?;
+    ///         register_grid(&g.name, download(url));
+    ///     }
+    /// }
+    /// let strict = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+    /// let (_, _, height) = Transformer::with_options(&src, &dst, &strict)?.transform_3d(10.0, 50.0, 100.0)?;
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn best_operation_grids_3d_at(&self, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>> {
+        let (a, b) = (self.src.vertical(), self.dst.vertical());
+        // Through no geoid model: no heights, one vertical CRS or datum, or a transformation
+        // between the vertical CRSs. `transform_geographic_unchecked` goes the same way with every
+        // grid present; while those of the vertical transformations are missing, it goes through
+        // the geoid models.
+        let same_vertical = a.zip(b).is_some_and(|(a, b)| a.code.is_some() && (a.code == b.code || self.same_vertical_datum));
+        if self.identity || self.heights.is_none() || (a.is_none() && b.is_none()) || same_vertical || !self.all_vertical_ops().is_empty() {
+            return self.best_operation_grids_at(x, y, z);
+        }
+        let fail = || Error::Crs(format!("cannot transform ({x}, {y}, {z})"));
+        let (gx, gy, gz) = (x, y, z);
+        let (x, y, z) = match &self.cartesian_src {
+            Some(src) => src.unproject_geocentric(x, y, z).ok_or_else(fail)?,
+            None => (x, y, z),
+        };
+        let h = self.all_heights.get_or_init(|| Box::new(Heights::new(&self.src, &self.dst, true)));
+        // No geoid model on either side: heights are kept.
+        if h.src.models.is_empty() && h.dst.models.is_empty() {
+            return self.best_operation_grids_at(gx, gy, gz);
+        }
+        let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
+        let p0 = datum::Point { lon, lat, h: a.map_or(z, |v| v.to_metres(z)), t: self.time };
+        let mut names: Vec<(String, bool)> = Vec::new();
+        // To ellipsoidal heights, on the source CRS or a geoid model's CRS.
+        let mut start = (0, p0);
+        for (i, ops) in h.source_models(x, y, p0) {
+            let (route, q) = match &h.src.routes[*i] {
+                Some(r) => match route_grids(r, &self.src, x, y, p0, false) {
+                    Some(found) => found,
+                    None => continue,
+                },
+                None => (Vec::new(), p0),
+            };
+            if let Some((op, q)) = needed_model(ops, q, true) {
+                names.extend(route);
+                names.extend(op.grids());
+                start = (*i, q);
+                break;
             }
         }
-        Ok(uses)
+        let (i, p) = start;
+        let (sx, sy) = if i == 0 { (x, y) } else { (p.lon.to_degrees(), p.lat.to_degrees()) };
+        // From ellipsoidal heights to the target.
+        for (j, ops) in h.target_models(i, sx, sy, p) {
+            let Some((middle, q)) = route_grids(&h.middle(i, *j), &h.src.defs[i], sx, sy, p, true) else { continue };
+            let Some((op, q)) = needed_model(ops, q, false) else { continue };
+            names.extend(middle);
+            names.extend(op.grids());
+            if let Some(r) = &h.dst.routes[*j] {
+                let (route, _) = route_grids(r, &h.dst.defs[*j], q.lon.to_degrees(), q.lat.to_degrees(), q, false).ok_or_else(fail)?;
+                names.extend(route);
+            }
+            return Ok(grid_uses(names));
+        }
+        if let Some((middle, _)) = route_grids(&h.middle(i, 0), &h.src.defs[i], sx, sy, p, true) {
+            names.extend(middle);
+        }
+        Ok(grid_uses(names))
+    }
+
+    /// The transformations PROJ lists between the vertical CRSs when every grid can be found.
+    fn all_vertical_ops(&self) -> &[(std::sync::Arc<datum::Op>, Option<route::Route>)] {
+        let Some((a, b)) = self.vertical_codes else { return &[] };
+        self.all_vertical_ops.get_or_init(|| with_vertical_routes(epsg::vertical_transformations_all(a, b), &self.src_horizontal, true))
     }
 
     fn transform_at(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
@@ -3772,7 +3992,7 @@ impl Transformer {
         };
         // To ellipsoidal heights, on the source CRS or a geoid model's CRS.
         let (mut start, mut geoid) = (None, false);
-        for (i, ops) in &h.src.models {
+        for (i, ops) in h.source_models(x, y, p0) {
             let q = match &h.src.routes[*i] {
                 Some(r) => r.apply(&self.src, x, y, p0, false),
                 None => Some(p0),
@@ -3802,7 +4022,7 @@ impl Transformer {
         let (i, p) = start.unwrap_or((0, p0));
         let (sx, sy) = if i == 0 { (x, y) } else { (p.lon.to_degrees(), p.lat.to_degrees()) };
         // From ellipsoidal heights to the target.
-        for (j, ops) in &h.dst.models {
+        for (j, ops) in h.target_models(i, sx, sy, p) {
             let Some(q) = h.middle(i, *j).apply(&h.src.defs[i], sx, sy, p, true) else { continue };
             let Some((r, applied)) = run_model(ops, q, false) else { continue };
             if !applied {
