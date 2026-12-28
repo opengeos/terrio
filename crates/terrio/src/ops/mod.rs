@@ -1320,21 +1320,11 @@ mod tests {
     /// not read) is staged in its directory as any local output is. When that directory is missing,
     /// the error names it as terrio names locations, without its userinfo, rather than by the
     /// absolute staging path, which repeats the name as given; a local directory keeps that path.
-    #[cfg(feature = "netcdf-hdf5")]
+    #[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
     #[test]
     fn staging_errors_name_a_directory_written_as_a_location_without_its_userinfo() {
         use std::path::Path;
         let dir = tempfile::tempdir().unwrap();
-        let tif = dir.path().join("in.tif");
-        let tif = tif.to_str().unwrap();
-        let raster = crate::raster::Raster::from_data_native(
-            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
-            crate::raster::RasterData::U8(vec![1; 4]),
-        )
-        .unwrap();
-        crate::write_raster(&raster, tif, &Default::default()).unwrap();
-        let mut lazy = crate::open_raster_lazy(tif).unwrap();
-        let index = tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
         let x = crate::multidim::Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None };
         let info = crate::multidim::ArrayInfo {
             name: "value".into(),
@@ -1349,20 +1339,66 @@ mod tests {
         root.dimensions.push(x);
         root.arrays.push(crate::multidim::Array::from_bytes(info, vec![1, 2]).unwrap());
         let cube = crate::multidim::Dataset { driver: "Memory".into(), root };
-        let ftp = "ftp://user:FAKE-TOKEN@example.com/dir";
-        let errors = [
-            ("Dataset::write(.nc)", cube.write(&format!("{ftp}/out.nc")).err()),
-            ("NetcdfWriter::create", crate::multidim::NetcdfWriter::create(format!("{ftp}/new.nc"), &cube).err()),
-            ("write_xyz_file", xyz::write_xyz_file(&mut lazy, Path::new(&format!("{ftp}/out.xyz")), &Default::default()).err()),
-            ("DatasetIndex::write(.gpkg)", index.write(&format!("{ftp}/index.gpkg"), &Default::default(), false).err()),
-            ("DatasetIndex::write(.shp)", index.write(&format!("{ftp}/index.shp"), &Default::default(), false).err()),
-        ];
-        for (writer, error) in errors {
-            let error = error.unwrap_or_else(|| panic!("{writer} wrote in a directory that does not exist"));
-            assert!(matches!(&error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound), "{writer}: {error}");
-            let message = error.to_string();
-            assert!(message.starts_with("'ftp://example.com/dir': ") && !message.contains("FAKE-TOKEN"), "{writer}: {message}");
+        // On Windows, `:` in `ftp://...` triggers an invalid-name error before staging.
+        #[cfg(unix)]
+        {
+            let tif = dir.path().join("in.tif");
+            let tif = tif.to_str().unwrap();
+            let raster = crate::raster::Raster::from_data_native(
+                crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+                crate::raster::RasterData::U8(vec![1; 4]),
+            )
+            .unwrap();
+            crate::write_raster(&raster, tif, &Default::default()).unwrap();
+            let mut lazy = crate::open_raster_lazy(tif).unwrap();
+            let index =
+                tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
+            for ftp in ["ftp://user:FAKE-TOKEN@example.com/dir", "ftp://example.com/dir"] {
+                #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
+                let mut errors = vec![
+                    ("Dataset::write(.nc)", cube.write(&format!("{ftp}/out.nc")).err()),
+                    ("NetcdfWriter::create", crate::multidim::NetcdfWriter::create(format!("{ftp}/new.nc"), &cube).err()),
+                    ("write_xyz_file", xyz::write_xyz_file(&mut lazy, Path::new(&format!("{ftp}/out.xyz")), &Default::default()).err()),
+                    ("DatasetIndex::write(.shp)", index.write(&format!("{ftp}/index.shp"), &Default::default(), false).err()),
+                ];
+                #[cfg(feature = "sqlite")]
+                errors.push(("DatasetIndex::write(.gpkg)", index.write(&format!("{ftp}/index.gpkg"), &Default::default(), false).err()));
+                for (writer, error) in errors {
+                    let error = error.unwrap_or_else(|| panic!("{writer} wrote in a directory that does not exist"));
+                    assert!(matches!(&error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound), "{writer}: {error}");
+                    let message = error.to_string();
+                    assert!(
+                        message.starts_with("'ftp://example.com/dir': ")
+                            && !message.contains("FAKE-TOKEN")
+                            && !message.contains(" at path "),
+                        "{writer}: {message}"
+                    );
+                }
+            }
         }
+        let denied = crate::dataset::staging_error(
+            Path::new("ftp://user:FAKE-TOKEN@example.com/dir"),
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13) at path \"/tmp/ftp://user:FAKE-TOKEN@example.com/dir/.terrio-nc-abc\"",
+            ),
+        );
+        assert!(matches!(&denied, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        assert_eq!(denied.to_string(), "'ftp://example.com/dir': Permission denied (os error 13)");
+        let plain_location = crate::dataset::staging_error(
+            Path::new("ftp://example.com/dir"),
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No such file or directory (os error 2) at path \"/tmp/ftp://example.com/dir/.terrio-nc-abc\"",
+            ),
+        );
+        assert_eq!(plain_location.to_string(), "'ftp://example.com/dir': No such file or directory (os error 2)");
+        let fallback = crate::dataset::staging_error(
+            Path::new("ftp://user:FAKE-TOKEN@example.com/dir"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unexpected format mentioning ftp://user:FAKE-TOKEN@example.com/dir"),
+        );
+        assert!(matches!(&fallback, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        assert!(!fallback.to_string().contains("FAKE-TOKEN"), "{fallback}");
         let missing = dir.path().join("missing").join("out.nc");
         let message = cube.write(missing.to_str().unwrap()).unwrap_err().to_string();
         assert!(message.contains(" at path ") && message.contains(".terrio-nc-"), "{message}");

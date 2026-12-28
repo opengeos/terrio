@@ -830,7 +830,7 @@ impl DatasetIndex {
         let mut created = Vec::new();
         for (source, destination) in parts.iter().zip(destinations) {
             let publish = (|| -> Result<()> {
-                let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
                 std::io::copy(&mut std::fs::File::open(source)?, &mut temp)?;
                 temp.flush()?;
                 temp.as_file().sync_all()?;

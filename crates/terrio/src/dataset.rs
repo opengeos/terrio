@@ -3034,17 +3034,20 @@ pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
 
 /// The error of creating a staging file or directory in `directory`, the directory of an output.
 /// Its message names the staging path made absolute, which repeats `directory` as given; a
-/// directory written as a location (`ftp://user:password@host/dir`) is named instead as
-/// [`vfs::shown_path`] shows it, without its userinfo, query and fragment.
+/// directory written as a location (`ftp://user:password@host/dir` or `ftp://host/dir`) is named
+/// instead as [`vfs::shown_path`] shows it, without its userinfo, query and fragment.
 #[cfg(fs)]
 pub(crate) fn staging_error(directory: &Path, error: std::io::Error) -> Error {
-    let shown = vfs::shown_path(directory);
-    if shown == directory.to_string_lossy() {
+    let Some(shown) = vfs::shown_location_path(directory) else {
         return Error::Io(error);
-    }
+    };
     let message = error.to_string();
-    // The temporary file's own message: the operating system's, then " at path" and the path.
-    let reason = message.split_once(" at path ").map_or(message.as_str(), |(reason, _)| reason);
+    // The temporary file's own message: the operating system's, then " at path " and the path.
+    let reason = match message.split_once(" at path ") {
+        Some((reason, _)) => reason.to_string(),
+        None if error.raw_os_error().is_some() => message,
+        None => error.kind().to_string(),
+    };
     Error::Io(std::io::Error::new(error.kind(), format!("'{shown}': {reason}")))
 }
 

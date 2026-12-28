@@ -203,7 +203,7 @@ impl StagedNetcdf {
             // Apply the caller's umask at creation, as for an ordinary output file.
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        let file = builder.tempfile_in(directory.path())?;
+        let file = builder.tempfile_in(directory.path()).map_err(|e| crate::dataset::staging_error(parent, e))?;
         #[cfg(unix)]
         let final_permissions = {
             use std::os::unix::fs::PermissionsExt;
