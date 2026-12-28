@@ -677,6 +677,61 @@
        149.2
       ]
      }
+    },
+    {
+     "sha": "91cb60e6a8ad9226c8912420ffb8b4531cf8e6f7",
+     "date": "2026-12-28",
+     "subject": "test(cli): peaks that depend on thread timing no longer fail the memory scaling test (#2436)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       12.9,
+       163.6
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "concat": [
+       5.6,
+       45.5
+      ],
+      "set_field_type": [
+       4.6,
+       41.2
+      ],
+      "clean": [
+       5.0,
+       46.5
+      ],
+      "partition": [
+       3.9,
+       37.3
+      ],
+      "zarr_to_cog": [
+       12.6,
+       109.4
+      ]
+     }
     }
    ]
   },
