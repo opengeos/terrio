@@ -53,9 +53,11 @@
   values, `rms` of Byte and UInt16 rasters was rounded differently, and a small output of a large or
   remote raster was resampled from full resolution. Averaging a palette raster into another type,
   which was refused, gives the palette indices, as GDAL does (#2432).
-- **Breaking (Rust API):** a build with `default-features = false` reads and writes GeoJSON fields
-  and properties sorted by name. Add the new `json-order` feature, on by default, to keep them in
-  file order. The command line and the Python, JavaScript and R packages behave as before (#2434).
+- **Breaking (Rust API):** a build with `default-features = false` reads and writes the properties
+  of each GeoJSON feature sorted by name; a layer's fields follow the order in which these sorted
+  properties first appear across the features. Add the new `json-order` feature, on by default, to
+  keep them in file order. The command line and the Python, JavaScript and R packages behave as
+  before (#2434).
 
 ### Features
 
