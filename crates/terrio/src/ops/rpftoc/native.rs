@@ -128,6 +128,14 @@ fn scan(directory: &Path, paths: &mut Vec<Candidate>, visited: &mut usize, depth
 }
 
 pub(super) fn create(input: &Path, output: Option<&Path>, options: &RpfTocOptions, overwrite: bool) -> Result<RpfTocReport> {
+    // An input or output written as a location (an object, a URL) is not read as a local path.
+    if crate::dataset::ensure_local_output_path(input).is_err() {
+        let shown = crate::vfs::shown_path(input);
+        return Err(Error::Unsupported(format!("cannot index '{shown}': RPF frames are read from local directories only")));
+    }
+    if let Some(output) = output {
+        crate::dataset::ensure_local_output_path(output)?;
+    }
     let root = input.canonicalize()?;
     if !root.is_dir() {
         return Err(Error::InvalidArgument("RPF input must be a directory".into()));

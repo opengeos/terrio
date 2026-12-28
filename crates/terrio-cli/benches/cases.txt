@@ -27,6 +27,7 @@ calc calc --input A={dem} --input B={int16} --calc A-B {out}.tif
 calc_classes calc --input A={dem} --calc (A>1000)*1+(A>1500)*1+(A>2000)*1 --type Byte {out}.tif
 calc_ndvi calc --input R={rgb} --input-band R=1 --input N={rgb} --input-band N=2 --calc (N.astype(float32)-R)/(N.astype(float32)+R) --type Float32 {out}.tif
 resample translate --outsize 50% 50% -r bilinear {dem} {out}.tif
+resample_average_to_u8 translate --outsize 50% 50% -r average --ot Byte {dem} {out}.tif
 
 # GeoTIFF decoding: each compression to an uncompressed GeoTIFF.
 read_none_u8 translate {classes} {out}.tif
@@ -92,6 +93,7 @@ matrix_zarr_blosc_u16x4 translate {s2_blosc} {out}.tif
 matrix_cog_write_u16x4 translate -f COG --compress DEFLATE --tile-size 256 --co OVERVIEW_RESAMPLING=AVERAGE {s2@1024} {out}.tif
 matrix_zarr_overviews_u16x4 translate --co BLOCKSIZE=1,512,512 --co OVERVIEW_LEVELS=2,4,8,16 --co OVERVIEW_RESAMPLING=AVERAGE {s2@2048} {out}.zarr
 matrix_zarr_rechunk_u16x4 translate --co BLOCKSIZE=1,256,256 {s2_rows} {out}.zarr
+matrix_resample_average_to_f32_u16x4 translate --outsize 50% 50% -r average --ot Float32 {s2} {out}.tif
 matrix_warp_near_u16x4 warp -r near --t-srs EPSG:3857 {s2} {out}.tif
 matrix_warp_bilinear_u16x4 warp -r bilinear --t-srs EPSG:3857 {s2} {out}.tif
 matrix_warp_lanczos_gdal_grid_rgb TERRIO_WARP_GRID=GDAL warp -r lanczos --t-srs EPSG:3857 {rgb} {out}.tif

@@ -81,6 +81,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         Some(f) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
         None => output.to_ascii_lowercase().ends_with(".vrt"),
     };
+    terrio::__private::ensure_vrt_local_output(output, a.out.format.as_deref())?;
     if !is_vrt {
         // The inputs read by windows where they can be.
         return super::quiet_write(output, || mosaic_to_path(inputs, &o, output, &a.out.options()?));

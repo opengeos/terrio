@@ -8,7 +8,7 @@
 //! `GDALDataset::RasterIOResampled`, gcore/rasterio.cpp), pixel for pixel: the same kernels as
 //! GDAL's overviews (`crate::drivers::gdal_overview`), over floating-point windows.
 
-use crate::drivers::gdal_overview::{self, Method, ResampledRead};
+use crate::drivers::gdal_overview::{BandResampling, Mask, Method, ResampledRead};
 use crate::raster::RasterData;
 use crate::{Error, Result};
 
@@ -38,7 +38,7 @@ impl ResampledWindow {
     /// ([`crate::ops::warp::KernelVersion::configured`]): GDAL 3.13's convolution kernels leave
     /// out the NaN pixels of a floating-point window with a nodata mask, where GDAL 3.12's make
     /// their result NaN.
-    fn read(&self) -> Result<ResampledRead> {
+    pub(crate) fn read(&self) -> Result<ResampledRead> {
         let method = Method::parse(&self.resampling)
             .filter(|m| *m != Method::Nearest)
             .ok_or_else(|| Error::Unsupported(format!("'{}' resampling is not supported here", self.resampling)))?;
@@ -96,25 +96,17 @@ impl ResampledWindow {
         if src.len() != bands * n || masks.iter().flatten().any(|m| m.len() != n) {
             return Err(Error::InvalidArgument("the source does not match the region".into()));
         }
-        let mut masks = masks;
-        masks.resize(bands, None);
-        for (b, m) in masks.iter_mut().enumerate() {
-            if let Some(c) = cancel {
-                c.check()?;
-            }
-            if m.is_none()
-                && let Some(nd) = nodata
-            {
-                let band = crate::pixel::map_data!(src, v => v[b * n..(b + 1) * n].to_vec());
-                *m = gdal_overview::nodata_mask(&band, nd);
-            }
+        let mut masks: Vec<Mask> = masks.into_iter().map(|m| m.map_or(Mask::All, Mask::Weights)).collect();
+        masks.resize(bands, Mask::All);
+        if let Some(nd) = nodata {
+            masks.iter_mut().filter(|m| matches!(m, Mask::All)).for_each(|m| *m = Mask::Nodata(nd, None));
         }
         r.read_rows_cancellable(
             src,
             region,
             bands,
             &masks,
-            gdal_overview::BandResampling { nodata, integer_nodata: None, palette: &[] },
+            BandResampling { nodata, integer_nodata: None, palette: &[] },
             0..self.buf.1,
             cancel,
         )

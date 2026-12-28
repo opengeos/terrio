@@ -153,6 +153,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if vrt && colors.is_none() {
         return Err(Error::InvalidArgument("VRT output is only supported for color-relief".into()));
     }
+    terrio::__private::ensure_vrt_local_output(output, a.out.format.as_deref())?;
     // Only outputs written a strip at a time take a memory budget, as in Python.
     if a.max_memory.is_some() && (vrt || same_file(input, output)) {
         return Err(Error::InvalidArgument(

@@ -29,7 +29,7 @@
 use crate::cancel::Cancellation;
 use crate::cog::{MAX_PREFETCH_CHUNKS, read_bands};
 use crate::dataset::{exact_nodata, fallible};
-use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, converted, nbits_max};
+use crate::drivers::gdal_overview::{BandResampling, Mask, Method, ResampledRead, Sample, converted, nbits_max};
 use crate::ops::Resampling;
 use crate::ops::overview::OverviewSelection;
 use crate::ops::translate::round_if_close;
@@ -1116,7 +1116,7 @@ impl LazyRaster {
                 let inputs = Inputs { nodata: &nodata, integer_nodata: &integer_nodata, maxima: maxima.as_deref(), palettes: &palettes };
                 resample(&resampled, inputs, read.buffer_type, sample_bytes, read.cancel.as_ref(), &mut |w| {
                     let data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
-                    let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
+                    let masks = self.weights(w, request.level, &bands, kinds, (&nodata, &integer_nodata), &data)?;
                     Ok((data, masks))
                 })
             }
@@ -1141,29 +1141,33 @@ impl LazyRaster {
     }
 
     /// The weights of some bands' pixels `data` over a window of a level, as their mask bands
-    /// there give them: 0 for invalid pixels, or alpha values; `None` for all valid.
+    /// there give them: the nodata value (with the exact one of 64-bit integers, looked up once
+    /// for the read), 0 for invalid pixels, or alpha values.
     fn weights(
         &mut self,
         window: Window,
         level: Option<usize>,
         bands: &[usize],
         kinds: &[MaskKind],
-        nodata: &[Option<f64>],
+        (nodata, integer_nodata): (&[Option<f64>], &[Option<i128>]),
         data: &RasterData,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+    ) -> Result<Vec<Mask>> {
         let n = window.width * window.height;
         let mut dataset: Option<Option<Vec<u8>>> = None;
         let mut alpha: Option<Vec<u8>> = None;
         let mut out = Vec::with_capacity(bands.len());
         for (k, kind) in kinds.iter().enumerate() {
             out.push(match *kind {
-                MaskKind::AllValid => None,
-                MaskKind::Nodata => nodata[k].and_then(|nd| nodata_mask(data, k, n, nd, || self.band_integer_nodata(bands[k], level))),
+                MaskKind::AllValid => Mask::All,
+                MaskKind::Nodata => match nodata[k] {
+                    Some(nd) => Mask::Nodata(nd, integer_nodata[k]),
+                    None => Mask::All,
+                },
                 MaskKind::PerDataset => {
                     if dataset.is_none() {
                         dataset = Some(self.read_level_mask(window, level)?);
                     }
-                    dataset.clone().flatten()
+                    dataset.clone().flatten().map_or(Mask::All, Mask::Weights)
                 }
                 MaskKind::Alpha(a) => {
                     if alpha.is_none() {
@@ -1173,7 +1177,7 @@ impl LazyRaster {
                         };
                         alpha = Some(alpha_mask(&values));
                     }
-                    alpha.clone()
+                    alpha.clone().map_or(Mask::All, Mask::Weights)
                 }
             });
         }
@@ -1370,7 +1374,7 @@ impl LazyRaster {
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
             resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| {
-                Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
+                Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![Mask::All]))
             })?
         };
         match data {
@@ -1418,7 +1422,7 @@ impl LazyRaster {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![Mask::All])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1476,8 +1480,8 @@ fn resampled_read(read: &Read, request: Request, dataset: bool, block_width: usi
     }
 }
 
-/// The bytes [`ResampledRead::read_band_as`] holds of each result before storing it in the buffer's
-/// type: an `f64` in its block, and one where the blocks are gathered.
+/// The most bytes [`ResampledRead::read_rows_into`] holds of each result beside the buffer: an `f64`,
+/// and for mode, which picks values of the source, the value picked, of at most 8 bytes.
 pub(crate) const KERNEL_RESULT_BYTES: usize = 16;
 
 /// The largest value kernels may write in the type `buffer` (the source's when `None`) from samples
@@ -1538,14 +1542,18 @@ pub(crate) fn resample_held(
     let bytes = fallible::len(&[window.out_size.0, window.out_size.1, KERNEL_RESULT_BYTES + buffer.size_bytes()], what)?;
     // The mask of the pixels held, and what the kernels hold of them.
     let scratch = read
-        .scratch_bytes(&(0..window.out_size.1), data.data_type().size_bytes())
+        .scratch_bytes(&(0..window.out_size.1), data.data_type().size_bytes(), 1)
         .saturating_add(if nodata.is_some() { n } else { 0 })
         .saturating_add(retained);
     fallible::check_usable(bytes.checked_add(scratch), || format!("{what} of {:?} pixels is too large to allocate", window.out_size))
         .map_err(Error::ResourceLimit)?;
-    let mask = nodata.and_then(|nd| nodata_mask(data, band, n, nd, || integer_nodata));
-    let inputs = BandResampling { nodata, integer_nodata: exact_nodata(integer_nodata, nodata), palette: &[] };
-    read.read_band_as(data, band, region, &mask, inputs, 0..window.out_size.1, buffer, None)
+    let integer_nodata = exact_nodata(integer_nodata, nodata);
+    let mask = nodata.map_or(Mask::All, |nd| Mask::Nodata(nd, integer_nodata));
+    let inputs = BandResampling { nodata, integer_nodata, palette: &[] };
+    let len = window.out_size.0 * window.out_size.1;
+    let mut out = RasterData::new_filled(buffer, len, 0.0);
+    read.read_rows_into(data, region, band..band + 1, &[mask], inputs, 0..window.out_size.1, &mut out, (0, len), None)?;
+    Ok(out)
 }
 
 /// Whether a method is one of the interpolating kernels, which `GDALDataset::IRasterIO`
@@ -1874,7 +1882,7 @@ fn sample_by_blocks(
 
 /// The pixels of some bands over a window, band after band, and each band's weights there (see
 /// [`ResampledRead::read_rows_cancellable`]).
-type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
+type Weighted = (RasterData, Vec<Mask>);
 
 /// What the kernels of a read take for each band, beside its pixels.
 #[derive(Clone, Copy)]
@@ -1928,13 +1936,17 @@ fn resample(
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
         if let Some(t) = buffer {
-            // The output, the strip's rows of it, a band's `f64` results (its blocks', then gathered), the
-            // strip with a mask for each band, and what the kernels hold.
+            // The output; for the strip, a band's results before they are stored and, as a margin, its rows
+            // of the output, which are written in place; the source strip with a mask for each band; and
+            // what the kernels hold.
             let what = "a resampled read";
             let output = fallible::len(&[bands, bw, bh, t.size_bytes()], what)?;
             let strip = fallible::len(&[bw, rows.len(), KERNEL_RESULT_BYTES + bands * t.size_bytes()], what)?;
-            let source =
-                fallible::len(&[w, end - y, bands, sample_bytes + 1], what)?.saturating_add(resampled.scratch_bytes(&rows, sample_bytes));
+            let source = fallible::len(&[w, end - y, bands, sample_bytes + 1], what)?.saturating_add(resampled.scratch_bytes(
+                &rows,
+                sample_bytes,
+                bands,
+            ));
             fallible::check_usable(output.checked_add(strip).and_then(|b| b.checked_add(source)), || {
                 format!("{what} of {bw} x {bh} pixels in {bands} band(s) is too large to allocate")
             })
@@ -1944,11 +1956,13 @@ fn resample(
         if let Some(c) = cancel {
             c.check()?;
         }
-        let part = if resampled.dataset && buffer.is_none_or(|t| t == src.data_type()) {
-            resampled.read_rows_cancellable(&src, region, bands, &masks, BandResampling::default(), rows.clone(), cancel)?
+        // The blocks go to their rows of the output, band after band.
+        let out = out.get_or_insert_with(|| RasterData::new_filled(buffer.unwrap_or(src.data_type()), bands * bw * bh, 0.0));
+        let first = rows.start * bw;
+        if resampled.dataset && buffer.is_none_or(|t| t == src.data_type()) {
+            let place = (first, bw * bh);
+            resampled.read_rows_into(&src, region, 0..bands, &masks, BandResampling::default(), rows, out, place, cancel)?;
         } else {
-            let n = w * (end - y);
-            let mut parts: Vec<RasterData> = Vec::with_capacity(bands);
             for b in 0..bands {
                 if let Some(c) = cancel {
                     c.check()?;
@@ -1959,18 +1973,9 @@ fn resample(
                 }
                 let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
                 let band = BandResampling { nodata: nodata[b], integer_nodata: integer_nodata[b], palette };
-                parts.push(match buffer {
-                    Some(t) => request.read_band_as(&src, b, region, &masks[b], band, rows.clone(), t, cancel)?,
-                    None => request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?,
-                });
+                let place = (b * bw * bh + first, bw * bh);
+                request.read_rows_into(&src, region, b..b + 1, &masks[b..b + 1], band, rows.clone(), out, place, cancel)?;
             }
-            concat(parts)
-        };
-        let out = out.get_or_insert_with(|| RasterData::new_filled(part.data_type(), bands * bw * bh, 0.0));
-        // The part's rows, band after band, into the buffer's.
-        let m = rows.len() * bw;
-        for b in 0..bands {
-            copy_into(out, b * bw * bh + rows.start * bw, &part, b * m, m);
         }
         i = j;
     }
