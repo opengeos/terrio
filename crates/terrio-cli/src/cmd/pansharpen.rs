@@ -45,11 +45,10 @@ pub struct Args {
 pub fn run(a: Args) -> terrio::Result<()> {
     let input = &a.paths[0];
     let output = a.paths.last().unwrap();
-    let is_vrt = a.out.format.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("VRT"))
-        || (a.out.format.is_none() && std::path::Path::new(output).extension().is_some_and(|v| v.eq_ignore_ascii_case("vrt")));
-    if is_vrt || (a.out.format.is_none() && terrio::__private::is_vrt_path_before_query(output)) {
-        terrio::__private::ensure_local_output(output)?;
-    }
+    let is_vrt =
+        a.out.format.as_deref().is_some_and(|v| terrio::formats::RasterDriver::from_name(v) == Some(terrio::formats::RasterDriver::VRT))
+            || (a.out.format.is_none() && std::path::Path::new(output).extension().is_some_and(|v| v.eq_ignore_ascii_case("vrt")));
+    terrio::__private::ensure_vrt_local_output(output, a.out.format.as_deref())?;
     let mut spectral = Vec::new();
     for path in &a.paths[1..a.paths.len() - 1] {
         let (path, band) = match path.rsplit_once(",band=") {

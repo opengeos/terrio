@@ -143,7 +143,7 @@ def test_vrt_remote_sources_and_cutlines_are_not_requested_when_destination_is_r
     tmp_path, monkeypatch
 ):
     """Remote sources and cutlines receive no HTTP requests when a `.vrt` destination is refused,
-    and local `.zip` VRT outputs and literal `out.vrt?x` non-VRT paths keep their prior routing."""
+    including query-suffixed `.vrt` names and whitespace-padded `format=' VRT '`."""
     requests = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -164,9 +164,6 @@ def test_vrt_remote_sources_and_cutlines_are_not_requested_when_destination_is_r
         do_HEAD = do_GET
 
     monkeypatch.chdir(tmp_path)
-    values = np.arange(64, dtype="uint8").reshape(8, 8)
-    place = {"transform": (0, 1, 0, 8, 0, -1), "crs": "EPSG:4326"}
-    terrio.Raster.from_array(values, **place).write("src.tif")
     (tmp_path / "colors.txt").write_text("0 0 0 0\n63 255 255 255\n")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -179,19 +176,46 @@ def test_vrt_remote_sources_and_cutlines_are_not_requested_when_destination_is_r
         f"cannot write to 'http://127.0.0.1:{port}/dir/out.vrt?<redacted>': "
         "only local outputs are supported"
     )
+    query_ext_dst = f"http://user:FAKE-TOKEN@127.0.0.1:{port}/download?filename=out.vrt"
+    query_ext_expected = (
+        f"cannot write to 'http://127.0.0.1:{port}/download?<redacted>': "
+        "only local outputs are supported"
+    )
+    padded_dst = f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.bin"
+    padded_expected = (
+        f"cannot write to 'http://127.0.0.1:{port}/dir/out.bin': only local outputs are supported"
+    )
     calls = [
-        lambda: terrio.mosaic([remote_src], dst),
-        lambda: terrio.warp(remote_src, dst, cutline=remote_cutline),
-        lambda: terrio.pansharpen(remote_src, remote_rgb, dst),
-        lambda: terrio.dem(remote_src, "color-relief", dst, color_file="colors.txt"),
-        lambda: rio_shutil.copy(remote_src, dst, driver="VRT"),
-        lambda: rio_shutil.copy(remote_src, dst),
+        (lambda: terrio.mosaic([remote_src], dst), expected),
+        (lambda: terrio.warp(remote_src, dst, cutline=remote_cutline), expected),
+        (
+            lambda: terrio.warp(remote_src, query_ext_dst, cutline=remote_cutline),
+            query_ext_expected,
+        ),
+        (
+            lambda: terrio.warp(remote_src, padded_dst, format=" VRT ", cutline=remote_cutline),
+            padded_expected,
+        ),
+        (lambda: terrio.pansharpen(remote_src, remote_rgb, dst), expected),
+        (
+            lambda: terrio.pansharpen(remote_src, remote_rgb, padded_dst, format=" VRT "),
+            padded_expected,
+        ),
+        (lambda: terrio.dem(remote_src, "color-relief", dst, color_file="colors.txt"), expected),
+        (
+            lambda: terrio.dem(
+                remote_src, "color-relief", padded_dst, color_file="colors.txt", format=" VRT "
+            ),
+            padded_expected,
+        ),
+        (lambda: rio_shutil.copy(remote_src, dst, driver="VRT"), expected),
+        (lambda: rio_shutil.copy(remote_src, dst), expected),
     ]
     try:
-        for call in calls:
+        for call, refusal in calls:
             with pytest.raises((terrio.UnsupportedError, RasterioIOError)) as refused:
                 call()
-            assert expected in str(refused.value)
+            assert refusal in str(refused.value)
             assert "FAKE-TOKEN" not in str(refused.value)
             assert "SECRET" not in str(refused.value)
     finally:
@@ -199,12 +223,20 @@ def test_vrt_remote_sources_and_cutlines_are_not_requested_when_destination_is_r
         server.server_close()
     assert requests == []
 
-    # Bare local archive-named VRT outputs stay writable.
+
+def test_local_archive_named_vrt_and_query_like_local_filenames_keep_prior_behavior(
+    tmp_path, monkeypatch
+):
+    """Bare local `.zip` VRT outputs remain writable, and literal local `out.vrt?x` names with
+    format omitted keep their non-VRT routing."""
+    monkeypatch.chdir(tmp_path)
+    values = np.arange(64, dtype="uint8").reshape(8, 8)
+    place = {"transform": (0, 1, 0, 8, 0, -1), "crs": "EPSG:4326"}
+    terrio.Raster.from_array(values, **place).write("src.tif")
+    (tmp_path / "colors.txt").write_text("0 0 0 0\n63 255 255 255\n")
     terrio.mosaic(["src.tif"], "out.zip", format="VRT")
     assert "<VRTDataset" in (tmp_path / "out.zip").read_text()
     if os.name != "nt":
-        # Literal local `out.vrt?x` with format omitted keeps its non-VRT routing
-        # (not routed as VRT and not refused as a remote location).
         with pytest.raises(terrio.InvalidArgumentError, match="cannot tell the output format"):
             terrio.mosaic(["src.tif"], "mosaic.vrt?x")
         with pytest.raises(terrio.InvalidArgumentError, match="cannot tell the output format"):

@@ -550,12 +550,22 @@ pub mod __private {
         crate::dataset::ensure_local_output(path)
     }
 
-    /// Whether `path` ends with `.vrt` before any `?` or `#` suffix, so an early local-output
-    /// check catches query- or fragment-suffixed remote `.vrt` names before reading sources without
-    /// changing routing for literal local filenames such as `out.vrt?x`.
-    pub fn is_vrt_path_before_query(path: &str) -> bool {
-        let base = path.split(['?', '#']).next().unwrap_or(path);
-        crate::formats::extension(base).as_deref() == Some("vrt")
+    /// Refuses a non-local destination when VRT output is selected by `format` (trimmed,
+    /// case-insensitive) or by a `.vrt` extension on `path` (either whole or before `?` or `#`),
+    /// so callers refuse remote destinations before opening sources or cutlines without changing
+    /// routing for literal local filenames such as `out.vrt?x`.
+    pub fn ensure_vrt_local_output(path: &str, format: Option<&str>) -> crate::Result<()> {
+        let is_vrt = match format {
+            Some(f) => crate::formats::RasterDriver::from_name(f) == Some(crate::formats::RasterDriver::VRT),
+            None => {
+                let base = path.split(['?', '#']).next().unwrap_or(path);
+                crate::formats::extension(path).as_deref() == Some("vrt") || crate::formats::extension(base).as_deref() == Some("vrt")
+            }
+        };
+        if is_vrt {
+            crate::dataset::ensure_local_output(path)?;
+        }
+        Ok(())
     }
 }
 

@@ -1872,14 +1872,14 @@ fn warp(
 ) -> PyResult<PyRaster> {
     let creation_options = options;
     let virtual_output = dst.is_some_and(|path| {
-        format.is_some_and(|f| f.eq_ignore_ascii_case("VRT"))
+        format.is_some_and(|f| terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT))
             || (format.is_none() && std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("vrt")))
     });
     if virtual_output && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(path) = dst.filter(|path| virtual_output || (format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
-        terrio::__private::ensure_local_output(path).py()?;
+    if let Some(path) = dst {
+        terrio::__private::ensure_vrt_local_output(path, format).py()?;
     }
     if tap && tr.is_none() {
         return Err(invalid("tap needs tr"));
@@ -2254,8 +2254,8 @@ fn mosaic(
     if options.is_some() && vrt_dst.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(path) = vrt_dst.or_else(|| dst.filter(|path| format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
-        terrio::__private::ensure_local_output(path).py()?;
+    if let Some(path) = dst {
+        terrio::__private::ensure_vrt_local_output(path, format).py()?;
     }
     if let Some(path) = vrt_dst {
         // Only the headers of the sources are read, not their pixels.

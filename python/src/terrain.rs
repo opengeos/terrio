@@ -202,15 +202,15 @@ fn dem(
     }
     let path = raster_path(src)?;
     let vrt_out = match (format, dst) {
-        (Some(f), _) => f.eq_ignore_ascii_case("VRT"),
+        (Some(f), _) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
         (None, Some(d)) => d.to_ascii_lowercase().ends_with(".vrt"),
         (None, None) => false,
     };
     if vrt_out && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(out_path) = dst.filter(|path| vrt_out || (format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
-        terrio::__private::ensure_local_output(out_path).py()?;
+    if let Some(out_path) = dst {
+        terrio::__private::ensure_vrt_local_output(out_path, format).py()?;
     }
     // A path to a path: read and written a strip of rows at a time.
     if let (Some(src_path), Some(out_path), false) = (path.as_deref(), dst, vrt_out) {
@@ -763,13 +763,13 @@ fn pansharpen(
         extent: PansharpenExtent::parse(spat_adjust).py()?,
         output_type: ot.map(parse_data_type).transpose().py()?,
     };
-    let virtual_output = format.is_some_and(|v| v.eq_ignore_ascii_case("VRT"))
+    let virtual_output = format.is_some_and(|v| terrio::formats::RasterDriver::from_name(v) == Some(terrio::formats::RasterDriver::VRT))
         || (format.is_none() && dst.is_some_and(|v| std::path::Path::new(v).extension().is_some_and(|e| e.eq_ignore_ascii_case("vrt"))));
     if virtual_output && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(out_path) = dst.filter(|path| virtual_output || (format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
-        terrio::__private::ensure_local_output(out_path).py()?;
+    if let Some(out_path) = dst {
+        terrio::__private::ensure_vrt_local_output(out_path, format).py()?;
     }
     let pan_path = crate::ops::raster_path(pan)?;
     let items = if spectral.extract::<std::path::PathBuf>().is_ok() || spectral.cast::<PyRaster>().is_ok() {

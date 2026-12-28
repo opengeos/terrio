@@ -3215,8 +3215,10 @@ fn warp_paths_with_alpha_bits(paths: &[String], o: &WarpOptions, dst_alpha_bits:
 pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
     let is_vrt = options.driver == Some(crate::formats::RasterDriver::VRT)
         || (options.driver.is_none() && crate::formats::extension(path).as_deref() == Some("vrt"));
-    if is_vrt || (options.driver.is_none() && crate::__private::is_vrt_path_before_query(path)) {
+    if is_vrt {
         crate::dataset::ensure_local_output(path)?;
+    } else if options.driver.is_none() {
+        crate::__private::ensure_vrt_local_output(path, None)?;
     }
     if is_vrt {
         if paths.len() != 1 {

@@ -138,12 +138,26 @@ fn vrt_commands_refuse_remote_outputs_before_opening_sources() {
             "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",
         ),
         (
+            &["pansharpen", "-f", " VRT ", "missing-pan.tif", "missing-rgb.tif", "s3://bucket/dir/out.bin"],
+            "cannot write to 's3://bucket/dir/out.bin': only local outputs are supported",
+        ),
+        (
             &["warp", "--cutline", "missing-cutline.geojson", "missing.tif", "s3://bucket/dir/out.vrt"],
             "cannot write to 's3://bucket/dir/out.vrt': only local outputs are supported",
         ),
         (
             &["warp", "--cutline", "missing-cutline.geojson", "missing.tif", "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET"],
             "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",
+        ),
+        (
+            &[
+                "warp",
+                "--cutline",
+                "missing-cutline.geojson",
+                "missing.tif",
+                "https://user:FAKE-TOKEN@example.com/download?filename=out.vrt",
+            ],
+            "cannot write to 'https://example.com/download?<redacted>': only local outputs are supported",
         ),
     ];
     for (args, expected) in cases {

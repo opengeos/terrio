@@ -150,10 +150,7 @@ def copy(
                 f"{_redact(src.name)} and {_redact(dst_path)} identify the same dataset."
             )
         if check_vrt_dst:
-            try:
-                _terrio._ensure_local_output(dst_path)
-            except Exception as err:
-                raise RasterioIOError(f"Write failed: {err}") from err
+            _check_local_vrt_output(dst_path)
         if driver == "VRT":
             _copy_to_vrt(src, dst_path)
         else:
@@ -165,15 +162,20 @@ def copy(
             f"{_redact(src_path)} and {_redact(dst_path)} identify the same dataset."
         )
     if check_vrt_dst:
-        try:
-            _terrio._ensure_local_output(dst_path)
-        except Exception as err:
-            raise RasterioIOError(f"Write failed: {err}") from err
+        _check_local_vrt_output(dst_path)
     with rio_open(src_path) as ds:
         if driver == "VRT":
             _copy_to_vrt(ds, dst_path)
         else:
             _copy_dataset(ds, dst_path, driver, creation_options)
+
+
+def _check_local_vrt_output(dst_path: str) -> None:
+    """Refuses a non-local VRT destination before opening or inspecting the source."""
+    try:
+        _terrio._ensure_local_output(dst_path)
+    except Exception as err:
+        raise RasterioIOError(f"Write failed: {err}") from err
 
 
 @contextlib.contextmanager
