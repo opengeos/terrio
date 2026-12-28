@@ -36,8 +36,8 @@ spade = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
 shlex.workspace = true
-# Keeps JSON object keys (properties, fields) in file order, and parses numbers exactly.
-serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip", "raw_value"] }
+# Parses numbers exactly. `json-order` keeps JSON object keys (properties, fields) in file order.
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 zip.workspace = true
 tiff.workspace = true
 acadrust = { workspace = true, optional = true }
@@ -107,10 +107,14 @@ ndarray = { workspace = true, optional = true }
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]
-default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "hdf4", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
+default = ["json-order", "cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "hdf4", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
+## JSON object keys (GeoJSON properties, fields) in file order, sorted without it. Cargo turns
+## `serde_json/preserve_order` on for every crate of the build, so a program whose own JSON has
+## sorted keys leaves this out.
+json-order = ["serde_json/preserve_order"]
 ## DWG and ASCII/binary DXF reading and writing, through acadrust.
 cad = ["dep:acadrust"]
 ## GeoParquet, the `arrow` module and Arrow streams of vector layers.

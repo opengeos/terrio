@@ -183,3 +183,29 @@ fn a_mosaic_of_fields_opens_from_its_vrt() {
         assert_eq!(vrt.materialize(vrt_dir).unwrap().raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
     }
 }
+
+/// [`terrio::hdf4`] opens what [`LazyRaster::open`] does, from a path and from bytes, and only HDF4.
+#[test]
+fn the_hdf4_entry_opens_these_files_alone() {
+    let file = fixture("hdf4/grids.hdf");
+    let bytes = std::fs::read(&file).unwrap();
+    let window = |mut raster: LazyRaster| {
+        let all = Window::new(0, 0, raster.width(), raster.height());
+        (raster.geo_transform(), raster.read_window(all, &WindowOptions::default()).unwrap().raster.data.to_f64_vec())
+    };
+    for name in [file.clone(), grid(&file, "MOD Grid", "ybx"), grid(&file, "Zone 18", "u")] {
+        let whole = window(LazyRaster::open(&name).unwrap());
+        assert_eq!(window(terrio::hdf4::open(&name).unwrap()), whole, "{name}");
+        assert_eq!(window(terrio::hdf4::open_bytes(bytes.clone(), &name).unwrap()), whole, "{name}");
+    }
+    let names = |r: LazyRaster| r.subdatasets().into_iter().map(|s| s.name).collect::<Vec<_>>();
+    assert_eq!(names(terrio::hdf4::open(&file).unwrap()).len(), 12);
+    for error in [
+        terrio::hdf4::open(&fixture("hdf4/expected.txt")).err().unwrap(),
+        terrio::hdf4::open_bytes(b"II*\0\x08\0\0\0".to_vec(), "a.tif").err().unwrap(),
+    ] {
+        assert!(error.to_string().contains("is not an HDF4 file"), "{error}");
+    }
+    assert!(terrio::hdf4::open(&fixture("hdf4/none.hdf")).is_err());
+    assert!(terrio::hdf4::open_bytes(bytes[..100].to_vec(), "cut.hdf").is_err());
+}
