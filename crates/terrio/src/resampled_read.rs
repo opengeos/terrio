@@ -1512,7 +1512,8 @@ pub(crate) fn held_read(size: (usize, usize), window: &crate::ops::vrt::Window, 
 /// Resamples a window of band `band` (from 0) of a raster held in memory, whole or in part, into a
 /// buffer of type `buffer`, as `GDALRasterBand::RasterIO` reads a band alone from full resolution.
 /// `data` holds the pixels of `region` (`(x, y, width, height)`) of each band of a raster of `size`
-/// pixels, enough for the kernel's taps around the window.
+/// pixels, enough for the kernel's taps around the window. `retained` is the bytes of the caller's
+/// output, held meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resample_held(
     data: &RasterData,
@@ -1524,6 +1525,7 @@ pub(crate) fn resample_held(
     (nodata, integer_nodata): (Option<f64>, Option<i128>),
     sample_bits: Option<u16>,
     buffer: DataType,
+    retained: usize,
 ) -> Result<RasterData> {
     let read = held_read(size, window, resampling, sample_bits.and_then(|bits| kernel_max(bits, data.data_type(), Some(buffer))));
     let (x, y, w, h) = read.region();
@@ -1532,10 +1534,13 @@ pub(crate) fn resample_held(
     }
     let n = region.2 * region.3;
     let what = "a resampled read";
-    // The kernels' results, those stored as `buffer`, and the caller's output they are copied to.
-    let bytes = fallible::len(&[window.out_size.0, window.out_size.1, KERNEL_RESULT_BYTES + 2 * buffer.size_bytes()], what)?;
+    // The kernels' results, and those stored as `buffer`.
+    let bytes = fallible::len(&[window.out_size.0, window.out_size.1, KERNEL_RESULT_BYTES + buffer.size_bytes()], what)?;
     // The mask of the pixels held, and what the kernels hold of them.
-    let scratch = read.scratch_bytes(data.data_type().size_bytes()).saturating_add(if nodata.is_some() { n } else { 0 });
+    let scratch = read
+        .scratch_bytes(&(0..window.out_size.1), data.data_type().size_bytes())
+        .saturating_add(if nodata.is_some() { n } else { 0 })
+        .saturating_add(retained);
     fallible::check_usable(bytes.checked_add(scratch), || format!("{what} of {:?} pixels is too large to allocate", window.out_size))
         .map_err(Error::ResourceLimit)?;
     let mask = nodata.and_then(|nd| nodata_mask(data, band, n, nd, || integer_nodata));
@@ -1923,11 +1928,14 @@ fn resample(
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
         if let Some(t) = buffer {
-            // The output, the strip's rows of it, and a band's `f64` results: its blocks', then gathered.
+            // The output, the strip's rows of it, a band's `f64` results (its blocks', then gathered), the
+            // strip with a mask for each band, and what the kernels hold.
             let what = "a resampled read";
             let output = fallible::len(&[bands, bw, bh, t.size_bytes()], what)?;
             let strip = fallible::len(&[bw, rows.len(), KERNEL_RESULT_BYTES + bands * t.size_bytes()], what)?;
-            fallible::check_usable(output.checked_add(strip), || {
+            let source =
+                fallible::len(&[w, end - y, bands, sample_bytes + 1], what)?.saturating_add(resampled.scratch_bytes(&rows, sample_bytes));
+            fallible::check_usable(output.checked_add(strip).and_then(|b| b.checked_add(source)), || {
                 format!("{what} of {bw} x {bh} pixels in {bands} band(s) is too large to allocate")
             })
             .map_err(Error::ResourceLimit)?;

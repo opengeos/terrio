@@ -196,11 +196,11 @@ def retyped_cases(dem, landsat, tmp):
     scene = gdal.Open(str(landsat))
     red = scene.GetRasterBand(1).ReadAsArray(100, 100, 300, 250).astype(np.float64)
     types = {"Byte": gdal.GDT_Byte, "Int16": gdal.GDT_Int16, "UInt16": gdal.GDT_UInt16, "Int32": gdal.GDT_Int32,
-             "Float32": gdal.GDT_Float32, "Float64": gdal.GDT_Float64}
+             "Int64": gdal.GDT_Int64, "Float32": gdal.GDT_Float32, "Float64": gdal.GDT_Float64}
     sources = {}
-    for name in ["Byte", "UInt16", "Int16", "Float32", "Float64"]:
+    for name in ["Byte", "UInt16", "Int16", "Int64", "Float32", "Float64"]:
         values = height
-        if name in ("Byte", "UInt16"):
+        if name in ("Byte", "UInt16", "Int64"):
             top = 255 if name == "Byte" else 65535
             values = np.clip((red - np.percentile(red, 2)) / max(np.ptp(red), 1) * top, 1, top)
         if not name.startswith("Float"):
@@ -211,6 +211,11 @@ def retyped_cases(dem, landsat, tmp):
         ds.SetProjection(source.GetProjection())
         ds.GetRasterBand(1).SetNoDataValue(0)
         ds.GetRasterBand(1).WriteArray(np.where(hole, 0, values))
+        if name == "Int64":
+            # GDAL 3.13.3 may not return from closing an Int64 GTiff with a nodata value whose
+            # overviews were built inside it: opened read-only, they are written to an .ovr.
+            ds = None
+            ds = gdal.Open(path)
         ds.BuildOverviews("AVERAGE", [2, 4])
         ds = None
         sources[name] = path

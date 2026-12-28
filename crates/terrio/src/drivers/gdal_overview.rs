@@ -1081,6 +1081,12 @@ fn scale_h<T: ConvSrc>(v: f64, mul: f64, neg: bool, inputs: &[T]) -> f64 {
     v
 }
 
+/// The weights [`convolution`] keeps for each destination column or row, for kernels reaching
+/// `x_rad` and `y_rad` source pixels.
+fn convolution_taps(x_rad: f64, y_rad: f64) -> usize {
+    ((4.0 + 2.0 * x_rad.max(y_rad)) as usize).saturating_add(8)
+}
+
 /// `GDALResampleChunk_ConvolutionT`: the values of the destination block, in the work type.
 fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let radius = method.radius() as f64;
@@ -1102,7 +1108,7 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let nan = a.nan_aware && T::FLOAT && a.mask.is_some() && chunk.iter().any(|v| v.d().is_nan());
     let mut hf = vec![0.0f64; ny * dst_w];
     let mut hm = if a.mask.is_some() { vec![0u8; ny * dst_w] } else { Vec::new() };
-    let taps = (4.0 + 2.0 * x_rad.max(y_rad)) as usize + 8;
+    let taps = convolution_taps(x_rad, y_rad);
 
     // First pass: horizontal filter. The weights of each destination column are computed as
     // GDAL computes them, then applied row by row (GDAL loops over columns, then rows: each
@@ -2324,15 +2330,23 @@ impl ResampledRead {
         (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize)
     }
 
-    /// About the most bytes the kernels hold beside their source and output, samples taking `size`
-    /// bytes: for each block resampled at once, its source window, mask and work-type copy (or, for
-    /// mode, the values counted), and the horizontal pass of a convolution.
-    pub(crate) fn scratch_bytes(&self, size: usize) -> usize {
-        let blocks = self.geometry().blocks;
+    /// About the most bytes the kernels hold for the buffer's rows `rows` beside their source and
+    /// output, samples taking `size` bytes: for each block resampled at once, its source window, mask
+    /// and work-type copy (or, for mode, the values counted), and a convolution's horizontal pass with
+    /// the weights and source span of each column.
+    pub(crate) fn scratch_bytes(&self, rows: &std::ops::Range<usize>, size: usize) -> usize {
+        let g = self.geometry();
+        let blocks: Vec<&ReadBlock> = g.blocks.iter().filter(|b| rows.contains(&b.dy0)).collect();
+        let radius = self.method.radius() as f64;
+        let taps = convolution_taps(radius * g.rx.max(1.0), radius * g.ry.max(1.0));
         let largest = blocks.iter().map(|b| {
             let source = (b.qxn.max(0) as usize).saturating_mul(b.qyn.max(0) as usize);
-            let rows = if self.method.radius() > 0 { b.dxn.saturating_mul(b.qyn.max(0) as usize) } else { 0 };
-            source.saturating_mul(size + 1 + size.max(4) + 4).saturating_add(rows.saturating_mul(9))
+            let columns = if radius > 0.0 {
+                b.dxn.saturating_mul((b.qyn.max(0) as usize).saturating_mul(9).saturating_add(taps.saturating_mul(8) + 16))
+            } else {
+                0
+            };
+            source.saturating_mul(size + 1 + size.max(4) + 4).saturating_add(columns)
         });
         largest.max().unwrap_or(0).saturating_mul(blocks.len().min(crate::par::threads()))
     }
@@ -2408,16 +2422,40 @@ impl ResampledRead {
         let mut fill = [if self.dataset { 0.0 } else { inputs.nodata.unwrap_or(0.0) }];
         // An infinite nodata value stays infinite in Float32.
         round_to(buffer, &mut fill, buffer == DataType::F32);
+        // The kernels leave NaN where the exact 64-bit nodata value goes: kept until the blocks are gathered.
+        let exact = if self.dataset { None } else { inputs.integer_nodata.filter(|_| matches!(source, DataType::I64 | DataType::U64)) };
+        let stored_nodata = fill[0];
+        if exact.is_some() {
+            fill[0] = f64::NAN;
+        }
         let values = crate::pixel::with_data!(src, v => {
             self.read_blocks(&v[band * n..(band + 1) * n], region, 1, masks, inputs, rows, buffer, fill[0], cancel, |a, win| {
                 let wt = work(self.method, source).unwrap_or(Work::F64);
                 let (mut vals, single) = work_values(self.method, wt, a, win, inputs.palette);
+                let holes: Vec<usize> = match exact {
+                    Some(_) => vals.iter().enumerate().filter(|(_, v)| v.is_nan()).map(|(i, _)| i).collect(),
+                    None => Vec::new(),
+                };
                 round_to(buffer, &mut vals, single);
+                holes.into_iter().for_each(|i| vals[i] = f64::NAN);
                 vals
             })?
         });
-        // Values of the buffer's type already: stored as they are.
-        Ok(RasterData::from_f64_vec(buffer, values))
+        let Some(exact) = exact else {
+            // Values of the buffer's type already: stored as they are.
+            return Ok(RasterData::from_f64_vec(buffer, values));
+        };
+        Ok(match buffer {
+            DataType::I64 => {
+                let nodata = exact.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+                RasterData::I64(values.into_iter().map(|v| if v.is_nan() { nodata } else { v as i64 }).collect())
+            }
+            DataType::U64 => {
+                let nodata = exact.clamp(0, u64::MAX.into()) as u64;
+                RasterData::U64(values.into_iter().map(|v| if v.is_nan() { nodata } else { v as u64 }).collect())
+            }
+            _ => RasterData::from_f64_vec(buffer, values.into_iter().map(|v| if v.is_nan() { stored_nodata } else { v }).collect()),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -765,6 +765,7 @@ fn translate_pixels(
                     (src_nodata, ds.band_integer_nodata(b)),
                     ds.band_sample_bits(b - 1),
                     kernel_type,
+                    crate::dataset::fallible::len(&[n, bands.len(), out_type.size_bytes()], "translated bands")?,
                 )?;
                 let resampled = crate::drivers::gdal_overview::converted(resampled, out_type);
                 let ((x0, y0), (cols, rows)) = (window.out_off, window.out_size);
@@ -2166,9 +2167,40 @@ mod tests {
             translated_row(bytes, Some(0.0), &options(Resampling::Cubic, DataType::I16, 12)),
             [-21., 49., 199., 272., 261., 263., 389., -178., -30., 54., 202., 277.]
         );
+        // Results without a valid pixel are the 64-bit nodata value, clamped to the output's type.
+        let long = RasterData::I64(vec![-9999, -9999, -9999, 3, 6, 300, -9999, 8]);
+        for (resampling, output_type, expected) in [
+            (Resampling::Bilinear, DataType::I32, [-9999., 4., 132., 81.]),
+            (Resampling::Average, DataType::F32, [-9999., 3., 153., 8.]),
+            (Resampling::Average, DataType::F64, [-9999., 3., 153., 8.]),
+            (Resampling::Rms, DataType::U64, [0., 3., 212., 8.]),
+            (Resampling::Rms, DataType::U8, [0., 3., 212., 8.]),
+        ] {
+            let row = translated_row(long.clone(), Some(-9999.0), &options(resampling, output_type, 4));
+            assert_eq!(row, expected, "Int64 {resampling:?} {output_type:?}");
+        }
         // The first of the values as frequent, as for an output of the source's type.
         let floats = RasterData::F32(vec![5.5, 1.25, 2.5, 2.5, 9.75, 4.0]);
         assert_eq!(translated_row(floats, None, &options(Resampling::Mode, DataType::F64, 3)), [5.5, 2.5, 9.75]);
+    }
+
+    /// A nodata value an `f64` cannot hold is stored exactly in the other 64-bit type, where GDAL
+    /// 3.13.3 writes the nearest `f64`.
+    #[test]
+    fn retyped_64_bit_nodata_values_are_exact() {
+        const NODATA: i64 = (1 << 53) + 1;
+        let config = RasterConfig { cols: 4, rows: 1, bands: 1, data_type: DataType::I64, nodata: NODATA as f64, ..Default::default() };
+        let data = RasterData::I64(vec![NODATA, NODATA, 4, 6]);
+        let mut source = RasterDataset::new(Raster::from_data_native(config, data).unwrap(), true);
+        source.integer_nodata = Some(NODATA.into());
+        let options = TranslateOptions {
+            out_size: Some((Size::Pixels(2), Size::Pixels(1))),
+            output_type: Some(DataType::U64),
+            resampling: Some(Resampling::Average),
+            ..Default::default()
+        };
+        let out = translate(&source, &options).unwrap();
+        assert!(matches!(&out.raster.data, RasterData::U64(v) if v[..] == [NODATA as u64, 5]), "{:?}", out.raster.data.to_f64_vec());
     }
 
     /// GDAL 3.13.3 reads a resized output of another type from the overview `RasterIO` chooses.
