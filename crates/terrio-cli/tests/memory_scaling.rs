@@ -89,7 +89,8 @@ const ON_ONE_THREAD: &[&str] = &["zarr_to_cog"];
 
 /// The cases that read strips ahead on another thread, and the MiB of a strip: at the large size,
 /// whether one more is held at the peak depends on how fast the threads run (61 to 66 MiB for
-/// `contour`), in a thread limit too.
+/// `contour`), in a thread limit too. Their peak may move by a strip instead of 5%: less than holding
+/// the input (64 MiB) would add.
 const READ_AHEAD: (&[&str], f64) = (&["contour"], 8.0);
 
 fn write(ds: &RasterDataset, path: &Path) {
@@ -195,7 +196,7 @@ fn commands_take_the_peak_memory_of_the_table() {
     assert_eq!(names(&got), names(&want), "the cases of the table:\n{table}");
     // 0.5 MiB floor accommodates a single ~0.3 MiB `write_ahead` chunk overlapping between the
     // reader and writer threads on small inputs (e.g. `concat` at 5.3 MiB on macOS vs 5.6 MiB on Linux).
-    let moved = |a: f64, b: f64, strip: f64| (a - b).abs() > (0.05 * b).max(0.5) + strip;
+    let moved = |a: f64, b: f64, strip: f64| (a - b).abs() > (0.05 * b).max(0.5).max(strip);
     let changed: Vec<String> = got
         .iter()
         .zip(&want)
