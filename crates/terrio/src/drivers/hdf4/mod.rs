@@ -693,11 +693,14 @@ fn open_lazy_inner(path: &str, explicit: bool) -> Option<Result<crate::LazyRaste
         return Some(super::check_recognised(RasterDriver::HDF4, path).and_then(|()| open(Box::new(src), file, selected)).map(lazy));
     }
     if let Location::Local(p) = &location {
-        if !is_hdf4(p) {
-            return match std::fs::File::open(p) {
-                Err(e) if only => Some(Err(Error::Io(e).naming_local_file(file))),
-                _ => refused(),
-            };
+        use std::io::Read;
+        let mut head = [0; 4];
+        match std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)) {
+            Ok(()) if shows_hdf4(&head) => {}
+            Err(e) if only && e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Some(Err(Error::Io(e).naming_local_file(file)));
+            }
+            _ => return refused(),
         }
     } else if !only {
         // The member of an archive or a virtual file: its reader is given a local copy.

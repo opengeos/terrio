@@ -207,11 +207,13 @@ fn the_hdf4_entry_opens_these_files_alone() {
         assert!(error.to_string().contains("is not an HDF4 file"), "{error}");
     }
     let missing = terrio::hdf4::open(&fixture("hdf4/none.hdf")).err().unwrap();
-    assert!(!missing.to_string().contains("is not an HDF4 file"), "{missing}");
+    assert!(matches!(missing, terrio::Error::Io(_)), "{missing}");
     assert!(terrio::hdf4::open_bytes(bytes[..100].to_vec(), "cut.hdf").is_err());
 
     // Archive members without a subdataset selector open directly, while non-HDF4 members fail cleanly.
     let dir = tempfile::tempdir().unwrap();
+    let dir_err = terrio::hdf4::open(dir.path().to_str().unwrap()).err().unwrap();
+    assert!(matches!(dir_err, terrio::Error::Io(_)), "{dir_err}");
     let zip_path = dir.path().join("bundle.zip");
     {
         let f = std::fs::File::create(&zip_path).unwrap();
@@ -265,5 +267,5 @@ fn the_hdf4_entry_handles_remote_urls_without_extension_and_errors() {
     assert!(wrong.to_string().contains("is not an HDF4 file"), "{wrong}");
 
     let missing = terrio::hdf4::open(&format!("{url}/missing.hdf")).err().unwrap();
-    assert!(!missing.to_string().contains("is not an HDF4 file"), "{missing}");
+    assert!(matches!(missing, terrio::Error::Http(ref m) if m.contains("404")), "{missing}");
 }
