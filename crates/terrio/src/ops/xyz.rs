@@ -255,7 +255,7 @@ pub fn write_xyz_file(raster: &mut LazyRaster, path: &std::path::Path, options: 
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    let mut temporary = builder.tempfile_in(parent)?;
+    let mut temporary = builder.tempfile_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
     let lines = {
         let mut output = std::io::BufWriter::new(temporary.as_file_mut());
         let lines = write_xyz(raster, &mut output, options)?;
