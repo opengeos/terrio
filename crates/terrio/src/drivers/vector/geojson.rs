@@ -1677,9 +1677,8 @@ impl CollectionEncoder {
         if let Some(name) = options.crs_name(layer)? {
             doc.insert("crs".into(), json!({"type": "name", "properties": {"name": name}}));
         }
-        doc.insert("features".into(), Value::Array(Vec::new()));
         let text = Value::Object(doc).to_string();
-        let head = text.strip_suffix("]}").unwrap_or(&text).to_string();
+        let head = format!("{},\"features\":[", text.strip_suffix('}').unwrap_or(&text));
         Ok(Self { head, rfc7946: options.rfc7946, id: IdColumn::of(layer.schema.fields(), options), reproject, first: true })
     }
 
@@ -1707,7 +1706,8 @@ impl CollectionEncoder {
             }
             self.first = false;
             // One feature per line, as GDAL writes it.
-            out.push_str(&t.replace("{\"type\":\"Feature\",", "\n{\"type\":\"Feature\","));
+            out.push('\n');
+            out.push_str(&t);
         }
         Ok(())
     }
@@ -2642,5 +2642,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn collection_encoder_writes_valid_geojson_regardless_of_key_order() {
+        let empty = Layer::new("empty");
+        let empty_json = to_string(&empty, &GeoJsonOptions::default()).unwrap();
+        let parsed: Value = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(parsed["type"], "FeatureCollection");
+        assert_eq!(parsed["name"], "empty");
+        assert_eq!(parsed["features"].as_array().unwrap().len(), 0);
+
+        let mut layer = Layer::new("pts");
+        layer.add_field(FieldDef::new("z", FieldType::Integer));
+        layer.add_field(FieldDef::new("a", FieldType::Text));
+        layer
+            .add_feature(Some(Geometry::Point(Coord::xy(1.0, 2.0))), &[("z", FieldValue::Integer(7)), ("a", FieldValue::Text("ok".into()))])
+            .unwrap();
+        let non_empty_json = to_string(&layer, &GeoJsonOptions::default()).unwrap();
+        let parsed: Value = serde_json::from_str(&non_empty_json).unwrap();
+        assert_eq!(parsed["type"], "FeatureCollection");
+        assert_eq!(parsed["features"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["features"][0]["properties"]["z"], 7);
+        assert_eq!(parsed["features"][0]["properties"]["a"], "ok");
     }
 }
