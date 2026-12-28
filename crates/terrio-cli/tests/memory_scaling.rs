@@ -4,7 +4,8 @@
 //! `SMALL` and of `LARGE` pixels on a side (16 times the pixels). The peak is the most heap held at
 //! once beyond what was held when the command started, counted on every thread. A command that
 //! holds its input grows with it; one that works piece by piece would hold about as much at both
-//! sizes. A peak that moves by more than 5% (and 0.5 MiB) from the table fails the test; a
+//! sizes. A peak that moves by more than 5% (and 0.5 MiB) from the table fails the test, except as
+//! [`READ_AHEAD`] allows; a
 //! pull request that changes one writes the table again and shows the change in its diff:
 //!
 //! `TERRIO_UPDATE_MEMORY_SCALING=1 cargo test -p terrio-cli --test memory_scaling`
@@ -81,6 +82,17 @@ const CASES: &[(&str, &str)] = &[
     ("zarr_to_cog", "translate -f COG --compress DEFLATE {in}/dem.zarr {out}.tif"),
 ];
 
+/// The cases run in a [`terrio::with_thread_limit`] of 1, where the COG writer computes and compresses
+/// its rows before taking the next: on the pool, even of one thread, whether a row of tiles (8 MiB) is
+/// still held at the peak depends on how fast the threads run (141 to 149 MiB at the large size).
+const ON_ONE_THREAD: &[&str] = &["zarr_to_cog"];
+
+/// The cases that read strips ahead on another thread, and the MiB of a strip: at the large size,
+/// whether one more is held at the peak depends on how fast the threads run (61 to 66 MiB for
+/// `contour`), in a thread limit too. Their peak may move by a strip instead of 5%: less than holding
+/// the input (64 MiB) would add.
+const READ_AHEAD: (&[&str], f64) = (&["contour"], 8.0);
+
 fn write(ds: &RasterDataset, path: &Path) {
     let tiles = [("TILED", "YES"), ("BLOCKXSIZE", "256"), ("BLOCKYSIZE", "256")];
     let options = RasterWriteOptions {
@@ -155,6 +167,10 @@ fn commands_take_the_peak_memory_of_the_table() {
     let mib = |b: usize| b as f64 / (1 << 20) as f64;
     let mut table = String::from("# case peak_small_MiB peak_large_MiB: written by tests/memory_scaling.rs\n");
     for (i, (name, command)) in CASES.iter().enumerate() {
+        let peak = |command: &str, inputs: &Path, out: &Path| match ON_ONE_THREAD.contains(name) {
+            true => terrio::with_thread_limit(1, || peak(command, inputs, out)),
+            false => peak(command, inputs, out),
+        };
         // A first run loads the EPSG table and fills the caches the counted runs then find.
         peak(command, &small, &dir.path().join(format!("warm{i}")));
         let s = peak(command, &small, &dir.path().join(format!("small{i}")));
@@ -180,11 +196,14 @@ fn commands_take_the_peak_memory_of_the_table() {
     assert_eq!(names(&got), names(&want), "the cases of the table:\n{table}");
     // 0.5 MiB floor accommodates a single ~0.3 MiB `write_ahead` chunk overlapping between the
     // reader and writer threads on small inputs (e.g. `concat` at 5.3 MiB on macOS vs 5.6 MiB on Linux).
-    let moved = |a: f64, b: f64| (a - b).abs() > (0.05 * b).max(0.5);
+    let moved = |a: f64, b: f64, strip: f64| (a - b).abs() > (0.05 * b).max(0.5).max(strip);
     let changed: Vec<String> = got
         .iter()
         .zip(&want)
-        .filter(|(g, w)| moved(g.1, w.1) || moved(g.2, w.2))
+        .filter(|(g, w)| {
+            let strip = if READ_AHEAD.0.contains(&g.0.as_str()) { READ_AHEAD.1 } else { 0.0 };
+            moved(g.1, w.1, 0.0) || moved(g.2, w.2, strip)
+        })
         .map(|(g, w)| format!("{}: {} {} MiB, the table has {} {}", g.0, g.1, g.2, w.1, w.2))
         .collect();
     assert!(changed.is_empty(), "peaks moved, write the table again if expected:\n{}\n\n{table}", changed.join("\n"));
