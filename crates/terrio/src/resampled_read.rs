@@ -29,7 +29,7 @@
 use crate::cancel::Cancellation;
 use crate::cog::{MAX_PREFETCH_CHUNKS, read_bands};
 use crate::dataset::{exact_nodata, fallible};
-use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, converted, nbits_max};
+use crate::drivers::gdal_overview::{BandResampling, Mask, Method, ResampledRead, Sample, converted, nbits_max};
 use crate::ops::Resampling;
 use crate::ops::overview::OverviewSelection;
 use crate::ops::translate::round_if_close;
@@ -1141,7 +1141,7 @@ impl LazyRaster {
     }
 
     /// The weights of some bands' pixels `data` over a window of a level, as their mask bands
-    /// there give them: 0 for invalid pixels, or alpha values; `None` for all valid.
+    /// there give them: the nodata value, 0 for invalid pixels, or alpha values.
     fn weights(
         &mut self,
         window: Window,
@@ -1150,20 +1150,23 @@ impl LazyRaster {
         kinds: &[MaskKind],
         nodata: &[Option<f64>],
         data: &RasterData,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+    ) -> Result<Vec<Mask>> {
         let n = window.width * window.height;
         let mut dataset: Option<Option<Vec<u8>>> = None;
         let mut alpha: Option<Vec<u8>> = None;
         let mut out = Vec::with_capacity(bands.len());
         for (k, kind) in kinds.iter().enumerate() {
             out.push(match *kind {
-                MaskKind::AllValid => None,
-                MaskKind::Nodata => nodata[k].and_then(|nd| nodata_mask(data, k, n, nd, || self.band_integer_nodata(bands[k], level))),
+                MaskKind::AllValid => Mask::All,
+                MaskKind::Nodata => match nodata[k] {
+                    Some(nd) => Mask::Nodata(nd, exact_nodata(self.band_integer_nodata(bands[k], level), Some(nd))),
+                    None => Mask::All,
+                },
                 MaskKind::PerDataset => {
                     if dataset.is_none() {
                         dataset = Some(self.read_level_mask(window, level)?);
                     }
-                    dataset.clone().flatten()
+                    dataset.clone().flatten().map_or(Mask::All, Mask::Weights)
                 }
                 MaskKind::Alpha(a) => {
                     if alpha.is_none() {
@@ -1173,7 +1176,7 @@ impl LazyRaster {
                         };
                         alpha = Some(alpha_mask(&values));
                     }
-                    alpha.clone()
+                    alpha.clone().map_or(Mask::All, Mask::Weights)
                 }
             });
         }
@@ -1370,7 +1373,7 @@ impl LazyRaster {
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
             resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| {
-                Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
+                Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![Mask::All]))
             })?
         };
         match data {
@@ -1418,7 +1421,7 @@ impl LazyRaster {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, Inputs::UNMASKED, None, 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![Mask::All])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1543,8 +1546,9 @@ pub(crate) fn resample_held(
         .saturating_add(retained);
     fallible::check_usable(bytes.checked_add(scratch), || format!("{what} of {:?} pixels is too large to allocate", window.out_size))
         .map_err(Error::ResourceLimit)?;
-    let mask = nodata.and_then(|nd| nodata_mask(data, band, n, nd, || integer_nodata));
-    let inputs = BandResampling { nodata, integer_nodata: exact_nodata(integer_nodata, nodata), palette: &[] };
+    let integer_nodata = exact_nodata(integer_nodata, nodata);
+    let mask = nodata.map_or(Mask::All, |nd| Mask::Nodata(nd, integer_nodata));
+    let inputs = BandResampling { nodata, integer_nodata, palette: &[] };
     let len = window.out_size.0 * window.out_size.1;
     let mut out = RasterData::new_filled(buffer, len, 0.0);
     read.read_rows_into(data, region, band..band + 1, &[mask], inputs, 0..window.out_size.1, &mut out, (0, len), None)?;
@@ -1877,7 +1881,7 @@ fn sample_by_blocks(
 
 /// The pixels of some bands over a window, band after band, and each band's weights there (see
 /// [`ResampledRead::read_rows_cancellable`]).
-type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
+type Weighted = (RasterData, Vec<Mask>);
 
 /// What the kernels of a read take for each band, beside its pixels.
 #[derive(Clone, Copy)]
@@ -2117,25 +2121,15 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
 /// the value is the nodata value, else 255; `None` when the nodata value is not one of the
 /// type's values (the band is then all valid). Only 64-bit integer buffers can use `native`.
 fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: impl FnOnce() -> Option<i128>) -> Option<Vec<u8>> {
-    fn marked<T: Sample>(v: &[T], is_nodata: impl Fn(T) -> bool + Sync + Send) -> Vec<u8> {
-        let mut mask = vec![0u8; v.len()];
-        let size = crate::par::chunk_len(v.len(), 1 << 16);
-        crate::par::chunks_mut(&mut mask, size, |i, part| {
-            for (m, &x) in part.iter_mut().zip(&v[i * size..]) {
-                *m = if is_nodata(x) { 0 } else { 255 };
-            }
-        });
-        mask
-    }
     fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
-        T::nodata_in_range(nd).then(|| marked(v, |x| x.is_nodata(nd)))
+        T::nodata_in_range(nd).then(|| v.iter().map(move |x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
     }
     fn int64_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
         // A native value the type cannot hold is out of range, as `nodata_in_range` finds of
         // the float value it equals: no pixel is nodata.
         if let Some(native) = exact_nodata(native, Some(nd)) {
             let native = T::try_from(native).ok()?;
-            Some(marked(v, |x| x == native))
+            Some(v.iter().map(move |&x| if x == native { 0 } else { 255 }).collect())
         } else {
             mask(v, nd)
         }
