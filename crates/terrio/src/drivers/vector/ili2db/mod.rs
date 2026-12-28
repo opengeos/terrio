@@ -290,6 +290,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         }
         let mut appended: Vec<usize> = Vec::new();
         for topic in &mut with.topics {
+            // A class that extends an abstract class of another model extends it as that model's topic calls it.
+            for class in &mut topic.classes {
+                if let Some(base) = foreign.renamed.get(&(at, topic.name.clone(), class.name.clone())) {
+                    class.extends = Some(base.clone());
+                }
+            }
             let subs = foreign.subs.get(&(at, topic.name.clone())).map_or(&[][..], Vec::as_slice);
             topic.classes.extend(subs.iter().map(|s| s.class.clone()));
             appended.push(subs.len());
@@ -375,7 +381,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                     layout.keys[k].extend(own);
                 }
             }
-            let ili = |i: usize| names::ili(&model.name, &topic.name, &topic.classes[i].name);
+            // The classes added to the topic are already named `Model.Topic.Class`.
+            let ili = |i: usize| {
+                if i >= own_classes { topic.classes[i].name.clone() } else { names::ili(&model.name, &topic.name, &topic.classes[i].name) }
+            };
             for (i, name) in named.iter().enumerate().take(own_classes) {
                 let qualified = ili(i);
                 if !ili_names.insert(qualified.clone()) {
@@ -383,6 +392,20 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 }
                 let parent = plan.parents[i].map(ili).or_else(|| plan.foreign[i].as_ref().map(|f| f.0.clone()));
                 members.push(Member { ili: qualified, name: name.clone(), parent, kind: plan.kinds[i].setting() });
+            }
+            // The abstract classes of other models that the classes of the topic extend have no table, but a name.
+            for (k, s) in subs.iter().enumerate().filter(|(_, s)| s.ancestor) {
+                let i = own_classes + k;
+                // The topic that is written whole writes them in its own round.
+                let (bm, bt) = s.at;
+                if !foreign.whole.contains(&(bm, catalog.models[bm].topics[bt].name.clone())) && ili_names.insert(s.class.name.clone()) {
+                    members.push(Member {
+                        ili: s.class.name.clone(),
+                        name: s.table.clone(),
+                        parent: plan.parents[i].map(ili),
+                        kind: plan.kinds[i].setting(),
+                    });
+                }
             }
             for (j, association) in topic.associations.iter().enumerate() {
                 let (parent, kind) = match &layout.places[j] {
@@ -2412,6 +2435,43 @@ mod tests {
         );
         let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_chain, lib_chain, root]).unwrap_err().to_string();
         assert!(e.contains("topic inheritance"), "{e}");
+    }
+
+    /// A class that extends an abstract class of another model has the columns of the abstract classes above it (`ili2gpkg`, K60, K62).
+    #[test]
+    fn ili2db_writes_a_class_that_extends_an_abstract_class_of_another_model() {
+        let lib = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = \
+              CLASS A0 (ABSTRACT) = a0 : TEXT*5; END A0; CLASS A1 (ABSTRACT) EXTENDS A0 = a1 : TEXT*5; END A1; \
+              CLASS Z = z : TEXT*5; END Z; END LT; END Lib."
+                .to_vec(),
+        );
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        let main = |body: &str| {
+            let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = {body} END T; END M.");
+            import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.into_bytes()), lib.clone()]).map(|r| r.0)
+        };
+        let bytes = main("CLASS B EXTENDS Lib.LT.A1 = bx : TEXT*5; END B; CLASS C EXTENDS Lib.LT.A0 = cx : TEXT*5; END C;").unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|r| r.1 == name).map(|r| r.4.clone());
+        assert!(sql("t_b").unwrap().ends_with(",bx TEXT(5) NULL\n  ,a1 TEXT(5) NULL\n  ,a0 TEXT(5) NULL\n)"), "{:?}", sql("t_b"));
+        assert!(sql("t_c").unwrap().ends_with(",cx TEXT(5) NULL\n  ,a0 TEXT(5) NULL\n)"), "{:?}", sql("t_c"));
+        assert!(sql("lt_a0").is_none() && sql("lt_a1").is_none() && sql("lt_z").is_none());
+        let names = rows(&bytes, "T_ILI2DB_INHERITANCE");
+        for (class, base) in [("M.T.B", Some("Lib.LT.A1")), ("Lib.LT.A1", Some("Lib.LT.A0")), ("Lib.LT.A0", None)] {
+            let row = vec![Value::Text(class.into()), base.map_or(Value::Null, |b| Value::Text(b.into()))];
+            assert!(names.contains(&row), "{class}: {names:?}");
+        }
+        // The topic depended on is written whole, abstract classes included, once.
+        let bytes = main("DEPENDS ON Lib.LT; CLASS B EXTENDS Lib.LT.A1 = b : TEXT*5; END B;").unwrap();
+        let names = rows(&bytes, "T_ILI2DB_CLASSNAME");
+        assert_eq!(names.iter().filter(|r| r[0] == Value::Text("Lib.LT.A0".into())).count(), 1, "{names:?}");
+        assert!(Db::new(bytes).unwrap().schema().unwrap().iter().any(|r| r.1 == "lt_z"));
+        // A concrete base that has classes under it, and an abstract class that extends one of another model, are refused.
+        let body = "CLASS B EXTENDS Lib.LT.Z = b : TEXT*5; END B; CLASS E (ABSTRACT) EXTENDS Lib.LT.A1 = e : TEXT*5; END E;";
+        let e = main(body).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{body}: {e}");
     }
 
     #[test]
