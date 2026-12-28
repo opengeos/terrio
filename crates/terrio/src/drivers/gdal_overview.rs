@@ -2342,8 +2342,9 @@ impl ResampledRead {
     /// About the most bytes the kernels hold for the buffer's rows `rows` beside their source and
     /// output, samples taking `size` bytes: for each block resampled at once, its source window, mask
     /// and work-type copy (or, for mode, the values counted), and a convolution's horizontal pass with
-    /// the weights and source span of each column.
-    pub(crate) fn scratch_bytes(&self, rows: &std::ops::Range<usize>, size: usize) -> usize {
+    /// the weights and source span of each column. With them, where the rows of the blocks of `bands`
+    /// bands go in the output ([`split_rows`]).
+    pub(crate) fn scratch_bytes(&self, rows: &std::ops::Range<usize>, size: usize, bands: usize) -> usize {
         let g = self.geometry();
         let blocks: Vec<&ReadBlock> = g.blocks.iter().filter(|b| rows.contains(&b.dy0)).collect();
         let radius = self.method.radius() as f64;
@@ -2357,7 +2358,9 @@ impl ResampledRead {
             };
             source.saturating_mul(size + 1 + size.max(4) + 4).saturating_add(columns)
         });
-        largest.max().unwrap_or(0).saturating_mul(blocks.len().min(crate::par::threads()))
+        let slices: usize = blocks.iter().map(|b| if b.dxn == self.buf.0 { 1 } else { b.dyn_ }).sum();
+        let places = slices.saturating_mul(bands).saturating_mul(std::mem::size_of::<&mut [u8]>());
+        largest.max().unwrap_or(0).saturating_mul(blocks.len().min(crate::par::threads())).saturating_add(places)
     }
 
     /// The rows of the buffer in the blocks the read resamples them in, top to bottom, each with
@@ -2466,7 +2469,7 @@ impl ResampledRead {
                 // Mode, which picks a value of the source, has the source's nodata value.
                 BlockMask::Masked if retyped && work(self.method, T::DT).is_none() => {
                     let fill: T = stored_nodata(missing, exact);
-                    return out.copy(&converted(T::raster(vec![fill; k.dxn * k.dyn_]), buffer));
+                    return out.convert(&T::raster(vec![fill; k.dxn * k.dyn_]));
                 }
                 BlockMask::Masked => return out.fill(missing, exact),
                 BlockMask::Mixed(m) => Some(m),
@@ -2502,7 +2505,7 @@ impl ResampledRead {
                 }
                 None => {
                     let picked = if self.method == Method::Mode { mode(&args, &win) } else { near(&args, &win) };
-                    out.copy(&converted(T::raster(picked), buffer));
+                    out.convert(&T::raster(picked));
                 }
             }
         });
@@ -2609,11 +2612,13 @@ macro_rules! block_rows {
                 }
             }
 
-            /// Writes samples of the buffer's type.
-            fn copy(&mut self, data: &RasterData) {
+            /// Writes samples of any type ([`converted`]).
+            fn convert(&mut self, data: &RasterData) {
                 match (self, data) {
                     $((Self::$variant(rows), RasterData::$variant(v)) => write_rows(rows, v, |v| v),)*
-                    _ => unreachable!("samples of the buffer's type"),
+                    (Self::U64(rows), RasterData::I64(v)) => write_rows(rows, v, i64_as_u64),
+                    (Self::I64(rows), RasterData::U64(v)) => write_rows(rows, v, u64_as_i64),
+                    $((Self::$variant(rows), data) => convert_rows(rows, data),)*
                 }
             }
         }
@@ -2621,7 +2626,8 @@ macro_rules! block_rows {
 }
 block_rows!(U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), U64(u64), I64(i64), F32(f32), F64(f64));
 
-/// [`BlockRows::split`] of a buffer's values.
+/// [`BlockRows::split`] of a buffer's values: a slice for each row of a block, or one for a block as
+/// wide as the buffer.
 fn split_rows<'a, V>(
     out: &'a mut [V],
     blocks: &[ReadBlock],
@@ -2630,7 +2636,8 @@ fn split_rows<'a, V>(
     first: usize,
     stride: usize,
 ) -> Vec<Vec<&'a mut [V]>> {
-    let mut parts: Vec<Vec<&'a mut [V]>> = (0..bands).flat_map(|_| blocks.iter().map(|k| Vec::with_capacity(k.dyn_))).collect();
+    let slices = |k: &ReadBlock| if k.dxn == bw { 1 } else { k.dyn_ };
+    let mut parts: Vec<Vec<&'a mut [V]>> = (0..bands).flat_map(|_| blocks.iter().map(|k| Vec::with_capacity(slices(k)))).collect();
     let (mut rest, mut at) = (out, 0);
     for b in 0..bands {
         let mut parts = &mut parts[b * blocks.len()..];
@@ -2640,12 +2647,15 @@ fn split_rows<'a, V>(
             at = start;
             let (these, after) = std::mem::take(&mut parts).split_at_mut(across.len());
             parts = after;
-            for _ in 0..across[0].dyn_ {
+            // The rows of a block as wide as the buffer follow each other: one slice.
+            let count = slices(&across[0]);
+            for _ in 0..count {
                 for (part, k) in these.iter_mut().zip(across) {
-                    let (row, after) = std::mem::take(&mut rest).split_at_mut(k.dxn);
+                    let len = k.dxn * k.dyn_ / count;
+                    let (row, after) = std::mem::take(&mut rest).split_at_mut(len);
                     part.push(row);
                     rest = after;
-                    at += k.dxn;
+                    at += len;
                 }
             }
         }
@@ -2688,20 +2698,40 @@ fn store_rows<V: Sample>(rows: &mut [&mut [V]], vals: &[f64], single: bool, (nod
     }
 }
 
+/// Writes samples of another type, converted as `GDALCopyWords` does, through a few `f64` at a time.
+fn convert_rows<V: Sample>(rows: &mut [&mut [V]], data: &RasterData) {
+    const PIECE: usize = 4096;
+    let (mut at, mut vals) = (0, Vec::with_capacity(PIECE.min(data.len())));
+    for piece in rows.iter_mut().flat_map(|row| row.chunks_mut(PIECE)) {
+        let part = at..at + piece.len();
+        at = part.end;
+        vals.clear();
+        crate::pixel::with_data!(data, v => vals.extend(v[part].iter().map(|v| v.to_f64())));
+        store_rows(&mut [piece], &vals, false, (0.0, None), true);
+    }
+}
+
+/// 64-bit integers are not converted through `f64`, which rounds values past 2^53.
+fn i64_as_u64(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
+fn u64_as_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 /// Samples converted to `t` as `GDALCopyWords` converts them (GDAL 3.13.3).
 pub(crate) fn converted(data: RasterData, t: DataType) -> RasterData {
     if data.data_type() == t {
         return data;
     }
     match (data, t) {
-        // Not through `f64`, which rounds values past 2^53.
-        (RasterData::I64(v), DataType::U64) => RasterData::U64(v.into_iter().map(|v| v.max(0) as u64).collect()),
-        (RasterData::U64(v), DataType::I64) => RasterData::I64(v.into_iter().map(|v| i64::try_from(v).unwrap_or(i64::MAX)).collect()),
+        (RasterData::I64(v), DataType::U64) => RasterData::U64(v.into_iter().map(i64_as_u64).collect()),
+        (RasterData::U64(v), DataType::I64) => RasterData::I64(v.into_iter().map(u64_as_i64).collect()),
         (data, _) => {
-            let vals = data.to_f64_vec();
-            let mut out = RasterData::new_filled(t, vals.len(), 0.0);
-            let whole = ReadBlock { dxn: vals.len(), dyn_: 1, ..ReadBlock::default() };
-            BlockRows::split(&mut out, 0, &[whole], 1, vals.len(), 0, 0).iter_mut().for_each(|o| o.store(&vals, false, (0.0, None), true));
+            let mut out = RasterData::new_filled(t, data.len(), 0.0);
+            let whole = ReadBlock { dxn: data.len(), dyn_: 1, ..ReadBlock::default() };
+            BlockRows::split(&mut out, 0, &[whole], 1, data.len(), 0, 0).iter_mut().for_each(|o| o.convert(&data));
             out
         }
     }
@@ -2853,6 +2883,22 @@ mod tests {
             BlockMask::Masked => Some(vec![0; values.len()]),
             BlockMask::Mixed(weights) => Some(weights),
         }
+    }
+
+    /// The blocks of a read get their rows of each band, one slice for a block as wide as the buffer
+    /// however many rows it has.
+    #[test]
+    fn blocks_as_wide_as_the_buffer_are_one_slice() {
+        let block = |dx0, dxn, dy0, dyn_| ReadBlock { dx0, dxn, dy0, dyn_, ..ReadBlock::default() };
+        // Two bands of 3 x 5 pixels, whose rows from 1 are held; the blocks cover rows 1 to 4.
+        let mut out: Vec<usize> = (0..24).collect();
+        let wide = split_rows(&mut out, &[block(0, 3, 1, 3), block(0, 3, 4, 1)], 2, 3, 1, 12);
+        assert_eq!(
+            wide,
+            [vec![&[0, 1, 2, 3, 4, 5, 6, 7, 8][..]], vec![&[9, 10, 11]], vec![&[12, 13, 14, 15, 16, 17, 18, 19, 20]], vec![&[21, 22, 23]]]
+        );
+        let halves = split_rows(&mut out, &[block(0, 2, 1, 2), block(2, 1, 1, 2)], 2, 3, 1, 12);
+        assert_eq!(halves, [vec![&[0, 1][..], &[3, 4]], vec![&[2], &[5]], vec![&[12, 13], &[15, 16]], vec![&[14], &[17]]]);
     }
 
     /// Integers averaged by a factor of 2 are the sum of four plus 2, divided by 4, up to the type's

@@ -1542,7 +1542,7 @@ pub(crate) fn resample_held(
     let bytes = fallible::len(&[window.out_size.0, window.out_size.1, KERNEL_RESULT_BYTES + buffer.size_bytes()], what)?;
     // The mask of the pixels held, and what the kernels hold of them.
     let scratch = read
-        .scratch_bytes(&(0..window.out_size.1), data.data_type().size_bytes())
+        .scratch_bytes(&(0..window.out_size.1), data.data_type().size_bytes(), 1)
         .saturating_add(if nodata.is_some() { n } else { 0 })
         .saturating_add(retained);
     fallible::check_usable(bytes.checked_add(scratch), || format!("{what} of {:?} pixels is too large to allocate", window.out_size))
@@ -1941,8 +1941,11 @@ fn resample(
             let what = "a resampled read";
             let output = fallible::len(&[bands, bw, bh, t.size_bytes()], what)?;
             let strip = fallible::len(&[bw, rows.len(), KERNEL_RESULT_BYTES + bands * t.size_bytes()], what)?;
-            let source =
-                fallible::len(&[w, end - y, bands, sample_bytes + 1], what)?.saturating_add(resampled.scratch_bytes(&rows, sample_bytes));
+            let source = fallible::len(&[w, end - y, bands, sample_bytes + 1], what)?.saturating_add(resampled.scratch_bytes(
+                &rows,
+                sample_bytes,
+                bands,
+            ));
             fallible::check_usable(output.checked_add(strip).and_then(|b| b.checked_add(source)), || {
                 format!("{what} of {bw} x {bh} pixels in {bands} band(s) is too large to allocate")
             })
