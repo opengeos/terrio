@@ -1344,6 +1344,10 @@ trait AvgSrc: Copy + Send + Sync + PartialEq {
     const INT: bool;
     const SINGLE: bool;
     fn d(self) -> f64;
+    /// The value of an integer type, small enough for four to be summed.
+    fn int(self) -> i32 {
+        self.d() as i32
+    }
     /// `static_cast<T>` of a `double`.
     fn cast(v: f64) -> Self;
 }
@@ -1353,6 +1357,9 @@ impl AvgSrc for u8 {
     const SINGLE: bool = true;
     fn d(self) -> f64 {
         self as f64
+    }
+    fn int(self) -> i32 {
+        self.into()
     }
     fn cast(v: f64) -> Self {
         v as u8
@@ -1364,6 +1371,9 @@ impl AvgSrc for u16 {
     const SINGLE: bool = true;
     fn d(self) -> f64 {
         self as f64
+    }
+    fn int(self) -> i32 {
+        self.into()
     }
     fn cast(v: f64) -> Self {
         v as u16
@@ -1576,17 +1586,20 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
             let base = (s0 - a.cy0) as usize * xn + xs[0].0;
             let n = 2 * row.len();
             let (upper, lower) = (&chunk[base..base + n], &chunk[base + xn..base + xn + n]);
+            if T::INT && !rms {
+                // Summed as integers, which the compiler does several at once.
+                for ((o, u), l) in row.iter_mut().zip(upper.as_chunks::<2>().0).zip(lower.as_chunks::<2>().0) {
+                    let sum = u[0].int() + u[1].int() + l[0].int() + l[1].int();
+                    *o = f64::from((sum + 2) / 4);
+                }
+                return;
+            }
             let px = |i: usize| -> [T; 4] { [upper[2 * i], upper[2 * i + 1], lower[2 * i], lower[2 * i + 1]] };
             for (i, o) in row.iter_mut().enumerate() {
                 let v = px(i);
                 *o = if T::INT {
-                    if rms {
-                        let s = sq(v[0].d()) + sq(v[1].d()) + sq(v[2].d()) + sq(v[3].d());
-                        if std::mem::size_of::<T>() == 1 { integer_rms4_u8(s as i64) } else { integer_rms4_u16(s) }
-                    } else {
-                        let s = v[0].d() + v[1].d() + v[2].d() + v[3].d();
-                        ((s as u64 + 2) / 4) as f64
-                    }
+                    let s = sq(v[0].d()) + sq(v[1].d()) + sq(v[2].d()) + sq(v[3].d());
+                    if std::mem::size_of::<T>() == 1 { integer_rms4_u8(s as i64) } else { integer_rms4_u16(s) }
                 } else if T::SINGLE {
                     let f = v.map(|x| x.d() as f32);
                     if rms {
@@ -2840,6 +2853,37 @@ mod tests {
             BlockMask::Masked => Some(vec![0; values.len()]),
             BlockMask::Mixed(weights) => Some(weights),
         }
+    }
+
+    /// Integers averaged by a factor of 2 are the sum of four plus 2, divided by 4, up to the type's
+    /// largest value: written as they are or in another type.
+    #[test]
+    fn integers_averaged_by_two_round_half_up() {
+        const W: usize = 74;
+        fn check<T: Sample>(values: Vec<T>) {
+            let read = crate::ops::rasterio::ResampledWindow {
+                resampling: "average".into(),
+                raster: (W, 2),
+                window: (0, 0, W as i64, 2),
+                fwindow: (0.0, 0.0, W as f64, 2.0),
+                buf: (W / 2, 1),
+                block_width: W,
+                dataset: false,
+            };
+            let expected: Vec<f64> = (0..W / 2)
+                .map(|i| [2 * i, 2 * i + 1, W + 2 * i, W + 2 * i + 1].iter().map(|&k| values[k].to_f64() as u64).sum::<u64>())
+                .map(|sum| ((sum + 2) / 4) as f64)
+                .collect();
+            let (values, region) = (T::raster(values), (0, 0, W, 2));
+            assert_eq!(read.resample(&values, region, 1, vec![None], None).unwrap().to_f64_vec(), expected);
+            let mut out = RasterData::new_filled(DataType::F32, W / 2, 0.0);
+            let inputs = BandResampling { nodata: None, integer_nodata: None, palette: &[] };
+            read.read().unwrap().read_rows_into(&values, region, 0..1, &[Mask::All], inputs, 0..1, &mut out, (0, W / 2), None).unwrap();
+            assert_eq!((out.data_type(), out.to_f64_vec()), (DataType::F32, expected));
+        }
+        // The largest values first, then sums of every remainder.
+        check((0..2 * W).map(|k| if k % W < 4 { u8::MAX } else { (k * k % 251) as u8 }).collect());
+        check((0..2 * W).map(|k| if k % W < 4 { u16::MAX } else { (k * k * 977 % 65_521) as u16 }).collect());
     }
 
     /// Each block finds its own nodata pixels and weights: none when it is all valid, whatever the

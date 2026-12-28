@@ -38,7 +38,7 @@ impl ResampledWindow {
     /// ([`crate::ops::warp::KernelVersion::configured`]): GDAL 3.13's convolution kernels leave
     /// out the NaN pixels of a floating-point window with a nodata mask, where GDAL 3.12's make
     /// their result NaN.
-    fn read(&self) -> Result<ResampledRead> {
+    pub(crate) fn read(&self) -> Result<ResampledRead> {
         let method = Method::parse(&self.resampling)
             .filter(|m| *m != Method::Nearest)
             .ok_or_else(|| Error::Unsupported(format!("'{}' resampling is not supported here", self.resampling)))?;
