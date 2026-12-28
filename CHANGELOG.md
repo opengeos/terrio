@@ -371,9 +371,8 @@
   Masked pixels no longer pass for valid ones in `warp`, `clip_raster`, `fill_nodata`,
   `interpolate_na` or a written GeoTIFF or COG, and read as `NA` in R. In Python, `clip_raster` of a
   masked source also returns a `Raster` with its mask, instead of requiring `dst`. On every surface,
-  `fill_nodata` (which R does not have) and `interpolate_na` with `nearest` keep the band's color
-  table, categories and metadata items, and `fill_nodata` its description, unit, scale and offset
-  too (#2218).
+  `fill_nodata` and `interpolate_na` with `nearest` keep the band's color table, categories and
+  metadata items, and `fill_nodata` its description, unit, scale and offset too (#2218).
 - A shapefile written from a layer in a WKT 2 CRS without an EPSG code gets a `.prj` that GDAL
   reads: WKT 1, with the CRS's name, as terrio already writes for rasters. Surfer, PCRaster, GRASS
   ASCII and Arc/Info grids with such a CRS in their `.prj` no longer take the EPSG code of one of
