@@ -17,8 +17,29 @@ use std::collections::HashMap;
 
 type EntryIndex = HashMap<(String, bool), usize>;
 
+/// The offsets in `text` where the bucket or container of a `/vsi` object store name starts, in
+/// order: after `/vsis3/`, `/vsigs/`, `/vsiaz/`, `/vsiadls/`, `/vsioss/` or `/vsiswift/`, or their
+/// `_streaming` forms.
+fn vsi_store_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
+    const STORES: [&str; 6] = ["s3", "gs", "az", "adls", "oss", "swift"];
+    text.match_indices("/vsi").filter_map(|(start, prefix)| {
+        let name = start + prefix.len();
+        let store = STORES.iter().find(|s| text[name..].starts_with(**s))?;
+        let rest = &text[name + store.len()..];
+        let rest = rest.strip_prefix("_streaming").unwrap_or(rest);
+        rest.starts_with('/').then_some(text.len() - rest.len() + 1)
+    })
+}
+
+/// Whether the first component of `path`, what follows `gs://` or `az://`, can name a bucket, a
+/// container or an account: none holds `:` or `@`, so one that does holds a `user:password@`, which
+/// must not be sent to the store in the path of a request.
+pub(crate) fn names_a_store(path: &str) -> bool {
+    !path.split(['/', '?', '#']).next().unwrap_or_default().contains([':', '@'])
+}
+
 /// Removes credentials from diagnostics and public names: userinfo in every URL authority
-/// and all URL query strings and fragments, plus credential-bearing query strings in
+/// and before the bucket or container of every `/vsi` object store name, and all URL query strings and fragments, plus credential-bearing query strings in
 /// schemeless locations such as `/vsiaz/…?sig=`. Raw whitespace in malformed userinfo is retained
 /// through the `@` for conservative redaction, avoiding password fragments. An unencoded
 /// `/`, `?` or `#` ends the authority; percent-encode those characters in passwords. An `@`
@@ -34,8 +55,9 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
     let mut copied = 0;
     // Diagnostics can contain several URLs (for example, a redirect's source and target).
     // Work from the original offsets so stripping one authority cannot hide a later one.
-    for (scheme, _) in url.match_indices("://") {
-        let authority = scheme + 3;
+    let mut authorities: Vec<usize> = url.match_indices("://").map(|(scheme, _)| scheme + 3).chain(vsi_store_offsets(url)).collect();
+    authorities.sort_unstable();
+    for authority in authorities {
         if authority < copied {
             continue;
         }
@@ -710,6 +732,9 @@ impl RemoteLister {
             // `Api::for_url` gives the same key back.
             format!("https://{bucket}.s3.amazonaws.com/{}", uri_encode(key, false))
         } else if let Some(rest) = url.strip_prefix("gs://").or_else(|| url.strip_prefix("/vsigs/")) {
+            if !names_a_store(rest) {
+                return Err(Error::InvalidArgument("invalid Google Cloud Storage bucket name in remote listing URL".into()));
+            }
             format!("https://storage.googleapis.com/{}", rest.replace('?', "%3F"))
         } else if let Some(rest) = url.strip_prefix("az://").or_else(|| url.strip_prefix("/vsiaz/")) {
             let (account, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -877,6 +902,26 @@ mod tests {
         // An `@` after the authority is part of the path, not user information.
         assert_eq!(super::redact_url("https://example.com/a@b.tif"), "https://example.com/a@b.tif");
         assert_eq!(super::redact_url("/vsizip/local@archive.zip/x.tif"), "/vsizip/local@archive.zip/x.tif");
+        // What stands before the bucket or container of a `/vsi` name is, as in its URL form.
+        for store in ["s3", "gs", "az", "adls", "oss", "swift", "s3_streaming", "gs_streaming", "az_streaming"] {
+            for (name, shown) in [
+                (format!("/vsi{store}/user:FAKE@bucket/a@b.tif"), format!("/vsi{store}/bucket/a@b.tif")),
+                (format!("/vsi{store}/user:FAKE@bucket"), format!("/vsi{store}/bucket")),
+                (format!("/vsi{store}/user:FAKE@bucket/a.tif?sig=FAKE"), format!("/vsi{store}/bucket/a.tif?<redacted>")),
+                (format!("/vsizip//vsi{store}/user:FAKE@bucket/a.zip/a.tif"), format!("/vsizip//vsi{store}/bucket/a.zip/a.tif")),
+                (format!("/vsizip/vsi{store}/user:FAKE@bucket/a.zip/a.tif"), format!("/vsizip/vsi{store}/bucket/a.zip/a.tif")),
+                (
+                    format!("https://u:FAKE@a.example/x to /vsi{store}/user:FAKE@bucket/a.tif, then ftp://u:FAKE@b.example/y"),
+                    format!("https://a.example/x to /vsi{store}/bucket/a.tif, then ftp://b.example/y"),
+                ),
+                (format!("/vsi{store}/bucket/a@b.tif"), format!("/vsi{store}/bucket/a@b.tif")),
+            ] {
+                assert_eq!(super::redact_url(&name), shown, "{name}");
+            }
+        }
+        for name in ["/vsimem/a@b/x.tif", "/vsis3x/a@b/x.tif", "/vsicurl/a@b/x.tif"] {
+            assert_eq!(super::redact_url(name), name);
+        }
         assert!(super::redact_url("https://example.com/f.tif?password=hunter2").ends_with("?<redacted>"));
         assert!(super::redact_url("https://example.com/f.tif?%6Bey=AIza123").ends_with("?<redacted>"));
         for key in ["code", "auth", "jwt", "secret", "client_secret", "session", "X-Amz-Signature", "X-Goog-Signature"] {
@@ -979,6 +1024,16 @@ mod tests {
             let lister = super::RemoteLister::new(url, false, None).unwrap();
             let request = lister.api.request_url(None, false).unwrap();
             assert!(request.contains("prefix=a%3Fb%2F"), "{url}: {request}");
+        }
+    }
+
+    #[test]
+    fn a_user_name_before_a_bucket_is_not_listed() {
+        for url in ["s3", "gs", "az"].iter().flat_map(|s| [format!("{s}://user:FAKE@bucket/dir"), format!("/vsi{s}/user:FAKE@bucket/dir")])
+        {
+            let Err(error) = super::RemoteLister::new(&url, false, None) else { panic!("{url} is listed") };
+            let error = error.to_string();
+            assert!(error.contains("invalid") && !error.contains("FAKE"), "{url}: {error}");
         }
     }
 

@@ -55,6 +55,9 @@ SECRET = "PRIVATE-DIAGNOSTIC-TEST-SECRET"
             "/vsisubfile/0_100,/vsiaz/c/b.grib2?<redacted>",
         ),
         (f"/data/a?next=https://host/x&sig={SECRET}", "/data/a?<redacted>"),
+        (f"/vsis3/user:{SECRET}@bucket/a@b.tif", "/vsis3/bucket/a@b.tif"),
+        (f"/vsizip//vsigs/user:{SECRET}@b/a.zip", "/vsizip//vsigs/b/a.zip"),
+        ("/vsiaz/container/a@b.tif", "/vsiaz/container/a@b.tif"),
     ],
 )
 def test_schemeless_credential_parameters_and_literal_paths(location, expected):
@@ -217,6 +220,9 @@ def test_decoder_errors_of_remote_files_redact_credentials(diagnostic_server, na
         f"https://example.com/out.tif?sig={SECRET}",
         f"https://user:{SECRET}@example.com/out.tif",
         f"s3://bucket/out.tif?X-Amz-Signature={SECRET}",
+        f"/vsis3/user:{SECRET}@bucket/out.tif",
+        f"/vsiaz/user:{SECRET}@container/out.tif",
+        f"/vsigs/user:{SECRET}@bucket/out.tif",
     ],
 )
 @pytest.mark.parametrize("driver", [None, "GTiff"], ids=["extension", "driver"])
@@ -239,6 +245,34 @@ def test_write_errors_redact_output_credentials(name, driver):
             dataset.write(np.zeros((1, 1, 1), dtype="uint8"))
     assert ".tif" in str(caught.value)
     assert SECRET.lower() not in "".join(traceback.format_exception(caught.value)).lower()
+
+
+@pytest.mark.parametrize("prefix", ["/vsis3/", "s3://", "/vsiaz/", "az://", "/vsigs/", "gs://"])
+@pytest.mark.parametrize(
+    "op",
+    [
+        terrio.open_raster,
+        terrio.info,
+        terrio.open_vector,
+        terrio.open_multidim,
+        rio.open,
+        pg.read_info,
+    ],
+    ids=["open_raster", "info", "open_vector", "open_multidim", "rio", "pyogrio"],
+)
+def test_a_user_name_before_a_bucket_is_neither_named_nor_sent(prefix, op):
+    """Refuse a `user:password@` before a bucket or container without a request.
+
+    Args:
+        prefix: The prefix of an object store's names.
+        op: API reading the location.
+    """
+    before = terrio.network_stats()
+    with pytest.raises(Exception) as caught:
+        op(f"{prefix}user:{SECRET}@bucket/dem.tif")
+    assert "bucket/dem.tif" in str(caught.value)
+    assert SECRET not in "".join(traceback.format_exception(caught.value))
+    assert terrio.network_stats() == before
 
 
 @pytest.mark.parametrize(

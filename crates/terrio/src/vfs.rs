@@ -99,6 +99,21 @@ pub(crate) fn valid_azure_account(account: &str) -> bool {
     (3..=24).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// Why a `gs://` or `az://` name (or its `/vsigs/` or `/vsiaz/` form) names no object: a
+/// `user:password@` before its bucket, container or account.
+pub(crate) fn invalid_store_location(name: &str) -> Option<String> {
+    let (path, store, part) = if let Some(path) = name.strip_prefix("gs://").or_else(|| name.strip_prefix("/vsigs/")) {
+        (path, "Google Cloud Storage", "bucket")
+    } else {
+        (name.strip_prefix("az://").or_else(|| name.strip_prefix("/vsiaz/"))?, "Azure", "container or account")
+    };
+    if crate::vsi::listing::names_a_store(path) {
+        return None;
+    }
+    let name = crate::vsi::redact_diagnostic_location(name);
+    Some(format!("'{name}' is not a valid {store} location: it holds a `:` or `@` in or before the name of its {part}"))
+}
+
 /// Why a name that looks like an Azure location is not one, for names [`Location::parse`] leaves
 /// local because they would otherwise reach a host other than an Azure Blob Storage endpoint.
 fn invalid_azure_location(name: &str) -> Option<String> {
@@ -249,7 +264,9 @@ fn invalid_subfile_location(name: &str) -> Option<String> {
 /// virtual path left as `Location::Local` by [`Location::parse`].
 pub(crate) fn check_local_not_invalid_vsi(path: &Path) -> Result<()> {
     let name = path.to_string_lossy();
-    if let Some(reason) = invalid_azure_location(&name).or_else(|| invalid_subfile_location(&name)) {
+    if let Some(reason) =
+        invalid_store_location(&name).or_else(|| invalid_azure_location(&name)).or_else(|| invalid_subfile_location(&name))
+    {
         return Err(Error::InvalidArgument(reason));
     }
     Ok(())
@@ -497,6 +514,8 @@ impl Location {
                 return Location::Local(PathBuf::from(input));
             }
             Location::S3 { bucket: bucket.to_string(), key: key.to_string() }
+        } else if invalid_store_location(input).is_some() {
+            Location::Local(PathBuf::from(input))
         } else if let Some(rest) = input.strip_prefix("gs://") {
             Location::Url(format!("https://storage.googleapis.com/{rest}"))
         } else if let Some(rest) = input.strip_prefix("az://") {
@@ -2625,6 +2644,10 @@ mod tests {
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?sig=FAKE",
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?<redacted>",
             ),
+            ("/vsis3/user:FAKE@bucket/a.tif", "/vsis3/bucket/a.tif"),
+            ("/vsiaz_streaming/user:FAKE@container/a.tif", "/vsiaz_streaming/container/a.tif"),
+            ("NETCDF:\"/vsigs/user:FAKE@bucket/a.nc\":var", "NETCDF:\"/vsigs/bucket/a.nc\":var"),
+            ("data/vsis3/a@b/c.tif", "data/vsis3/a@b/c.tif"),
             ("/vsi?token=literal.tif", "/vsi?token=literal.tif"),
             ("/vsi/cut?token=literal.tif", "/vsi/cut?token=literal.tif"),
             ("/vsi-data/cut?token=literal.tif", "/vsi-data/cut?token=literal.tif"),

@@ -1200,6 +1200,8 @@ mod tests {
         let s3_userinfo_tif = "s3://user:FAKE-TOKEN@bucket/dir/out.tif";
         let az_userinfo_zarr = "az://user:FAKE-TOKEN@account/container/out.zarr";
         let s3_userinfo_zip = "s3://user:FAKE-TOKEN@bucket/dir/parts.zip";
+        let vsi_userinfo = ["s3", "gs", "az", "s3_streaming"]
+            .map(|s| (format!("/vsi{s}/user:FAKE-TOKEN@bucket/out.tif"), format!("/vsi{s}/bucket/out.tif")));
         let vsis3_streaming_tif = "/vsis3_streaming/bucket/dir/out.tif?X-Amz-Signature=FAKE-TOKEN";
         let subdataset_https_nc = "NETCDF:\"https://user:FAKE-TOKEN@example.com/x.nc\":var";
         let upper_https_zarr = "HTTPS://user:FAKE-TOKEN@example.com/dir/out.zarr";
@@ -1290,7 +1292,10 @@ mod tests {
             ("Dataset::write(subdataset https)", "NETCDF:\"https://example.com/x.nc\":var", cube.write(subdataset_https_nc).err()),
             ("Dataset::write(uppercase HTTPS)", "HTTPS://example.com/dir/out.zarr", cube.write(upper_https_zarr).err()),
         ];
-        for (writer, shown, error) in errors {
+        let vsi_errors = vsi_userinfo
+            .iter()
+            .map(|(name, shown)| (name.as_str(), shown.as_str(), crate::write_raster(&raster, name, &Default::default()).err()));
+        for (writer, shown, error) in errors.into_iter().chain(vsi_errors) {
             let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
             assert!(matches!(error, crate::Error::Unsupported(_)), "{writer}: {error}");
             assert_eq!(error.to_string(), format!("cannot write to '{shown}': only local outputs are supported"), "{writer}");

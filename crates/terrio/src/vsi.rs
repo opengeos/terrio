@@ -345,6 +345,10 @@ impl Node {
                 return Err(Error::InvalidArgument(format!("'{shown}': invalid S3 bucket name")));
             }
         }
+        // Not a local path: a copy would write to a directory of that name.
+        if let Some(reason) = crate::vfs::invalid_store_location(input) {
+            return Err(Error::InvalidArgument(reason));
+        }
         Ok(match crate::vfs::Location::parse_unarchived(input) {
             // Trimming only classifies the input; a local path keeps its exact bytes.
             crate::vfs::Location::Local(_) => Node::Local(Path::new(original).components().collect()),

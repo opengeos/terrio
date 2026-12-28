@@ -293,6 +293,10 @@ cloud files in a directory that does not exist: each error names the output with
 query and fragment, and a local name, `?` included, as given.
 `test_write_errors_redact_output_credentials` writes through `terrio.rio.open` to remote outputs,
 with and without a driver, and checks the whole exception chain.
+`cargo test -p terrio --lib a_user_name_before` and
+`test_a_user_name_before_a_bucket_is_neither_named_nor_sent` read, list and copy to names with a
+`user:password@` before a bucket or container (`/vsis3/`, `/vsiaz/`, `/vsigs/` and their URL forms):
+each is refused without a request, and its error leaves that part out.
 `cargo test -p terrio --lib refused_locations_are_named` opens EPT datasets in a remote archive and
 in a byte range of a URL, which the EPT reader refuses, and checks that the refusal names them so.
 `cargo test -p terrio --lib locations_without` opens missing names that terrio reads as local

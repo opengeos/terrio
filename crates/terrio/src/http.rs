@@ -11438,6 +11438,34 @@ pub(crate) mod tests {
         assert!(errors.iter().all(|e| e.contains("not a valid Azure location") || e.contains("not a dataset name")), "{errors:?}");
     }
 
+    /// A `user:password@` before a container or bucket is neither sent to the store, in the path of a
+    /// request, nor named in the error, for reads, listings and copies.
+    #[test]
+    fn a_user_name_before_a_container_is_not_requested() {
+        let (base, seen) = serve_recording(test_data(), None);
+        crate::config::push_scope(scope(&[
+            ("AZURE_STORAGE_ACCOUNT", "account"),
+            ("AZURE_STORAGE_SAS_TOKEN", "sig=FAKE"),
+            ("CPL_AZURE_ENDPOINT", &base),
+        ]));
+        let mut errors = Vec::new();
+        for name in ["az://user:FAKE@c/a.tif", "/vsiaz/user:FAKE@c/a.tif", "gs://user:FAKE@b/a.tif", "/vsigs/user:FAKE@b/a.tif"] {
+            for name in [name.to_string(), format!("/vsizip/{{{name}.zip}}/a.tif"), format!("/vsisubfile/0_10,{name}")] {
+                assert!(crate::vfs::Location::parse(&name).is_local_backed(), "{name}");
+                errors.push((name.clone(), crate::LazyRaster::open(&name).map(|_| ()).unwrap_err()));
+            }
+            errors.push((name.into(), crate::vsi::list(name, &Default::default()).map(|_| ()).unwrap_err()));
+            errors.push((name.into(), crate::vsi::copy("/vsimem/none.bin", name, &Default::default()).map(|_| ()).unwrap_err()));
+        }
+        crate::config::pop_scope();
+        for (name, error) in errors {
+            let error = error.to_string();
+            assert!(!error.contains("FAKE"), "{name}: {error}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        assert!(!std::path::Path::new("gs:").exists() && !std::path::Path::new("az:").exists());
+    }
+
     /// The token goes to the configured endpoint, and a marked URL elsewhere is not requested.
     #[test]
     fn an_azure_token_reaches_only_the_configured_endpoint() {
