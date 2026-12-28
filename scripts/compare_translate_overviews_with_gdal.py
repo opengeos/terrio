@@ -13,6 +13,7 @@ compare_ops_with_gdal.py for the conformance report.
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -198,6 +199,7 @@ def retyped_cases(dem, landsat, tmp):
     types = {"Byte": gdal.GDT_Byte, "Int16": gdal.GDT_Int16, "UInt16": gdal.GDT_UInt16, "Int32": gdal.GDT_Int32,
              "Int64": gdal.GDT_Int64, "Float32": gdal.GDT_Float32, "Float64": gdal.GDT_Float64}
     sources = {}
+    plain = str(tmp / "retyped-Int64-plain.tif")
     for name in ["Byte", "UInt16", "Int16", "Int64", "Float32", "Float64"]:
         values = height
         if name in ("Byte", "UInt16", "Int64"):
@@ -215,6 +217,7 @@ def retyped_cases(dem, landsat, tmp):
             # GDAL 3.13.3 may not return from closing an Int64 GTiff with a nodata value whose
             # overviews were built inside it: opened read-only, they are written to an .ovr.
             ds = None
+            shutil.copy(path, plain)
             ds = gdal.Open(path)
         ds.BuildOverviews("AVERAGE", [2, 4])
         ds = None
@@ -229,7 +232,11 @@ def retyped_cases(dem, landsat, tmp):
                     ("full", ["-srcwin", "10.5", "8.25", "200.3", "170.7", "-outsize", "120", "100", "-ovr", "NONE"]),
                     ("upsampled", ["-srcwin", "80", "90", "60", "50", "-outsize", "128", "107"]),
                 ]:
-                    yield f"{RETYPED} {name} to {output} {resampling} {size}", path, ["-ot", output, "-r", resampling, *flags]
+                    file = path
+                    if name == "Int64" and size == "full":
+                        # GDAL 3.13.3 drops a 64-bit nodata value with -ovr NONE: read without overviews instead.
+                        file, flags = plain, flags[:-2]
+                    yield f"{RETYPED} {name} to {output} {resampling} {size}", file, ["-ot", output, "-r", resampling, *flags]
 
 
 def remote_cases(data, tmp, terrio):
