@@ -86,7 +86,8 @@ impl Error {
     }
 
     /// This error, naming `path` when it is an I/O error that `path` itself causes: a local file
-    /// that does not exist (an error of kind `NotFound`) or a directory (an I/O error of any kind),
+    /// that does not exist (an error of kind `NotFound`, or `InvalidFilename` for a name the system
+    /// does not allow, such as one holding a `:` on Windows) or a directory (an I/O error of any kind),
     /// which the operating system's messages ("No such file or directory (os error 2)", "Is a
     /// directory (os error 21)") do not name. Other errors are returned as they are: those of
     /// another file a dataset refers to (a VRT's source), those whose message names `path` already,
@@ -97,7 +98,9 @@ impl Error {
     pub(crate) fn naming_local_file(self, path: &str) -> Error {
         let Error::Io(e) = self else { return self };
         let caused_by_path = match crate::vfs::Location::parse(path) {
-            crate::vfs::Location::Local(file) if e.kind() == std::io::ErrorKind::NotFound => !file.exists(),
+            crate::vfs::Location::Local(file) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => {
+                !file.exists()
+            }
             crate::vfs::Location::Local(file) => file.is_dir(),
             _ => false,
         };
@@ -171,6 +174,18 @@ mod tests {
                 matches!(&error, Error::Io(e) if e.kind() == kind && e.to_string() == "the operating system's message"),
                 "{path}: {error:?}"
             );
+        }
+    }
+
+    /// A name the system does not allow, as Windows refuses one holding a `:`, is named as a missing
+    /// file is, without the `user:password@` of a name written as a location.
+    #[test]
+    fn a_name_the_system_does_not_allow_is_named_without_its_userinfo() {
+        for prefix in ["s3://", "/vsis3/"] {
+            let path = format!("{prefix}user:FAKE-TOKEN@bucket/dem.tif");
+            let error = Error::Io(std::io::Error::new(ErrorKind::InvalidFilename, "the name is incorrect")).naming_local_file(&path);
+            assert!(matches!(&error, Error::Io(e) if e.kind() == ErrorKind::InvalidFilename), "{error:?}");
+            assert_eq!(error.to_string(), format!("'{prefix}bucket/dem.tif': the name is incorrect"));
         }
     }
 
