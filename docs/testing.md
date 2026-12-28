@@ -2777,6 +2777,11 @@ writes are pinned with PROJ's coordinates of their WKT, which the generator chec
 the string
 (`cargo test -p terrio-crs --test proj_ellipsoid_shape`; regenerate with
 `scripts/gen_proj_ellipsoid_shape.py`, pyproj 3.8.0, no grids, `PROJ_NETWORK=OFF`).
+The grids a height needs at a point (`Transformer::best_operation_grids_3d_at`) are checked without
+any grid against those of the operation PROJ 9.9.1 uses with every grid present, for 508 points of
+EPSG CRSs (21 differ, listed in the test: `cargo test -p terrio-crs --test grid_uses_3d`; regenerate
+with `scripts/gen_grid_uses_3d.py`, `PROJ_NETWORK=ON`), and by registering the grids listed until
+none is missing and comparing the heights with PROJ's (`--test grid_uses_3d_registered`).
 The PROJ strings of the EPSG and ESRI registries (as `to_proj4` writes them, 9,873 CRSs) keep the
 ellipsoid axes of their WKT, within 1e-6 m, under that reading. 22 CRSs whose string terrio reads
 with other axes than its WKT's are pinned bit for bit to the axes terrio read before: Web Mercator
