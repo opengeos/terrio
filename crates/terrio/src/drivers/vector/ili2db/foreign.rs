@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Result, names, unsupported};
+use crate::Error;
 use crate::drivers::vector::ili::{Catalog, Class, ClassRef, Kind, Scope};
 
 /// A class that has the table of the class it extends.
@@ -88,8 +89,21 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
             let scope = Scope { model, topic: Some(topic) };
             for dep in topic.depends.iter().chain(&topic.extends) {
                 let Some((dm, dt)) = dep.rsplit_once('.') else { continue };
-                let Some(bm) = catalog.models.iter().position(|x| x.name == dm).filter(|bm| !mains.contains(bm)) else { continue };
-                let Some(base) = catalog.models[bm].topics.iter().find(|t| t.name == dt) else { continue };
+                if dm != model.name && !model.imports.iter().any(|i| i.model == dm) {
+                    return Err(Error::InvalidData(format!(
+                        "INTERLIS model: the topic {} refers to model {dm}, which {} does not import",
+                        topic.name, model.name
+                    )));
+                }
+                let Some(bm) = catalog.models.iter().position(|x| x.name == dm) else {
+                    return Err(Error::InvalidData(format!("INTERLIS model: the topic {dep} was not found")));
+                };
+                let Some(base) = catalog.models[bm].topics.iter().find(|t| t.name == dt) else {
+                    return Err(Error::InvalidData(format!("INTERLIS model: the topic {dep} was not found")));
+                };
+                if mains.contains(&bm) {
+                    continue;
+                }
                 out.used.entry((bm, dt.to_owned())).or_default().extend(base.classes.iter().map(|c| c.name.clone()));
                 out.whole.insert((bm, dt.to_owned()));
             }
@@ -109,6 +123,9 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                 }
                 let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
                 if !mains.contains(&bm) {
+                    if entry_topic.extends.is_some() {
+                        return Err(unsupported(format_args!("topic inheritance (topic {})", entry_topic.name)));
+                    }
                     check_known(catalog, found, "a base class of an imported model")?;
                 }
                 let bt = (bm, base_topic.name.clone());
@@ -186,6 +203,9 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                     }
                     let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
                     if !mains.contains(&bm) {
+                        if entry_topic.extends.is_some() {
+                            return Err(unsupported(format_args!("topic inheritance (topic {})", entry_topic.name)));
+                        }
                         check_known(catalog, found, "a class of an imported model referenced by a role")?;
                     }
                     out.used.entry((bm, base_topic.name.clone())).or_default().insert(class.name.clone());

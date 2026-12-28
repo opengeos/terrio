@@ -5,7 +5,7 @@
 //! column, and an attribute that has it as its type (alone, or in a `BAG` or a `LIST`) is no column of the class: the table of
 //! the structure gets a column that refers to the table of the class. The cardinality changes nothing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::associations::Key;
 use super::inheritance::Plan;
@@ -71,13 +71,24 @@ pub(super) fn foreign(catalog: &Catalog, at: Scope<'_>, attribute: &Attribute) -
 /// through each other: (model, place among its classes), in the order of the catalog.
 /// Refuses a structure of an imported model that uses a structure of a third model, and a structure of a main model used by
 /// another main model, regardless of file or header order.
-pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSet<(usize, usize)>> {
+pub(super) fn used_foreign(
+    catalog: &Catalog,
+    mains: &[usize],
+    foreign_used: &BTreeMap<(usize, String), BTreeSet<String>>,
+) -> Result<BTreeSet<(usize, usize)>> {
     let mut used = BTreeSet::new();
     let mut work: Vec<(usize, Option<&Topic>, &Class)> = Vec::new();
     for &m in mains {
         let model = &catalog.models[m];
         work.extend(model.classes.iter().map(|c| (m, None, c)));
         work.extend(model.topics.iter().flat_map(|t| t.classes.iter().map(move |c| (m, Some(t), c))));
+    }
+    for (&(m, ref topic_name), class_names) in foreign_used {
+        if mains.contains(&m) {
+            continue;
+        }
+        let Some(topic) = catalog.models[m].topics.iter().find(|t| t.name == *topic_name) else { continue };
+        work.extend(topic.classes.iter().filter(|c| class_names.contains(&c.name)).map(|c| (m, Some(topic), c)));
     }
     while let Some((m, topic, class)) = work.pop() {
         let at = Scope { model: &catalog.models[m], topic };
@@ -90,7 +101,9 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSe
             let Some(fm) = catalog.models.iter().position(|x| x.name == found.model.name) else { continue };
             if fm != m {
                 if !mains.contains(&m) {
-                    return Err(unsupported(if mains.contains(&fm) {
+                    return Err(unsupported(if topic.is_some() {
+                        "a class of an imported model that uses a structure of another model"
+                    } else if mains.contains(&fm) {
                         "a structure of an imported model that uses a structure of a main model"
                     } else {
                         "a structure of another model that uses a structure of a third"

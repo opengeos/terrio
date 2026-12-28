@@ -212,10 +212,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
     let mut deferred = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
-    // The structures of the imported models that the main ones use are written after them, as the last topic of their model.
-    let used_foreign = structures::used_foreign(&catalog, &mains)?;
-    let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
+    // The structures of the imported models that the main ones or selected imported classes use are written after them, as the last topic of their model.
     let foreign = foreign::find(&catalog, &mains, &listed)?;
+    let used_foreign = structures::used_foreign(&catalog, &mains, &foreign.used)?;
+    let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
     let rounds: Vec<(usize, bool)> = mains
         .iter()
         .map(|&at| (at, false))
@@ -262,7 +262,14 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             let used = &foreign.used;
             for topic in &with.topics {
                 let Some(names) = used.get(&(at, topic.name.clone())) else { continue };
-                if let Some(a) = topic.associations.iter().find(|a| {
+                if foreign.whole.contains(&(at, topic.name.clone())) {
+                    if let Some(a) = topic.associations.first() {
+                        return Err(unsupported(format_args!(
+                            "an association in an imported topic that another depends on or extends ({})",
+                            a.name
+                        )));
+                    }
+                } else if let Some(a) = topic.associations.iter().find(|a| {
                     a.roles.iter().flat_map(|r| &r.targets).any(|target| {
                         let local = [format!("{}.{}.", orig.name, topic.name), format!("{}.", topic.name)]
                             .iter()
@@ -310,8 +317,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         let mut roots: Vec<Vec<Option<String>>> = Vec::new();
         for (t, topic) in model.topics.iter().enumerate() {
             check_topic(topic)?;
-            let in_model = topic.extends.as_deref().and_then(|b| b.rsplit_once('.')).is_some_and(|(m, _)| m == model.name);
-            if !imported && (topic.is_abstract || in_model) {
+            let in_main = topic
+                .extends
+                .as_deref()
+                .and_then(|b| b.rsplit_once('.'))
+                .is_some_and(|(m, _)| mains.iter().any(|&x| catalog.models[x].name == m));
+            if (!imported && (topic.is_abstract || in_main)) || (imported && topic.extends.is_some()) {
                 return Err(unsupported(format_args!("topic inheritance (topic {})", topic.name)));
             }
             // Lookups use `orig` so two-part topic-qualified names (`LT.D`) still resolve in imported rounds.
@@ -471,6 +482,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             let whole = foreign.whole.contains(&(at, topic.name.clone()));
             for domain in topic.domains.iter().filter(|d| whole || used_domains.contains(qualified(Some(topic), d).as_str())) {
                 check_topic(topic)?;
+                if topic.extends.is_some() {
+                    return Err(unsupported(format_args!("topic inheritance (topic {})", topic.name)));
+                }
                 let name = names::table(&topic.name, &domain.name)?;
                 if let Some(table) = domain_table(&catalog, scope, domain, name, Some(&topic.name), &model.name)? {
                     enums.push(table);
@@ -2300,6 +2314,104 @@ mod tests {
                 assert!(names.iter().any(|n| n == table), "{topic}: {table} in {names:?}");
             }
         }
+
+        // Model-level structures used by classes in a depended-on or extended imported topic get their table and FK column.
+        let lib_struct = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = STRUCTURE S = x : TEXT*5; END S; \
+              TOPIC LT = CLASS One = s : BAG OF S; END One; END LT; END Lib."
+                .to_vec(),
+        );
+        for topic in ["TOPIC T = DEPENDS ON Lib.LT;", "TOPIC T EXTENDS Lib.LT ="] {
+            let ili = format!(
+                "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; {topic} CLASS C = c : TEXT*5; END C; END T; END M."
+            );
+            let bytes =
+                import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.into_bytes()), lib_struct.clone()]).unwrap().0;
+            let schema = Db::new(bytes).unwrap().schema().unwrap();
+            let sql = |name: &str| schema.iter().find(|r| r.1 == name).map(|r| r.4.clone());
+            let s_sql = sql("s").unwrap();
+            assert!(s_sql.contains("lt_one_s INTEGER NULL") && s_sql.contains("REFERENCES lt_one"), "{topic}: {s_sql}");
+            assert!(!sql("lt_one").unwrap().contains("s "), "{topic}: {}", sql("lt_one").unwrap());
+        }
+
+        // A class in a depended-on or extended imported topic using a structure of a third model is refused.
+        let third = (
+            "Third.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Third (en) AT \"u\" VERSION \"1\" = STRUCTURE S = x : TEXT*5; END S; END Third.".to_vec(),
+        );
+        let lib_third = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = IMPORTS Third; \
+              TOPIC LT = CLASS One = s : BAG OF Third.S; END One; END LT; END Lib."
+                .to_vec(),
+        );
+        let m_third = (
+            "M.ili".to_string(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T EXTENDS Lib.LT = \
+              CLASS C = c : TEXT*5; END C; END T; END M."
+                .to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_third, lib_third, third]).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+
+        // A depended-on or extended topic from an unimported model, or with a missing topic name, is refused.
+        for ili in [
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = DEPENDS ON Lib.LT; CLASS C = c : TEXT*5; END C; END T; END M.",
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T EXTENDS Lib.LT = CLASS C = c : TEXT*5; END C; END T; END M.",
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T EXTENDS Lib.Missing = CLASS C = c : TEXT*5; END C; END T; END M.",
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = DEPENDS ON Lib.Missing; CLASS C = c : TEXT*5; END C; END T; END M.",
+        ] {
+            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.as_bytes().to_vec()), lib.clone()])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("does not import") || e.contains("was not found"), "{ili}: {e}");
+        }
+
+        // Extending a topic of another main model in the same transfer is refused.
+        let xtf_two = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/><MODEL NAME="B" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        let m_ext_b = (
+            "M.ili".to_string(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS B; TOPIC T EXTENDS B.U = CLASS C = c : TEXT*5; END C; END T; END M.".to_vec(),
+        );
+        let b_main = (
+            "B.ili".to_string(),
+            b"INTERLIS 2.3; MODEL B (en) AT \"u\" VERSION \"1\" = TOPIC U = CLASS D = d : TEXT*5; END D; END U; END B.".to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf_two.as_bytes(), None, &[m_ext_b, b_main]).unwrap_err().to_string();
+        assert!(e.contains("topic inheritance"), "{e}");
+
+        // A depended-on or extended imported topic with a cross-topic association is refused instead of silently dropped.
+        let lib_assoc = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = \
+              TOPIC Other = CLASS X = x : TEXT*5; END X; CLASS Y = y : TEXT*5; END Y; END Other; \
+              TOPIC LT = DEPENDS ON Other; CLASS One = a : TEXT*5; END One; \
+              ASSOCIATION R = x (EXTERNAL) -- {0..*} Other.X; y (EXTERNAL) -- {0..*} Other.Y; END R; END LT; END Lib."
+                .to_vec(),
+        );
+        let m_assoc = (
+            "M.ili".to_string(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = DEPENDS ON Lib.LT; CLASS C = c : TEXT*5; END C; END T; END M.".to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_assoc, lib_assoc]).unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("association"), "{e}");
+
+        // Transitive topic inheritance in an imported model is refused instead of omitting the root topic.
+        let root = (
+            "Root.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Root (en) AT \"u\" VERSION \"1\" = TOPIC BT = CLASS R = r : TEXT*5; END R; END BT; END Root.".to_vec(),
+        );
+        let lib_chain = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = IMPORTS Root; TOPIC LT EXTENDS Root.BT = CLASS One = a : TEXT*5; END One; END LT; END Lib.".to_vec(),
+        );
+        let m_chain = (
+            "M.ili".to_string(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T EXTENDS Lib.LT = CLASS C = c : TEXT*5; END C; END T; END M.".to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_chain, lib_chain, root]).unwrap_err().to_string();
+        assert!(e.contains("topic inheritance"), "{e}");
     }
 
     #[test]
