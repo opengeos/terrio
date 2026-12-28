@@ -146,6 +146,11 @@ pub fn run(a: Args) -> terrio::Result<()> {
     }
     let rpc_options = RpcOptions::from_options(&to)?;
     let has_dem = rpc_options.dem.is_some();
+    let is_vrt = a.out.format.as_deref().is_some_and(|f| RasterDriver::from_name(f) == Some(RasterDriver::VRT))
+        || (a.out.format.is_none() && terrio::__private::is_vrt_path_before_query(output));
+    if is_vrt {
+        terrio::__private::ensure_local_output(output)?;
+    }
     let mut o = WarpOptions {
         kernel_version: terrio::ops::warp::KernelVersion::parse_or_configured(a.kernel_version.as_deref())?,
         transform_options: terrio::crs::TransformOptions::from_options(&to)?,

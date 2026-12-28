@@ -313,7 +313,7 @@ impl PansharpenVrt {
     /// Write the description; no source pixels or expanded output are materialized. An output that
     /// is not a local file is refused first.
     pub fn write(&self, path: &str) -> Result<()> {
-        crate::dataset::ensure_writable_location(path)?;
+        crate::dataset::ensure_local_output(path)?;
         let inputs = std::iter::once(&self.pan)
             .chain(&self.spectral)
             .map(|s| crate::ops::vrt::resolve_reference(path, &s.name, s.relative))

@@ -127,6 +127,7 @@ def copy(
     from terrio.rio import open as rio_open
     from terrio.rio.io import DatasetReader, _canonical_writer_driver, driver_from_extension
 
+    explicit_driver = driver is not None
     dst_path = _fspath(dst)
     if driver is None:
         try:
@@ -140,11 +141,19 @@ def copy(
             driver = _canonical_writer_driver(driver)
         except Exception as err:
             raise DriverRegistrationError(f"Unrecognized driver: {driver}") from err
+    check_vrt_dst = driver == "VRT" or (
+        not explicit_driver and dst_path.split("?", 1)[0].split("#", 1)[0].lower().endswith(".vrt")
+    )
     if isinstance(src, DatasetReader):
         if _same(src.name, dst_path):
             raise RasterioIOError(
                 f"{_redact(src.name)} and {_redact(dst_path)} identify the same dataset."
             )
+        if check_vrt_dst:
+            try:
+                _terrio._ensure_local_output(dst_path)
+            except Exception as err:
+                raise RasterioIOError(f"Write failed: {err}") from err
         if driver == "VRT":
             _copy_to_vrt(src, dst_path)
         else:
@@ -155,6 +164,11 @@ def copy(
         raise RasterioIOError(
             f"{_redact(src_path)} and {_redact(dst_path)} identify the same dataset."
         )
+    if check_vrt_dst:
+        try:
+            _terrio._ensure_local_output(dst_path)
+        except Exception as err:
+            raise RasterioIOError(f"Write failed: {err}") from err
     with rio_open(src_path) as ds:
         if driver == "VRT":
             _copy_to_vrt(ds, dst_path)

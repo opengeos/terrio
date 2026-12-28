@@ -209,8 +209,8 @@ fn dem(
     if vrt_out && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(out_path) = dst.filter(|_| vrt_out) {
-        terrio::__private::ensure_writable_location(out_path).py()?;
+    if let Some(out_path) = dst.filter(|path| vrt_out || (format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
+        terrio::__private::ensure_local_output(out_path).py()?;
     }
     // A path to a path: read and written a strip of rows at a time.
     if let (Some(src_path), Some(out_path), false) = (path.as_deref(), dst, vrt_out) {
@@ -767,6 +767,9 @@ fn pansharpen(
         || (format.is_none() && dst.is_some_and(|v| std::path::Path::new(v).extension().is_some_and(|e| e.eq_ignore_ascii_case("vrt"))));
     if virtual_output && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
+    }
+    if let Some(out_path) = dst.filter(|path| virtual_output || (format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
+        terrio::__private::ensure_local_output(out_path).py()?;
     }
     let pan_path = crate::ops::raster_path(pan)?;
     let items = if spectral.extract::<std::path::PathBuf>().is_ok() || spectral.cast::<PyRaster>().is_ok() {

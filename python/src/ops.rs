@@ -1878,6 +1878,9 @@ fn warp(
     if virtual_output && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
+    if let Some(path) = dst.filter(|path| virtual_output || (format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
+        terrio::__private::ensure_local_output(path).py()?;
+    }
     if tap && tr.is_none() {
         return Err(invalid("tap needs tr"));
     }
@@ -2251,8 +2254,10 @@ fn mosaic(
     if options.is_some() && vrt_dst.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
+    if let Some(path) = vrt_dst.or_else(|| dst.filter(|path| format.is_none() && terrio::__private::is_vrt_path_before_query(path))) {
+        terrio::__private::ensure_local_output(path).py()?;
+    }
     if let Some(path) = vrt_dst {
-        terrio::__private::ensure_writable_location(path).py()?;
         // Only the headers of the sources are read, not their pixels.
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {

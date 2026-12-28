@@ -544,9 +544,18 @@ pub mod __private {
         crate::par::scoped_thread_limit()
     }
 
-    /// Refuses an output that is not a local file, for a binding that writes a VRT file itself.
-    pub fn ensure_writable_location(path: &str) -> crate::Result<()> {
-        crate::dataset::ensure_writable_location(path)
+    /// Refuses an output that is not a local file, for a binding or command that writes a VRT file
+    /// itself or checks a VRT destination before opening its sources.
+    pub fn ensure_local_output(path: &str) -> crate::Result<()> {
+        crate::dataset::ensure_local_output(path)
+    }
+
+    /// Whether `path` ends with `.vrt` before any `?` or `#` suffix, so an early local-output
+    /// check catches query- or fragment-suffixed remote `.vrt` names before reading sources without
+    /// changing routing for literal local filenames such as `out.vrt?x`.
+    pub fn is_vrt_path_before_query(path: &str) -> bool {
+        let base = path.split(['?', '#']).next().unwrap_or(path);
+        crate::formats::extension(base).as_deref() == Some("vrt")
     }
 }
 

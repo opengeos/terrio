@@ -84,10 +84,11 @@ def test_a_vrt_output_named_as_a_location_is_refused_before_anything_is_written(
         def log_message(self, *args):
             pass
 
-        def handle_one_request(self):
-            super().handle_one_request()
-            if self.raw_requestline:
+        def parse_request(self):
+            ok = super().parse_request()
+            if ok:
                 requests.append(self.requestline)
+            return ok
 
         def do_GET(self):
             self.send_response(404)
@@ -107,12 +108,13 @@ def test_a_vrt_output_named_as_a_location_is_refused_before_anything_is_written(
     port = server.server_port
     names = {
         f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.vrt": f"http://127.0.0.1:{port}/dir/out.vrt",
+        f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.vrt?sig=SECRET": f"http://127.0.0.1:{port}/dir/out.vrt?<redacted>",
         "s3://bucket/dir/out.vrt": "s3://bucket/dir/out.vrt",
     }
     for name in names:
         # Windows refuses `:` in a file name, so there the name reads as no local directory.
         if os.name != "nt":
-            (tmp_path / name.replace("://", ":/", 1)).parent.mkdir(parents=True)
+            (tmp_path / name.replace("://", ":/", 1)).parent.mkdir(parents=True, exist_ok=True)
     before = sorted(tmp_path.rglob("*"))
     try:
         with trio.Env(
@@ -129,11 +131,84 @@ def test_a_vrt_output_named_as_a_location_is_refused_before_anything_is_written(
                     write(name)
                 assert refusal in str(refused.value)
                 assert "FAKE-TOKEN" not in str(refused.value)
+                assert "SECRET" not in str(refused.value)
     finally:
         server.shutdown()
         server.server_close()
     assert sorted(tmp_path.rglob("*")) == before
     assert requests == []
+
+
+def test_vrt_remote_sources_and_cutlines_are_not_requested_when_destination_is_refused(
+    tmp_path, monkeypatch
+):
+    """Remote sources and cutlines receive no HTTP requests when a `.vrt` destination is refused,
+    and local `.zip` VRT outputs and literal `out.vrt?x` non-VRT paths keep their prior routing."""
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def parse_request(self):
+            ok = super().parse_request()
+            if ok:
+                requests.append(self.requestline)
+            return ok
+
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+    monkeypatch.chdir(tmp_path)
+    values = np.arange(64, dtype="uint8").reshape(8, 8)
+    place = {"transform": (0, 1, 0, 8, 0, -1), "crs": "EPSG:4326"}
+    terrio.Raster.from_array(values, **place).write("src.tif")
+    (tmp_path / "colors.txt").write_text("0 0 0 0\n63 255 255 255\n")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_port
+    remote_src = f"http://127.0.0.1:{port}/remote/src.tif"
+    remote_rgb = f"http://127.0.0.1:{port}/remote/rgb.tif"
+    remote_cutline = f"http://127.0.0.1:{port}/remote/cutline.geojson"
+    dst = f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.vrt?sig=SECRET"
+    expected = (
+        f"cannot write to 'http://127.0.0.1:{port}/dir/out.vrt?<redacted>': "
+        "only local outputs are supported"
+    )
+    calls = [
+        lambda: terrio.mosaic([remote_src], dst),
+        lambda: terrio.warp(remote_src, dst, cutline=remote_cutline),
+        lambda: terrio.pansharpen(remote_src, remote_rgb, dst),
+        lambda: terrio.dem(remote_src, "color-relief", dst, color_file="colors.txt"),
+        lambda: rio_shutil.copy(remote_src, dst, driver="VRT"),
+        lambda: rio_shutil.copy(remote_src, dst),
+    ]
+    try:
+        for call in calls:
+            with pytest.raises((terrio.UnsupportedError, RasterioIOError)) as refused:
+                call()
+            assert expected in str(refused.value)
+            assert "FAKE-TOKEN" not in str(refused.value)
+            assert "SECRET" not in str(refused.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert requests == []
+
+    # Bare local archive-named VRT outputs stay writable.
+    terrio.mosaic(["src.tif"], "out.zip", format="VRT")
+    assert "<VRTDataset" in (tmp_path / "out.zip").read_text()
+    if os.name != "nt":
+        # Literal local `out.vrt?x` with format omitted keeps its non-VRT routing
+        # (not routed as VRT and not refused as a remote location).
+        with pytest.raises(terrio.InvalidArgumentError, match="cannot tell the output format"):
+            terrio.mosaic(["src.tif"], "mosaic.vrt?x")
+        with pytest.raises(terrio.InvalidArgumentError, match="cannot tell the output format"):
+            terrio.dem("src.tif", "color-relief", "dem.vrt?x", color_file="colors.txt")
 
 
 def test_vrt_mixed_band_types_keep_fractional_precision(tmp_path):

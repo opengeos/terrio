@@ -1359,6 +1359,23 @@ mod tests {
         let local = dir.path().join("parts.zip");
         partition::partition_to_dir(&[layer], local.to_str().unwrap(), &parts, &geojson, Default::default()).unwrap();
         assert!(local.join(".terrio-partition").is_file());
+        // Bare local archive-named VRT outputs stay writable across the VRT writers.
+        let mosaic_zip = dir.path().join("mosaic.zip");
+        mosaic_vrt.write(mosaic_zip.to_str().unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&mosaic_zip).unwrap().contains("<VRTDataset"));
+        let pansharpen_zip = dir.path().join("pansharpen.zip");
+        pansharpen_vrt.write(pansharpen_zip.to_str().unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&pansharpen_zip).unwrap().contains("<VRTDataset"));
+        let warp_zip = dir.path().join("warp.zip");
+        let vrt_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::VRT), ..Default::default() };
+        warp::warp_to_path(&[tif.into()], &Default::default(), warp_zip.to_str().unwrap(), &vrt_opts).unwrap();
+        assert!(std::fs::read_to_string(&warp_zip).unwrap().contains("<VRTDataset"));
+        // Query-suffixed remote `.vrt` destinations are refused before reading a missing source.
+        let missing = dir.path().join("does-not-exist.tif").to_string_lossy().into_owned();
+        let query_vrt = "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET";
+        let err = warp::warp_to_path(&[missing], &Default::default(), query_vrt, &Default::default()).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "{err}");
+        assert_eq!(err.to_string(), "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported");
     }
 }
 

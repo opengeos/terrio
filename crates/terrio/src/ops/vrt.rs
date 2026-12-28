@@ -329,7 +329,7 @@ impl VrtDataset {
     /// Writes the VRT file. An output that is not a local file is refused first.
     #[cfg(fs)]
     pub fn write(&self, path: &str) -> Result<()> {
-        crate::dataset::ensure_writable_location(path)?;
+        crate::dataset::ensure_local_output(path)?;
         Ok(std::fs::write(path, self.to_xml())?)
     }
 
@@ -770,7 +770,7 @@ impl VrtCopySpec {
     /// An output that is not a local file is refused first.
     #[cfg(fs)]
     pub fn write(&self, dst_path: &str) -> Result<()> {
-        crate::dataset::ensure_writable_location(dst_path)?;
+        crate::dataset::ensure_local_output(dst_path)?;
         let vrt_dir = Path::new(dst_path).parent().filter(|p| !p.as_os_str().is_empty()).or(Some(Path::new(".")));
         let xml = self.to_xml(vrt_dir)?;
         Ok(std::fs::write(dst_path, xml)?)

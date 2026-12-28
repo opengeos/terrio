@@ -107,3 +107,50 @@ fn color_relief_redacts_file_tokens_under_mcp() {
     assert!(stderr.contains("wrong value for a percentage in color file"), "{stderr}");
     assert!(!stderr.contains("99999%"), "MCP error leaked percentage token: {stderr}");
 }
+
+#[test]
+fn vrt_commands_refuse_remote_outputs_before_opening_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["mosaic", "missing.tif", "s3://bucket/dir/out.vrt"],
+            "cannot write to 's3://bucket/dir/out.vrt': only local outputs are supported",
+        ),
+        (
+            &["mosaic", "missing.tif", "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET"],
+            "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",
+        ),
+        (
+            &["dem", "color-relief", "missing.tif", "missing-colors.txt", "s3://bucket/dir/out.vrt"],
+            "cannot write to 's3://bucket/dir/out.vrt': only local outputs are supported",
+        ),
+        (
+            &["dem", "color-relief", "missing.tif", "missing-colors.txt", "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET"],
+            "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",
+        ),
+        (
+            &["pansharpen", "missing-pan.tif", "missing-rgb.tif", "s3://bucket/dir/out.vrt"],
+            "cannot write to 's3://bucket/dir/out.vrt': only local outputs are supported",
+        ),
+        (
+            &["pansharpen", "missing-pan.tif", "missing-rgb.tif", "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET"],
+            "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",
+        ),
+        (
+            &["warp", "--cutline", "missing-cutline.geojson", "missing.tif", "s3://bucket/dir/out.vrt"],
+            "cannot write to 's3://bucket/dir/out.vrt': only local outputs are supported",
+        ),
+        (
+            &["warp", "--cutline", "missing-cutline.geojson", "missing.tif", "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET"],
+            "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",
+        ),
+    ];
+    for (args, expected) in cases {
+        let out = run(args, d);
+        assert!(!out.status.success(), "{args:?} succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{args:?}: expected {expected:?}, got {stderr:?}");
+        assert!(!stderr.contains("FAKE-TOKEN") && !stderr.contains("SECRET"), "{args:?}: leaked secret in {stderr:?}");
+    }
+}

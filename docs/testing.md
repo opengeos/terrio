@@ -5406,22 +5406,22 @@ record counts, fill, exact integers and byte-order normalization with
 incremental netCDF file, an XYZ file, a dataset index, tile directories (through `DirectorySink`
 and both `to_directory` functions, with options their plans refuse), a partitioned dataset, VRT
 files (through `warp_to_path`, `VrtDataset::write`, `VrtCopySpec::write` and `PansharpenVrt::write`)
-and an RPF table of contents to `s3://`, `gs://`, `az://`, `https://` and `/vsis3/` names, most with
-a signed query or a password, to
-members of archives and byte ranges (`out.zip!store.zarr`, `/vsizip/`, `/vsisubfile/`), and to
-`s3://` and `az://` names whose bucket or account is not valid, which `Location::parse` reads as
-local paths: each writer refuses them as outputs that are not local before creating anything,
-naming them without their credentials, and no `s3:`, `gs:`, `az:` or `https:` directory appears
-in the working directory. `write_raster` refuses such an `s3://` name too, a Zarr store at a `gs://`,
-`https://` or signed S3 name (those at S3 and Azure names are written, see below), a scheme terrio does
-not read (`ftp://`) still names a local path, and a local output named as an archive
-(`parts.zip`) is still written. `rpftoc::create` refuses input directories named as locations too,
-before reading anything, and names them without their userinfo.
-`python -m pytest python/tests/test_vrt.py -k named_as_a_location` writes `.vrt` files with
+and an RPF table of contents to remote and virtual locations (`s3://`, `gs://`, `az://`, `https://`
+and `/vsis3/` names, most with a signed query or a password, archive members and byte ranges such as
+`out.zip!store.zarr`, `/vsizip/` and `/vsisubfile/`, and `s3://` and `az://` names whose bucket or
+account is not valid, which `Location::parse` reads as local paths): each writer refuses its
+non-local output before creating anything, naming it without its credentials, and no `s3:`, `gs:`,
+`az:` or `https:` directory appears in the working directory. `write_raster` refuses such an `s3://`
+name too, a Zarr store at a `gs://`, `https://` or signed S3 name (those at S3 and Azure names are
+written, see below), a scheme terrio does not read (`ftp://`) still names a local path, and local
+outputs named as an archive (`parts.zip`, `out.zip`) are still written. `rpftoc::create` refuses
+input directories named as locations too, before reading anything, and names them without their
+userinfo. `python -m pytest python/tests/test_vrt.py -k named_as_a_location` writes `.vrt` files with
 `terrio.mosaic`, `terrio.warp`, `terrio.pansharpen`, `terrio.dem` and `terrio.rio.shutil.copy` to
-an `s3://` name and an `http://` name with a password, whose directories exist in the working
-directory, with the S3 endpoint at a loopback server: each is refused and named without the
-password, no file is written and the server receives no request.
+an `s3://` name and `http://` names with a password (including query-suffixed `.vrt` names and
+remote sources/cutlines), whose directories exist in the working directory, with the S3 endpoint at
+a loopback server: each is refused and named without the password, no file is written and the server
+receives no request.
 
 `cargo test -p terrio --lib zarr::destination` writes Zarr stores to an S3 service in memory, over the
 formats, codecs, shards, bands, georeferencing conventions and layouts, whole and by blocks: the
