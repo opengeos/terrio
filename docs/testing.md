@@ -3497,6 +3497,10 @@ These default-size cases also compare equivalent CRSs and exact validity masks.
 The OPERA water-class cases compare Average and RMS at integer and fractional windows,
 with automatic overview selection and at full resolution. They require exact indices,
 palette entries, masks, nodata, type, CRS and geotransform.
+The `translate type` cases resample and change the data type in one step (`-r` with `-ot`), from
+real terrain moved around its nodata value and a Landsat band, with every resampling method, from
+an overview, at full resolution and upsampled. Their pixels are compared exactly: a valid pixel
+that becomes nodata as it is rounded or clamped is only one value away from the right one.
 The HTTP comparison records bytes and request counts for a 400 x 300 source window
 with `NONE` and `AUTO-1`, checking the actual pixels at the unchanged output size.
 `gdal_translate` reads its output in swaths of 128 rows (into a GeoTIFF of default layout), and in

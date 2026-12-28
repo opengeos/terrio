@@ -87,8 +87,7 @@ their outputs locally, except [GeoTIFFs and COGs](remote-data.md#writing-geotiff
   chunk, GRIB by band, and large vector layers and point clouds as streams. See
   [Formats](formats.md).
 - `translate` and `warp` read a downsampled output from an overview as GDAL does (`--overview
-  AUTO`, the default). `translate` reads full resolution to rescale, and for an output type other
-  than the source's with resampling other than nearest neighbour. `gdal_translate` reads its
+  AUTO`, the default). `translate` reads full resolution to rescale. `gdal_translate` reads its
   output in swaths of rows (and blocks, for bands other than the first ones in order), each on its
   own: at their edges, its average, RMS and mode outputs can come from the next source pixel,
   where `terrio translate` reads the output at once, as rasterio does.

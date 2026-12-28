@@ -1957,7 +1957,7 @@ impl WindowSource for Reader {
         self.read_resampled_as(options, None)
     }
 
-    fn read_resampled_as(&mut self, options: &ResampledReadOptions, working_type: Option<DataType>) -> Result<Option<RasterData>> {
+    fn read_resampled_as(&mut self, options: &ResampledReadOptions, buffer_type: Option<DataType>) -> Result<Option<RasterData>> {
         let (Some(request), &[band]) = (options.window, options.bands.as_slice()) else { return Ok(None) };
         let description = self.description.clone();
         if description.warped || options.resampling == Resampling::Nearest {
@@ -1968,7 +1968,7 @@ impl WindowSource for Reader {
             return Ok(None);
         }
         let _depth = ReadDepth::enter()?;
-        self.read_resampled_band(&description.layout.bands[band - 1], element, request, options, working_type)
+        self.read_resampled_band(&description.layout.bands[band - 1], element, request, options, buffer_type)
     }
 }
 
@@ -2517,9 +2517,9 @@ impl Reader {
         element: &xml::Element,
         request: (f64, f64, f64, f64),
         options: &ResampledReadOptions,
-        working_type: Option<DataType>,
+        buffer_type: Option<DataType>,
     ) -> Result<Option<RasterData>> {
-        let output_type = working_type.unwrap_or(band.data_type);
+        let output_type = buffer_type.unwrap_or(band.data_type);
         let elements = element.children.iter().filter(|e| is_source_element(e));
         let (x, y, w, h) = request;
         let (bw, bh) = options.size;
@@ -2616,16 +2616,10 @@ impl Reader {
             } else {
                 output_type
             };
-            let working_type = if source.driver() == crate::formats::RasterDriver::VRT {
-                matches!(buffer_type, DataType::F32 | DataType::F64).then_some(buffer_type)
-            } else {
-                crate::resampled_read::kernel_working_type(source_type, buffer_type, resampling)
-            }
-            .filter(|&dtype| dtype != source_type);
             let data = if mask_band {
                 RasterData::U8(source.read_resampled_masks_in(&read, WindowSampling::Fractional, Some(integer))?)
             } else {
-                source.read_vrt_source(&read, integer, working_type)?
+                source.read_vrt_source(&read, integer, crate::resampled_read::kernel_buffer_type(source_type, buffer_type))?
             };
             let mask = if use_mask && nodata.is_none() {
                 Some(source.read_resampled_masks_in(&read, WindowSampling::Fractional, Some(integer))?)
