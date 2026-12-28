@@ -5416,12 +5416,12 @@ name too, a Zarr store at a `gs://`, `https://` or signed S3 name (those at S3 a
 written, see below), a scheme terrio does not read (`ftp://`) still names a local path, and local
 outputs named as an archive (`parts.zip`, `out.zip`) are still written. `rpftoc::create` refuses
 input directories named as locations too, before reading anything, and names them without their
-userinfo. `python -m pytest python/tests/test_vrt.py -k named_as_a_location` writes `.vrt` files with
-`terrio.mosaic`, `terrio.warp`, `terrio.pansharpen`, `terrio.dem` and `terrio.rio.shutil.copy` to
-an `s3://` name and `http://` names with a password (including query-suffixed `.vrt` names and
-remote sources/cutlines), whose directories exist in the working directory, with the S3 endpoint at
-a loopback server: each is refused and named without the password, no file is written and the server
-receives no request.
+userinfo. `python -m pytest python/tests/test_vrt.py -k "named_as_a_location or remote_sources_and_cutlines"`
+writes `.vrt` files with `terrio.mosaic`, `terrio.warp`, `terrio.pansharpen`, `terrio.dem` and
+`terrio.rio.shutil.copy` to an `s3://` name and `http://` names with a password (including
+query-suffixed `.vrt` names and remote sources/cutlines), whose directories exist in the working
+directory, with the S3 endpoint at a loopback server: each is refused and named without the
+password, no file is written and the server receives no request.
 
 `cargo test -p terrio --lib zarr::destination` writes Zarr stores to an S3 service in memory, over the
 formats, codecs, shards, bands, georeferencing conventions and layouts, whole and by blocks: the

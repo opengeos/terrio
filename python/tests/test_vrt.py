@@ -110,6 +110,7 @@ def test_a_vrt_output_named_as_a_location_is_refused_before_anything_is_written(
         f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.vrt": f"http://127.0.0.1:{port}/dir/out.vrt",
         f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.vrt?sig=SECRET": f"http://127.0.0.1:{port}/dir/out.vrt?<redacted>",
         "s3://bucket/dir/out.vrt": "s3://bucket/dir/out.vrt",
+        "s3://bucket/dir/.vrt": "s3://bucket/dir/.vrt",
     }
     for name in names:
         # Windows refuses `:` in a file name, so there the name reads as no local directory.

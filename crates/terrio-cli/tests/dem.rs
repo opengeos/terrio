@@ -117,6 +117,7 @@ fn vrt_commands_refuse_remote_outputs_before_opening_sources() {
             &["mosaic", "missing.tif", "s3://bucket/dir/out.vrt"],
             "cannot write to 's3://bucket/dir/out.vrt': only local outputs are supported",
         ),
+        (&["mosaic", "missing.tif", "s3://bucket/dir/.vrt"], "cannot write to 's3://bucket/dir/.vrt': only local outputs are supported"),
         (
             &["mosaic", "missing.tif", "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET"],
             "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported",

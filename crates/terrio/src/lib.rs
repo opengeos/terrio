@@ -551,15 +551,19 @@ pub mod __private {
     }
 
     /// Refuses a non-local destination when VRT output is selected by `format` (trimmed,
-    /// case-insensitive) or by a `.vrt` extension on `path` (either whole or before `?` or `#`),
-    /// so callers refuse remote destinations before opening sources or cutlines without changing
-    /// routing for literal local filenames such as `out.vrt?x`.
+    /// case-insensitive) or by a `.vrt` suffix on `path` (either whole or before `?` or `#`,
+    /// including a bare `.vrt` basename), so callers refuse remote destinations before opening
+    /// sources or cutlines without changing routing for literal local filenames such as `out.vrt?x`.
     pub fn ensure_vrt_local_output(path: &str, format: Option<&str>) -> crate::Result<()> {
+        let has_vrt_suffix = |s: &str| {
+            let trimmed = s.trim_end_matches(['/', '\\']);
+            trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".vrt")
+        };
         let is_vrt = match format {
             Some(f) => crate::formats::RasterDriver::from_name(f) == Some(crate::formats::RasterDriver::VRT),
             None => {
                 let base = path.split(['?', '#']).next().unwrap_or(path);
-                crate::formats::extension(path).as_deref() == Some("vrt") || crate::formats::extension(base).as_deref() == Some("vrt")
+                has_vrt_suffix(path) || has_vrt_suffix(base)
             }
         };
         if is_vrt {
