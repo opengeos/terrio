@@ -39,6 +39,8 @@ pub(super) struct Foreign {
     pub roles: HashMap<(String, String, String, String), Base>,
     /// By model and topic of the base: the base classes that are used.
     pub used: BTreeMap<(usize, String), BTreeSet<String>>,
+    /// The topics of other models that a main topic depends on or extends: `ili2gpkg` writes all their tables, used or not.
+    pub whole: BTreeSet<(usize, String)>,
 }
 
 impl Foreign {
@@ -84,6 +86,13 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
         let model = &catalog.models[m];
         for (t, topic) in model.topics.iter().enumerate() {
             let scope = Scope { model, topic: Some(topic) };
+            for dep in topic.depends.iter().chain(&topic.extends) {
+                let Some((dm, dt)) = dep.rsplit_once('.') else { continue };
+                let Some(bm) = catalog.models.iter().position(|x| x.name == dm).filter(|bm| !mains.contains(bm)) else { continue };
+                let Some(base) = catalog.models[bm].topics.iter().find(|t| t.name == dt) else { continue };
+                out.used.entry((bm, dt.to_owned())).or_default().extend(base.classes.iter().map(|c| c.name.clone()));
+                out.whole.insert((bm, dt.to_owned()));
+            }
             for class in &topic.classes {
                 let Some(base) = class.extends.as_deref() else { continue };
                 let Some((found, entry_topic)) = catalog.topic_class(scope, base) else { continue };
