@@ -2286,6 +2286,8 @@ existing file at OUTPUT, not only a TOC; input frames remain protected.
 
 The output parent must be the input directory or an ancestor. This preserves safe
 relative frame paths, including when the TOC is placed above a nested frame tree.
+`INPUT` and `OUTPUT` are local paths: an object or a URL (`s3://`, `https://`...) is
+refused before anything is read or written.
 Symlinks and non-NITF 2.0/2.1 candidates are skipped; the latter are counted in
 `skipped_files`, along with previous TOC indexes other than the selected output.
 Malformed supported input NITF frames fail validation. Explicit overwrite may

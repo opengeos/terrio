@@ -2252,6 +2252,7 @@ fn mosaic(
         return Err(invalid("creation options do not apply to a VRT output"));
     }
     if let Some(path) = vrt_dst {
+        terrio::__private::ensure_writable_location(path).py()?;
         // Only the headers of the sources are read, not their pixels.
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {

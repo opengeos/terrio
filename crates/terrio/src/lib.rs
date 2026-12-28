@@ -543,6 +543,11 @@ pub mod __private {
     pub fn scoped_thread_limit() -> Option<usize> {
         crate::par::scoped_thread_limit()
     }
+
+    /// Refuses an output that is not a local file, for a binding that writes a VRT file itself.
+    pub fn ensure_writable_location(path: &str) -> crate::Result<()> {
+        crate::dataset::ensure_writable_location(path)
+    }
 }
 
 /// The thread pool of WebAssembly builds with threads: see [`par::set_thread_pool`].

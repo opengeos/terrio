@@ -1,13 +1,16 @@
 """Serialized VRT inputs preserve lazy windows, source maps and georeferencing."""
 
+import http.server
 import os
 import socket
+import threading
 
 import numpy as np
 import pytest
 
 import terrio
 import terrio.rio as trio
+from terrio.rio import shutil as rio_shutil
 from terrio.rio.enums import Resampling
 from terrio.rio.errors import RasterioIOError
 from terrio.rio.transform import from_origin
@@ -54,6 +57,83 @@ def test_vrt_source_map_and_warp_output(tmp_path):
         terrio.open_vrt(
             xml.replace("sum", "external_custom_function"), {"upload.tif": path.read_bytes()}
         )
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda dst: terrio.mosaic(["src.tif"], dst),
+        lambda dst: terrio.warp("src.tif", dst),
+        lambda dst: terrio.pansharpen("src.tif", "rgb.tif", dst),
+        lambda dst: terrio.dem("src.tif", "color-relief", dst, color_file="colors.txt"),
+        lambda dst: rio_shutil.copy("src.tif", dst, driver="VRT"),
+    ],
+    ids=["mosaic", "warp", "pansharpen", "dem", "rio.shutil.copy"],
+)
+def test_a_vrt_output_named_as_a_location_is_refused_before_anything_is_written(
+    tmp_path, monkeypatch, write
+):
+    """A `.vrt` output named as an object or a URL is refused, as `terrio.translate` refuses it,
+    before anything is written or requested, also when the working directory holds the directory
+    the name reads as locally (`s3:/bucket/dir`). What the Rust test cannot see: the bindings of
+    `mosaic` and `dem` write the file themselves, and `warp` and `dem` read it back at the location
+    named."""
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def handle_one_request(self):
+            super().handle_one_request()
+            if self.raw_requestline:
+                requests.append(self.requestline)
+
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+    monkeypatch.chdir(tmp_path)
+    values = np.arange(64, dtype="uint8").reshape(8, 8)
+    place = {"transform": (0, 1, 0, 8, 0, -1), "crs": "EPSG:4326"}
+    terrio.Raster.from_array(values, **place).write("src.tif")
+    terrio.Raster.from_array(np.stack([values] * 3), **place).write("rgb.tif")
+    (tmp_path / "colors.txt").write_text("0 0 0 0\n63 255 255 255\n")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_port
+    names = {
+        f"http://user:FAKE-TOKEN@127.0.0.1:{port}/dir/out.vrt": f"http://127.0.0.1:{port}/dir/out.vrt",
+        "s3://bucket/dir/out.vrt": "s3://bucket/dir/out.vrt",
+    }
+    for name in names:
+        # Windows refuses `:` in a file name, so there the name reads as no local directory.
+        if os.name != "nt":
+            (tmp_path / name.replace("://", ":/", 1)).parent.mkdir(parents=True)
+    before = sorted(tmp_path.rglob("*"))
+    try:
+        with trio.Env(
+            AWS_S3_ENDPOINT=f"127.0.0.1:{port}",
+            AWS_HTTPS="NO",
+            AWS_VIRTUAL_HOSTING="FALSE",
+            AWS_ACCESS_KEY_ID="key",
+            AWS_SECRET_ACCESS_KEY="secret",
+            AWS_REGION="us-east-1",
+        ):
+            for name, shown in names.items():
+                refusal = f"cannot write to '{shown}': only local outputs are supported"
+                with pytest.raises((terrio.UnsupportedError, RasterioIOError)) as refused:
+                    write(name)
+                assert refusal in str(refused.value)
+                assert "FAKE-TOKEN" not in str(refused.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sorted(tmp_path.rglob("*")) == before
+    assert requests == []
 
 
 def test_vrt_mixed_band_types_keep_fractional_precision(tmp_path):

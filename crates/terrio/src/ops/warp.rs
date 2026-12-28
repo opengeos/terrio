@@ -3216,6 +3216,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     if options.driver == Some(crate::formats::RasterDriver::VRT)
         || (options.driver.is_none() && crate::formats::extension(path).as_deref() == Some("vrt"))
     {
+        crate::dataset::ensure_writable_location(path)?;
         if paths.len() != 1 {
             return Err(Error::Unsupported("a warped VRT requires one source; mosaic it first".into()));
         }
