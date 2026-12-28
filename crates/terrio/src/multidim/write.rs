@@ -185,7 +185,7 @@ impl StagedNetcdf {
             use std::os::unix::fs::PermissionsExt;
             directory_builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let directory = directory_builder.tempdir_in(parent)?;
+        let directory = directory_builder.tempdir_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

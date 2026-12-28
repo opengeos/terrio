@@ -1315,6 +1315,58 @@ mod tests {
         partition::partition_to_dir(&[layer], local.to_str().unwrap(), &parts, &geojson, Default::default()).unwrap();
         assert!(local.join(".terrio-partition").is_file());
     }
+
+    /// A name terrio reads as a local path but written as a location (`ftp://...`, a scheme it does
+    /// not read) is staged in its directory as any local output is. When that directory is missing,
+    /// the error names it as terrio names locations, without its userinfo, rather than by the
+    /// absolute staging path, which repeats the name as given; a local directory keeps that path.
+    #[cfg(feature = "netcdf-hdf5")]
+    #[test]
+    fn staging_errors_name_a_directory_written_as_a_location_without_its_userinfo() {
+        use std::path::Path;
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("in.tif");
+        let tif = tif.to_str().unwrap();
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![1; 4]),
+        )
+        .unwrap();
+        crate::write_raster(&raster, tif, &Default::default()).unwrap();
+        let mut lazy = crate::open_raster_lazy(tif).unwrap();
+        let index = tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
+        let x = crate::multidim::Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None };
+        let info = crate::multidim::ArrayInfo {
+            name: "value".into(),
+            path: "/value".into(),
+            data_type: DataType::U8,
+            dimensions: vec![x.clone()],
+            chunks: None,
+            attributes: serde_json::json!({}),
+            coordinates: Vec::new(),
+        };
+        let mut root = crate::multidim::Group::new("/");
+        root.dimensions.push(x);
+        root.arrays.push(crate::multidim::Array::from_bytes(info, vec![1, 2]).unwrap());
+        let cube = crate::multidim::Dataset { driver: "Memory".into(), root };
+        let ftp = "ftp://user:FAKE-TOKEN@example.com/dir";
+        let errors = [
+            ("Dataset::write(.nc)", cube.write(&format!("{ftp}/out.nc")).err()),
+            ("NetcdfWriter::create", crate::multidim::NetcdfWriter::create(format!("{ftp}/new.nc"), &cube).err()),
+            ("write_xyz_file", xyz::write_xyz_file(&mut lazy, Path::new(&format!("{ftp}/out.xyz")), &Default::default()).err()),
+            ("DatasetIndex::write(.gpkg)", index.write(&format!("{ftp}/index.gpkg"), &Default::default(), false).err()),
+            ("DatasetIndex::write(.shp)", index.write(&format!("{ftp}/index.shp"), &Default::default(), false).err()),
+        ];
+        for (writer, error) in errors {
+            let error = error.unwrap_or_else(|| panic!("{writer} wrote in a directory that does not exist"));
+            assert!(matches!(&error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound), "{writer}: {error}");
+            let message = error.to_string();
+            assert!(message.starts_with("'ftp://example.com/dir': ") && !message.contains("FAKE-TOKEN"), "{writer}: {message}");
+        }
+        let missing = dir.path().join("missing").join("out.nc");
+        let message = cube.write(missing.to_str().unwrap()).unwrap_err().to_string();
+        assert!(message.contains(" at path ") && message.contains(".terrio-nc-"), "{message}");
+    }
 }
 
 /// The number at the start of a string, as C's `atof`; 0 when there is none.

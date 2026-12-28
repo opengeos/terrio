@@ -304,6 +304,11 @@ SRTM tile, Zarr store), or wrapped in a subdataset name (`NETCDF:"gcs://...":var
 opens are `open`, `open_raster` (eager and lazy), `open_vector` and `info::info_path` (on Unix,
 without the `gdal` feature). It checks that each error names the location without its userinfo,
 query and fragment, and that a local file name, `?` and `#` included, is shown as given.
+`cargo test -p terrio --lib staging_errors_name` writes a netCDF snapshot, an incremental netCDF
+file, an XYZ file and dataset indexes (a GeoPackage, and a shapefile, whose files are staged in a
+directory) under `ftp://user:FAKE-TOKEN@example.com/dir`, which terrio reads as a missing local
+directory: each error keeps its kind and names the directory as `ftp://example.com/dir`, and the
+error of a missing local directory still names the staging path.
 
 ## Configuration alias precedence
 
