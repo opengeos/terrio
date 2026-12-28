@@ -1275,8 +1275,10 @@ def _reproject_band(
         data[:src_count] = out_buf
     if dst_masked:
         assert written is not None
-        mask = ~written if data.ndim == 2 else np.repeat(~written[np.newaxis], data.shape[0], 0)
-        return np.ma.masked_array(data, mask=mask), dst_transform
+        data_mask: Any = (
+            ~written if data.ndim == 2 else np.repeat(~written[np.newaxis], data.shape[0], 0)
+        )
+        return np.ma.masked_array(data, mask=data_mask), dst_transform
     return dest_arr, dst_transform
 
 
