@@ -67,7 +67,7 @@ png = "0.18"
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
 # numcodecs' pcodec codec in Zarr v3.
 pco = { version = "1.1", default-features = false }
-zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"] }
+zrip = { version = "0.8.30", default-features = false, features = ["std", "simd"] }
 # 0.10 reads HDF5 files written in the earliest format with version 1/2 compound datatypes
 # (every HEC-RAS geometry and plan file, among others) and old fill value messages
 # (roteiro-gis/netcdf-rust#95). Keep netcdf-reader and the direct hdf5-reader on compatible
