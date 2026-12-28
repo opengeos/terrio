@@ -412,28 +412,31 @@ pub(crate) fn xml_elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
 
 /// XML text with its entities replaced: the predefined ones, and numeric character references
 /// (`&#39;`, `&#x27;`) as XML serializers such as Go's `encoding/xml` write them. Each reference
-/// is decoded once; an unknown or malformed one is kept as written.
+/// is decoded once ([`xml_reference`]); an unknown or malformed one is kept as written.
 pub(crate) fn xml_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let after = &rest[i..];
-        // A reference ends within 10 bytes of its ampersand (`&#x10FFFF;` is the longest usual one).
-        let decoded = after.find(';').filter(|&end| end <= 10).and_then(|end| Some((end, decode_entity(&after[1..end])?)));
-        match decoded {
-            Some((end, c)) => {
-                out.push(c);
-                rest = &after[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &after[1..];
-            }
-        }
+        let (c, length) = xml_reference(after).unwrap_or(('&', 1));
+        out.push(c);
+        rest = &after[length..];
     }
     out.push_str(rest);
     out
+}
+
+/// The longest XML reference [`xml_reference`] reads, in bytes: one ends within 10 bytes of its
+/// ampersand (`&#x10FFFF;` is the longest usual one).
+pub(crate) const MAX_XML_REFERENCE: usize = 11;
+
+/// The character that the XML reference starting `text` (`&lt;`, `&#39;`, `&#x27;`) stands for,
+/// and the reference's length in bytes.
+pub(crate) fn xml_reference(text: &str) -> Option<(char, usize)> {
+    let name = text.strip_prefix('&')?;
+    let end = name.bytes().take(MAX_XML_REFERENCE - 1).position(|b| b == b';')?;
+    Some((decode_entity(&name[..end])?, end + 2))
 }
 
 /// The character of an entity name (`lt`) or a numeric reference (`#39`, `#x27`).
