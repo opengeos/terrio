@@ -336,7 +336,8 @@ impl Node {
         if input.starts_with("/vsi") && !["/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/"].iter().any(|p| input.starts_with(p)) {
             return Err(Error::Unsupported(format!("'{shown}': this virtual file system is not supported")));
         }
-        if let Some(rest) = input.strip_prefix("s3://").or_else(|| input.strip_prefix("/vsis3/")) {
+        let bare = crate::vfs::without_vsicurl(input);
+        if let Some(rest) = bare.strip_prefix("s3://").or_else(|| bare.strip_prefix("/vsis3/")) {
             let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
             if bucket.is_empty() {
                 return Err(Error::InvalidArgument(format!("'{shown}': no bucket")));
@@ -344,6 +345,10 @@ impl Node {
             if !crate::vfs::valid_s3_bucket(bucket) {
                 return Err(Error::InvalidArgument(format!("'{shown}': invalid S3 bucket name")));
             }
+        }
+        // Not a local path: a copy would write to a directory of that name.
+        if let Some(reason) = crate::vfs::invalid_store_location(input) {
+            return Err(Error::InvalidArgument(reason));
         }
         Ok(match crate::vfs::Location::parse_unarchived(input) {
             // Trimming only classifies the input; a local path keeps its exact bytes.

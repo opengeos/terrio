@@ -1739,6 +1739,10 @@ fn check_archive_layers(path: &str, layers: &[Layer]) -> Result<()> {
 #[cfg(feature = "gdal")]
 pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(&str) -> Result<T>) -> Result<T> {
     let Err(e) = result else { return result };
+    // GDAL would send a `user:password@` before a bucket to the store, in the path of its request.
+    if crate::vsi::listing::holds_store_userinfo(path) {
+        return Err(e);
+    }
     // A second pointer parser could bypass native STAC asset-consent and local-file policies.
     // Individual raster assets can still use GDAL through their own ordinary opens.
     if path.split_once(':').is_some_and(|(prefix, _)| ["STAC", "STACIT", "STACTA"].iter().any(|name| prefix.eq_ignore_ascii_case(name))) {
@@ -1946,6 +1950,19 @@ mod fallback_tests {
         assert!(matches!(result, Err(Error::Unsupported(_))));
         let result: Result<()> = gdal_fallback("input", Err(native()), |_| Err(Error::InvalidArgument("no layer named missing".into())));
         assert!(matches!(result, Err(Error::Unsupported(_))));
+    }
+
+    /// GDAL would send what stands before the bucket to the store.
+    #[cfg(feature = "gdal")]
+    #[test]
+    fn a_user_name_before_a_bucket_is_not_passed_on_to_gdal() {
+        for path in
+            ["/vsis3/user:FAKE@bucket/a.tif", "/vsis3_streaming/user:FAKE@bucket/a.tif", "NETCDF:\"/vsigs/user:FAKE@bucket/a.nc\":v"]
+        {
+            for error in [Error::Io(std::io::ErrorKind::NotFound.into()), Error::Unsupported("unknown format".into())] {
+                gdal_fallback::<()>(path, Err(error), |_| panic!("{path} was passed on to GDAL")).unwrap_err();
+            }
+        }
     }
 
     #[cfg(feature = "zarr")]

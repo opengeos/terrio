@@ -689,6 +689,9 @@ pub fn local_source_path(name: &str) -> Option<std::path::PathBuf> {
 
 /// Opens local or remote netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
 pub fn open(name: &str) -> Result<Dataset> {
+    if let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(name) {
+        crate::vfs::check_local_not_invalid_vsi(&p)?;
+    }
     #[cfg(feature = "zarr")]
     if name.to_ascii_lowercase().ends_with(".zarr")
         || crate::drivers::zarr::parse_name(name).is_some()
