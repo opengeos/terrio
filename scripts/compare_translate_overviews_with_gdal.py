@@ -4,7 +4,7 @@
 Synthetic levels holding markers check which stored resolution each `-ovr` choice reads; real
 USGS terrain (Float32 with a nodata value) and Landsat RGB (Byte with an internal mask) check the
 resampled pixels, nodata values, types and geotransforms. An OPERA water map checks palette
-Average and RMS. A real COG served over HTTP checks that
+Average and RMS. Outputs that are also converted to another data type are compared exactly. A real COG served over HTTP checks that
 an output resized with AUTO transfers less than half the raster bytes NONE does. Run with a
 fetched test-data directory and a built terrio CLI. Writes the same JSON comparison records as
 compare_ops_with_gdal.py for the conformance report.
@@ -28,7 +28,10 @@ gdal.UseExceptions()
 
 # gdal_translate options and their terrio translate spellings.
 FLAGS = {"-outsize": "--outsize", "-srcwin": "--srcwin", "-projwin": "--projwin", "-tr": "--tr", "-r": "-r",
-         "-ovr": "--overview", "-b": "-b"}
+         "-ovr": "--overview", "-b": "-b", "-ot": "--ot"}
+# Cases that also change the data type: compared exactly, as a valid pixel that becomes nodata is
+# one value away from the right one.
+RETYPED = "translate type"
 
 
 def terrio_args(args):
@@ -166,6 +169,63 @@ def cases(data, tmp):
             yield f"translate Landsat {resampling} {width}x{height}", rgb, ["-outsize", str(width), str(height), "-r", resampling]
         yield f"translate Landsat {resampling} bands", rgb, ["-b", "3", "-b", "1", "-outsize", "125", "89", "-r", resampling]
 
+    yield from retyped_cases(dem, landsat, tmp)
+
+
+def retyped_cases(dem, landsat, tmp):
+    """Yield outputs resampled and converted to another type in one step.
+
+    GDAL resamples in a type the source sets, from the overview `RasterIO` chooses, and keeps valid
+    results off the nodata value as the output's type stores it. The terrain is moved around its
+    nodata value of 0, so that many results round or are clamped to it.
+
+    Args:
+        dem: Real terrain with overviews.
+        landsat: A real Landsat scene.
+        tmp: The directory of the sources written.
+
+    Yields:
+        `(name, source, gdal_translate arguments)`.
+    """
+    source = gdal.Open(dem)
+    height = source.ReadAsArray(0, 0, 300, 250).astype(np.float64)
+    hole = np.zeros(height.shape, bool)
+    hole[100:130, 90:150] = True
+    hole[::17, ::13] = True
+    height = (height - np.median(height)) * 0.5
+    scene = gdal.Open(str(landsat))
+    red = scene.GetRasterBand(1).ReadAsArray(100, 100, 300, 250).astype(np.float64)
+    types = {"Byte": gdal.GDT_Byte, "Int16": gdal.GDT_Int16, "UInt16": gdal.GDT_UInt16, "Int32": gdal.GDT_Int32,
+             "Float32": gdal.GDT_Float32, "Float64": gdal.GDT_Float64}
+    sources = {}
+    for name in ["Byte", "UInt16", "Int16", "Float32", "Float64"]:
+        values = height
+        if name in ("Byte", "UInt16"):
+            top = 255 if name == "Byte" else 65535
+            values = np.clip((red - np.percentile(red, 2)) / max(np.ptp(red), 1) * top, 1, top)
+        if not name.startswith("Float"):
+            values = np.round(values)
+        path = str(tmp / f"retyped-{name}.tif")
+        ds = gdal.GetDriverByName("GTiff").Create(path, 300, 250, 1, types[name], ["TILED=YES", "BLOCKXSIZE=64", "BLOCKYSIZE=64"])
+        ds.SetGeoTransform(source.GetGeoTransform())
+        ds.SetProjection(source.GetProjection())
+        ds.GetRasterBand(1).SetNoDataValue(0)
+        ds.GetRasterBand(1).WriteArray(np.where(hole, 0, values))
+        ds.BuildOverviews("AVERAGE", [2, 4])
+        ds = None
+        sources[name] = path
+    for name, path in sources.items():
+        for output in types:
+            if output == name:
+                continue
+            for resampling in ["bilinear", "cubic", "cubicspline", "lanczos", "average", "rms", "mode"]:
+                for size, flags in [
+                    ("overview", ["-outsize", "97", "81"]),
+                    ("full", ["-srcwin", "10.5", "8.25", "200.3", "170.7", "-outsize", "120", "100", "-ovr", "NONE"]),
+                    ("upsampled", ["-srcwin", "80", "90", "60", "50", "-outsize", "128", "107"]),
+                ]:
+                    yield f"{RETYPED} {name} to {output} {resampling} {size}", path, ["-ot", output, "-r", resampling, *flags]
+
 
 def remote_cases(data, tmp, terrio):
     """Measure actual HTTP bytes while resizing a real USGS COG."""
@@ -225,6 +285,7 @@ def remote_cases(data, tmp, terrio):
             for choice, args in [
                 ("NONE", ["-outsize", "64", "64", "-r", "average", "-ovr", "NONE"]),
                 ("AUTO", ["-outsize", "64", "64", "-r", "average", "-ovr", "AUTO"]),
+                ("AUTO-type", ["-outsize", "64", "64", "-r", "average", "-ot", "Float64"]),
                 ("window-NONE", ["-srcwin", "256", "128", "400", "300", "-ovr", "NONE"]),
                 ("window-AUTO-1", ["-srcwin", "256", "128", "400", "300", "-ovr", "AUTO-1"]),
             ]:
@@ -242,8 +303,8 @@ def remote_cases(data, tmp, terrio):
         finally:
             server.shutdown()
             worker.join()
-    full, auto, window_full, window_auto = records
-    for small, large in [(auto, full), (window_auto, window_full)]:
+    full, auto, retyped, window_full, window_auto = records
+    for small, large in [(auto, full), (retyped, full), (window_auto, window_full)]:
         if not (0 < small["http_bytes"] < large["http_bytes"] / 2):
             small["error"] = f"{small['name']} did not reduce network transfer: {small['http_bytes']} vs {large['http_bytes']} bytes"
     return records
@@ -271,7 +332,7 @@ def main():
                 if result.returncode:
                     raise RuntimeError(result.stderr.strip())
                 palette = name.startswith("translate OPERA palette")
-                record = compare(reference, actual, 0.0 if palette else 1.0)
+                record = compare(reference, actual, 0.0 if palette or name.startswith(RETYPED) else 1.0)
                 if ("default size" in name or palette) and record["same_size"]:
                     expected = got = None
                     try:

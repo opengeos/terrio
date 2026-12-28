@@ -1741,7 +1741,7 @@ def suite_translate_overviews(ctx):
         "types, nodata and geotransforms must match; differences of one value are reported within "
         "tolerance (arm64 GDAL builds round fused multiply-adds). OPERA palette Average and RMS "
         "compare exact indices, color entries, masks, nodata, type, CRS and geotransform at integer "
-        "and fractional windows. A real COG served over HTTP must "
+        "and fractional windows. Outputs of another data type (`-ot`) are compared exactly. A real COG served over HTTP must "
         "transfer less than half as many raster bytes with AUTO as NONE.",
         2,
     )
