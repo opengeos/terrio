@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs-js"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "js-sys",
  "terrio-crs",
