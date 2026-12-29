@@ -20,6 +20,9 @@ pub(super) struct Sub {
     pub at: (usize, usize),
     /// The table name its declaring topic gives it (used in metadata, though it shares the base table).
     pub table: String,
+    /// An abstract class of another topic or model above a class of the topic that holds it: it has no table, and the topic
+    /// that holds it writes its rows in the system tables.
+    pub ancestor: bool,
 }
 
 /// The base of a class that extends one of another topic or model.
@@ -42,6 +45,9 @@ pub(super) struct Foreign {
     pub used: BTreeMap<(usize, String), BTreeSet<String>>,
     /// The topics of other models that a main topic depends on or extends: `ili2gpkg` writes all their tables, used or not.
     pub whole: BTreeSet<(usize, String)>,
+    /// By model, topic and name of a class that extends an abstract class of another topic or model: the name of that class
+    /// as the topic that holds it calls it (`Model.Topic.Class`).
+    pub renamed: HashMap<(usize, String, String), String>,
 }
 
 impl Foreign {
@@ -80,6 +86,62 @@ fn check_known(catalog: &Catalog, found: ClassRef<'_>, what: &str) -> Result<()>
     Ok(())
 }
 
+/// A class that extends an abstract class of another model (or topic): `ili2gpkg` gives the abstract classes above it no table
+/// and writes their attributes as columns of the table of the class, as it does inside a topic. The abstract classes are added
+/// to the topic of the class, each extending the one above it, and each read where it is declared.
+fn abstract_base(
+    catalog: &Catalog,
+    mains: &[usize],
+    at: (usize, usize),
+    class: &Class,
+    found: ClassRef<'_>,
+    entry_topic: &crate::drivers::vector::ili::Topic,
+    out: &mut Foreign,
+) -> Result<()> {
+    let (m, t) = at;
+    let topic = &catalog.models[m].topics[t];
+    let base_topic = found.topic.expect("a class of a topic");
+    let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
+    let chain = catalog.chain(found)?;
+    let what = format!(
+        "a class that extends an abstract class of another topic or model that is not alone in its topic's hierarchy ({})",
+        class.name
+    );
+    if mains.contains(&bm) || entry_topic.extends.is_some() || base_topic.extends.is_some() {
+        return Err(unsupported(&what));
+    }
+    for c in &chain {
+        let same_topic = c.model.name == found.model.name && c.topic.map(|x| &x.name) == Some(&base_topic.name);
+        if !(c.class.is_abstract && !c.class.is_structure && !c.class.extended && !c.class.has_oid && same_topic) {
+            return Err(unsupported(&what));
+        }
+        check_known(catalog, *c, "an abstract class of another model")?;
+    }
+    // `catalog.chain` stops without an error at a base that is not given; the attributes above it would be lost.
+    if chain.last().is_some_and(|c| c.class.extends.is_some()) {
+        return Err(unsupported(&what));
+    }
+    // An association of the base topic that points to one of these classes would be dropped.
+    let named = |t: &str| chain.iter().any(|c| t.rsplit('.').next() == Some(c.class.name.as_str()));
+    if base_topic.associations.iter().any(|a| a.roles.iter().any(|r| r.targets.iter().any(|t| named(t)))) {
+        return Err(unsupported(&what));
+    }
+    let bt = catalog.models[bm].topics.iter().position(|x| x.name == base_topic.name).expect("a topic of the model");
+    let held = out.subs.entry((m, topic.name.clone())).or_default();
+    for (k, c) in chain.iter().enumerate().rev() {
+        let ili = names::ili(&c.model.name, &base_topic.name, &c.class.name);
+        if held.iter().any(|s| s.class.name == ili) {
+            continue;
+        }
+        let mut copy = c.class.clone();
+        copy.name = ili;
+        copy.extends = chain.get(k + 1).map(|p| names::ili(&p.model.name, &base_topic.name, &p.class.name));
+        held.push(Sub { class: copy, at: (bm, bt), table: names::table(&base_topic.name, &c.class.name)?, ancestor: true });
+    }
+    out.renamed.insert((m, topic.name.clone(), class.name.clone()), names::ili(&found.model.name, &base_topic.name, &found.class.name));
+    Ok(())
+}
+
 /// The classes of the main models that extend a class of another topic or model.
 pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Result<Foreign> {
     let mut out = Foreign::default();
@@ -112,11 +174,15 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                 let Some((found, entry_topic)) = catalog.topic_class(scope, base) else { continue };
                 super::check_topic(entry_topic)?;
                 let base_topic = found.topic.expect("a class of a topic");
-                if class.is_structure || found.class.is_structure || class.is_abstract || found.class.is_abstract {
+                if class.is_structure || found.class.is_structure || class.is_abstract {
                     return Err(unsupported(format_args!(
                         "an abstract class or a structure that extends one of another topic or model ({})",
                         class.name
                     )));
+                }
+                if found.class.is_abstract {
+                    abstract_base(catalog, mains, (m, t), class, found, entry_topic, &mut out)?;
+                    continue;
                 }
                 if found.class.extends.is_some() || found.class.extended || found.class.has_oid {
                     return Err(unsupported(format_args!("a base class of another topic or model that itself extends another ({base})")));
@@ -171,7 +237,7 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                     sub.name = names::ili(&model.name, &topic.name, &d.name);
                     sub.extends = Some(above);
                     let table = names::table(&topic.name, &d.name)?;
-                    out.subs.entry(bt.clone()).or_default().push(Sub { class: sub, at: (m, t), table });
+                    out.subs.entry(bt.clone()).or_default().push(Sub { class: sub, at: (m, t), table, ancestor: false });
                 }
             }
         }

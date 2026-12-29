@@ -122,7 +122,7 @@ impl Plan {
         }
         let plan = Plan { kinds, parents, foreign };
         // `ili2c` refuses an abstract class that nothing concrete extends, in a topic that is not abstract.
-        for (i, class) in classes.iter().enumerate().filter(|(_, c)| c.is_abstract) {
+        for (i, class) in classes.iter().enumerate().filter(|(_, c)| c.is_abstract && !topic.is_abstract) {
             if !(0..classes.len()).any(|j| !classes[j].is_abstract && plan.descends(j, i)) {
                 return Err(unsupported(format_args!("an abstract class that no concrete class extends ({})", class.name)));
             }
