@@ -606,3 +606,84 @@ fn file_authored_subdataset_attributes_are_ignored() {
     assert_eq!(list, vec![("title".to_string(), "kept".to_string())]);
     assert!(crate::formats::RasterDriver::HDF4.reads_by_window());
 }
+
+/// `eos.hdf` with another text for the structure of its grids, put at the end of the file.
+fn with_structure(text: &str) -> Vec<u8> {
+    let mut data = hdf("eos");
+    // The bytes of the attribute, 32,000 a record, and the count of its records.
+    let (at, table) = (490, 72_879);
+    assert_eq!(data[at..at + 4], [0x07, 0xab, 0, 33]);
+    let records = text.len().div_ceil(32_000);
+    let (start, len) = (data.len() as u32, 32_000 * records);
+    data[at + 4..at + 8].copy_from_slice(&start.to_be_bytes());
+    data[at + 8..at + 12].copy_from_slice(&(len as u32).to_be_bytes());
+    data[table + 2..table + 6].copy_from_slice(&(records as u32).to_be_bytes());
+    data.extend(text.as_bytes());
+    data.resize(start as usize + len, 0);
+    data
+}
+
+/// The structure of a grid of `fields` fields, all of one dataset, with `merged` after them.
+fn grid_of(name: &str, fields: usize, merged: &str) -> String {
+    let field = "OBJECT=F\nDataFieldName=\"NDVI\"\nDimList=(\"YDim\",\"XDim\")\nEND_OBJECT=F\n".repeat(fields);
+    format!(
+        "GROUP=GridStructure\nGROUP=G\nGridName=\"{name}\"\nXDim=20\nYDim=10\nGROUP=DataField\n{field}END_GROUP=DataField\n\
+         {merged}END_GROUP=G\nEND_GROUP=GridStructure\nEND\n"
+    )
+}
+
+#[test]
+fn a_long_name_repeated_by_many_fields_is_refused() {
+    let open = |text: &str| super::open_lazy_bytes(with_structure(text), "names.hdf", None);
+    // A long name, and many fields, are read when there aren't both.
+    assert_eq!(open(&grid_of(&"p".repeat(100_000), 3, "")).unwrap().subdatasets().len(), 3);
+    assert_eq!(open(&grid_of("grid", 2_000, "")).unwrap().subdatasets().len(), 2_000);
+    // Each field's name holds its grid's: these would be 2 GB of names, of a file under 1 MB.
+    let text = grid_of(&"p".repeat(500_000), 4_000, "");
+    assert!(matches!(open(&text), Err(crate::Error::ResourceLimit(why)) if why.contains("repeats names")));
+    // The dataset fields are merged in is kept with each of them.
+    let list = "\"a\",".repeat(8_000);
+    let merged = format!(
+        "GROUP=MergedFields\nOBJECT=M\nMergedFieldName=\"{}\"\nFieldList=({list}\"b\")\nEND_OBJECT=M\nEND_GROUP=MergedFields\n",
+        "m".repeat(500_000)
+    );
+    assert!(matches!(open(&grid_of("grid", 1, &merged)), Err(crate::Error::ResourceLimit(why)) if why.contains("repeats names")));
+    assert!(matches!(open(&grid_of("grid", 20_000, "")), Err(crate::Error::ResourceLimit(why)) if why.contains("16384 fields")));
+}
+
+#[test]
+fn a_long_name_of_a_group_of_many_datasets_is_refused() {
+    const DATASETS: u16 = 2_000;
+    let file = |name: &str| {
+        let shape = [0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 106, 0, 1];
+        let mut group = DATASETS.to_be_bytes().to_vec();
+        group.extend((0..DATASETS).flat_map(|_| 720_u16.to_be_bytes()));
+        group.extend((1..=DATASETS).flat_map(u16::to_be_bytes));
+        group.extend((name.len() as u16).to_be_bytes());
+        group.extend(name.as_bytes());
+        // No class, nothing that extends it, version 3.
+        group.extend([0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]);
+        let dataset: Vec<u8> = [701_u16, 1, 702, 1].into_iter().flat_map(u16::to_be_bytes).collect();
+        let mut elements: Vec<(u16, u16, &[u8])> = vec![(106, 1, &[1, 21, 8, 1]), (701, 1, &shape), (702, 1, &[7]), (1965, 1, &group)];
+        elements.extend((1..=DATASETS).map(|n| (720, n, dataset.as_slice())));
+        let mut out = vec![0x0e, 3, 0x13, 1];
+        out.extend((elements.len() as u16).to_be_bytes());
+        out.extend(0_u32.to_be_bytes());
+        let mut at = out.len() + 12 * elements.len();
+        for (tag, reference, bytes) in &elements {
+            out.extend(tag.to_be_bytes());
+            out.extend(reference.to_be_bytes());
+            out.extend((at as u32).to_be_bytes());
+            out.extend((bytes.len() as u32).to_be_bytes());
+            at += bytes.len();
+        }
+        elements.iter().for_each(|(.., bytes)| out.extend(*bytes));
+        out
+    };
+    let model = Model::open(&file("group")).unwrap();
+    assert_eq!((model.variables.len(), model.notes.len()), (2_000, 0));
+    assert_eq!(model.variables[0].path[0], "group");
+    // The path of each dataset has it: 120 MB, of a file of 100 KB.
+    let model = Model::open(&file(&"g".repeat(60_000)));
+    assert!(matches!(model, Err(Error::TooLarge(why)) if why.contains("names repeat")));
+}

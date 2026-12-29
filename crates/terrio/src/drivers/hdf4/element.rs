@@ -108,7 +108,9 @@ impl<'a> Meta<'a> {
         // Records of a sound file don't overlap, and few are looked at more than once.
         let taken = self.taken.get().saturating_add(len);
         if taken > self.src.len().saturating_mul(4).saturating_add(MAX_META / 8) {
-            return Err(Error::TooLarge("the records of the file's directory overlap: together they are far larger than the file".into()));
+            return Err(Error::TooLarge(
+                "the records of the file's directory overlap, or its names repeat: together they are far larger than the file".into(),
+            ));
         }
         self.taken.set(taken);
         Ok(())

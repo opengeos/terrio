@@ -253,7 +253,7 @@ fn made_by_gdal(model: &Model) -> bool {
 
 /// The structure of grids and swaths, from the attributes `StructMetadata.0`, `.1` and so on: a long
 /// one goes on in the next, wherever that is.
-fn structure(model: &Model) -> Option<Structure> {
+fn structure(model: &Model) -> source::Result<Option<Structure>> {
     let mut texts: Vec<(usize, &Attribute)> = Vec::new();
     for attribute in &model.attributes {
         if let Some(n) = attribute.name.strip_prefix("StructMetadata.").and_then(|n| n.parse().ok()) {
@@ -451,7 +451,7 @@ fn open(src: Box<dyn Source>, name: &str, selected: Option<&Selected>) -> Result
     for note in &model.notes {
         crate::warnings::warn(format!("{shown}: {note}"));
     }
-    let structure = structure(&model);
+    let structure = structure(&model).map_err(|e| e.of(&shown))?;
     let mut list = entries(&model, structure.as_ref());
     let several = selected.is_none() && list.len() > 1;
     let mut items = Items::default();

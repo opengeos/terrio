@@ -173,13 +173,21 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Counts text about to be copied as if it were read again: one long name can be that of many
+    /// groups, dimensions and attributes, or in the path of many datasets.
+    fn charge(&self, text: &str) -> Result<()> {
+        self.meta.charge(text.len() as u64)
+    }
+
     /// Goes on without a part of the file that is damaged or not read, and says so.
     fn kept<T>(&mut self, result: Result<T>, what: &str) -> Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(Error::Other(error)) => Err(Error::Other(error)),
             Err(error) => {
-                self.model.notes.push(format!("{what} was left out: {error}"));
+                let note = format!("{what} was left out: {error}");
+                self.charge(&note)?;
+                self.model.notes.push(note);
                 Ok(None)
             }
         }
@@ -240,6 +248,7 @@ impl<'a> Builder<'a> {
             }
             let Some(vgroup) = self.vgroups.get(&reference).cloned() else { continue };
             let name = if vgroup.name.is_empty() { format!("group_{reference}") } else { vgroup.name.clone() };
+            self.charge(&name)?;
             let group = self.group(&name, parent);
             self.places.insert((VGROUP, reference), group);
             for id in vgroup.attributes {
@@ -279,16 +288,18 @@ impl<'a> Builder<'a> {
     }
 
     /// The names of a group and the ones it is in, without the file's own, and that of something in it.
-    fn path(&self, group: usize, name: &str) -> Vec<String> {
+    fn path(&self, group: usize, name: &str) -> Result<Vec<String>> {
+        self.charge(name)?;
         let mut out = vec![name.to_owned()];
         let mut group = self.model.groups.get(group);
         // Each is made after the one it is in, so this ends.
         while let Some((g, parent)) = group.and_then(|g| Some((g, g.parent?))) {
+            self.charge(&g.name)?;
             out.push(g.name.clone());
             group = self.model.groups.get(parent);
         }
         out.reverse();
-        out
+        Ok(out)
     }
 
     fn group_attribute(&mut self, group: usize, table: u16) -> Result<()> {
@@ -309,6 +320,7 @@ impl<'a> Builder<'a> {
             };
             // Images name the field, everything else the table.
             let name = if table.class.starts_with("RIATTR") || table.name.starts_with("RIATTR") { &field.name } else { &table.name };
+            self.charge(name)?;
             let mut values = Vec::new();
             if table.count > 0 && field.size > 0 {
                 let bytes = self.directory.bytes(self.meta, (VDATA_BYTES, reference))?;
@@ -364,7 +376,7 @@ impl<'a> Builder<'a> {
         Dimension { name: format!("fakeDim{}", self.unnamed - 1), len }
     }
 
-    fn add(&mut self, described: Described, dimensions: Vec<Dimension>, body: Body) {
+    fn add(&mut self, described: Described, dimensions: Vec<Dimension>, body: Body) -> Result<()> {
         let Described { kind, name, group, datatype, big, attributes } = described;
         let fill = match &body {
             Body::Chunked(chunked) => chunked.fill.clone(),
@@ -381,8 +393,9 @@ impl<'a> Builder<'a> {
         };
         let shape = dimensions.iter().map(|d| usize::try_from(d.len).unwrap_or(usize::MAX)).collect();
         let array = Array { body, shape, size: datatype.size(), big, fill, turned: false, grows: false };
-        let path = self.path(group, &name);
+        let path = self.path(group, &name)?;
         self.model.variables.push(Variable { kind, name, path, dimensions, datatype, attributes, array });
+        Ok(())
     }
 
     /// The datasets of the `SD` interface: a Vgroup for each, and one of them all.
@@ -453,6 +466,7 @@ impl<'a> Builder<'a> {
                 dimensions.push(self.unnamed_dimension(len));
                 continue;
             };
+            self.charge(&vgroup.name)?;
             let name = vgroup.name.clone();
             let len = if vgroup.class == "UDim0.0" && d == 0 {
                 self.growing.push((self.model.variables.len(), vgroup.reference));
@@ -466,8 +480,7 @@ impl<'a> Builder<'a> {
         }
         let kind = Kind::Data(index);
         let described = Described { kind, name: vgroup.name.clone(), group: group.unwrap_or(0), datatype, big, attributes };
-        self.add(described, dimensions, body);
-        Ok(())
+        self.add(described, dimensions, body)
     }
 
     /// The datasets of the older interfaces, which have no Vgroups.
@@ -549,7 +562,7 @@ impl<'a> Builder<'a> {
         }
         let name = format!("Data-Set-{reference}");
         let described = Described { kind: Kind::Data(index), name, group, datatype, big, attributes };
-        self.add(described, dimensions, body);
+        self.add(described, dimensions, body)?;
         self.count +=
             (0..shape.len()).filter(|&d| flags.get(d).is_some_and(|&f| f != 0) || texts.get(d + 1).is_some_and(|t| !t.is_empty())).count();
         Ok(())
@@ -640,7 +653,7 @@ impl<'a> Builder<'a> {
             if let &[byte] = chunked.fill.as_slice() {
                 chunked.fill = vec![byte; size];
             }
-            self.add(described, vec![rows, columns, colours], body);
+            self.add(described, vec![rows, columns, colours], body)?;
             if let Some(variable) = self.model.variables.last_mut() {
                 variable.array.turned = width != height;
             }
@@ -654,7 +667,7 @@ impl<'a> Builder<'a> {
             2 => vec![colours, rows, columns],
             n => return format_error(format!("its colours are in an unknown order ({n})")),
         };
-        self.add(described, dimensions, body);
+        self.add(described, dimensions, body)?;
         if let Some(variable) = self.model.variables.last_mut() {
             variable.array.fill = fill;
         }
