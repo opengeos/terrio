@@ -3153,6 +3153,8 @@ pub(crate) fn request_response(
     // Each response is counted for the URL asked, with the body sent.
     let (name, sent) = (stats_name_of(&Remote::Url(asked.to_string())), body.map_or(0, |b| b.len() as u64));
     let mut url = url.to_string();
+    // Where redirects led, which the reply to the last one may repeat too.
+    let mut hops = Vec::new();
     let (mut redirects, mut attempt) = (0, 0);
     loop {
         if cancelled() {
@@ -3222,6 +3224,7 @@ pub(crate) fn request_response(
             if !policy.allow(asked, &to) {
                 return Err(redirect_refused(policy, asked, &to));
             }
+            hops.push(to.clone());
             url = to;
             continue;
         }
@@ -3255,7 +3258,9 @@ pub(crate) fn request_response(
             return Err(over_cap(&url, cap));
         }
         if !(200..300).contains(&status) {
-            let text = quoted_reply(&data, &[asked, &url]);
+            // `url` is the URL asked, or the last one a redirect led to.
+            let names: Vec<&str> = std::iter::once(asked).chain(hops.iter().map(String::as_str)).collect();
+            let text = quoted_reply(&data, &names);
             return Err(Error::Http(format!("{}: status {status}: {text}", redact(&url))));
         }
         return Ok(JsonResponse { body: data, url });
@@ -5927,7 +5932,9 @@ pub(crate) mod tests {
     /// without a query stay as they are. Echoes that overlap (a name's query the start of
     /// another's, a value the start of another, a value repeated over itself) are redacted whole,
     /// whatever the names' order, and no part of a token is left at the excerpt's end, also when
-    /// an echo, raw or written with references, runs past the reply's first 4096 bytes.
+    /// an echo, raw or written with references, runs past the reply's first 4096 bytes. A refused
+    /// service request redirected three times is quoted without the query of any URL it was
+    /// redirected to.
     #[test]
     fn quoted_replies_show_the_requests_names_without_what_follows_their_query() {
         let key = "dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN";
@@ -6036,15 +6043,26 @@ pub(crate) mod tests {
         let quotes = format!("k.tif?sig=FAKE{}", "\"".repeat(1000));
         let quoted = quoted_reply(format!("<Key>k.tif?sig=FAKE{}</Key>", "&#34;".repeat(1000)).repeat(3).as_bytes(), &[&quotes]);
         assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));
-        let (base, _) = test_routes(vec![(
-            "/api".into(),
-            401,
-            Vec::new(),
-            br#"{"code":"Unauthorized","description":"invalid key for /api?key=FAKE-TOKEN"}"#.to_vec(),
-        )]);
+        let to = |path: &str| vec![("location".to_string(), path.to_string())];
+        let (base, _) = test_routes(vec![
+            ("/api".into(), 401, Vec::new(), br#"{"code":"Unauthorized","description":"invalid key for /api?key=FAKE-TOKEN"}"#.to_vec()),
+            ("/start".into(), 302, to("/hop?key=FAKE-FIRST"), Vec::new()),
+            ("/hop".into(), 302, to("/hop2?sig=FAKE-MIDDLE"), Vec::new()),
+            ("/hop2".into(), 302, to("/end?code=FAKE-LAST"), Vec::new()),
+            (
+                "/end".into(),
+                401,
+                Vec::new(),
+                br#"{"description":"invalid key, redirected from /hop?key=FAKE-FIRST and /hop2?sig=FAKE-MIDDLE to /end?code=FAKE-LAST"}"#
+                    .to_vec(),
+            ),
+        ]);
         let url = format!("{base}/api?key=FAKE-TOKEN");
         let error = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
         assert!(error.contains("invalid key for /api?<redacted>") && !error.contains("FAKE"), "{error}");
+        let error = request_response("GET", &format!("{base}/start"), None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
+        let quoted = "redirected from /hop?<redacted> and /hop2?<redacted> to /end?<redacted>";
+        assert!(error.contains(quoted) && !error.contains("FAKE"), "{error}");
     }
 
     /// A reply that repeats a value over itself, for far more bytes than an excerpt shows, is quoted
