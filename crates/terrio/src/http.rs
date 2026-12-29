@@ -2439,8 +2439,13 @@ fn redact(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// The bytes of a reply that [`excerpt`] draws from, beyond twice the longest echo it looks for.
+/// The bytes of a reply that [`excerpt`] draws from, beyond twice the longest echo it looks for, as
+/// long as XML references can make that echo ([`crate::vsi::listing::MAX_XML_REFERENCE`] bytes for
+/// each of its own).
 const MAX_QUOTE_SCAN: usize = 64 << 10;
+/// The most bytes of a reply that [`excerpt`] reads, whatever the length of the names: its memory
+/// is a small multiple of this.
+const MAX_QUOTE_READ: usize = 1 << 20;
 /// The most work [`excerpt`] does on a reply: what it looks for, times the bytes it looks in.
 const MAX_QUOTE_WORK: usize = 1 << 27;
 
@@ -2467,8 +2472,9 @@ fn echoes_redacted(text: &str, names: &[&str]) -> String {
 /// before the excerpt is cut, over as much of the reply as the excerpt draws from and the longest
 /// echo spans, so that an echo across the excerpt's end is not left in part. A service chooses its
 /// reply, and names too (a redirect's query), so the work is bounded: no more than
-/// [`MAX_QUOTE_SCAN`] bytes and two echoes of the reply are read, the excerpt ending early where
-/// they do not settle it, and a reply that would take more than [`MAX_QUOTE_WORK`] is not quoted.
+/// [`MAX_QUOTE_SCAN`] bytes and two echoes, as long as XML references can make them, are read of the
+/// reply, the excerpt ending early where they do not settle it, and a reply that would take more
+/// than [`MAX_QUOTE_READ`] bytes or [`MAX_QUOTE_WORK`] is not quoted.
 fn excerpt(body: &[u8], names: &[&str], limit: usize) -> String {
     let needles = echo_needles(names);
     let longest = needles.iter().map(|(_, needle)| needle.len()).max().unwrap_or(0);
@@ -2476,7 +2482,7 @@ fn excerpt(body: &[u8], names: &[&str], limit: usize) -> String {
     // needle's.
     let longest_escaped = longest.saturating_mul(crate::vsi::listing::MAX_XML_REFERENCE);
     let read = &body[..body.len().min(longest_escaped.saturating_mul(2).saturating_add(MAX_QUOTE_SCAN))];
-    if needles.len().saturating_mul(read.len()) > MAX_QUOTE_WORK {
+    if read.len() > MAX_QUOTE_READ || needles.len().saturating_mul(read.len()) > MAX_QUOTE_WORK {
         return "<redacted>".into();
     }
     let text = String::from_utf8_lossy(read);
@@ -6064,6 +6070,10 @@ pub(crate) mod tests {
         let url = format!("/search?{}", query.join("&"));
         assert_eq!(quoted_reply("denied FAKE00000001 ".repeat(1 << 16).as_bytes(), &[&url]), "<redacted>");
         assert_eq!(quoted_reply(b"denied FAKE00000001", &[&url]), "denied <redacted>");
+        // A name so long that its echoes take more than is read: none of the reply is shown.
+        let long = format!("k.tif?sig={}", "A".repeat(100_000));
+        assert_eq!(quoted_reply("denied ".repeat(1 << 18).as_bytes(), &[&long]), "<redacted>");
+        assert_eq!(quoted_reply(b"denied", &[&long]), "denied");
         // A token at each place around the end of what is read, after a run that hides all before it.
         let token = "FAKE-TOKEN-0123456789";
         let url = format!("/search?a={}&sig={token}", "a".repeat(40));
