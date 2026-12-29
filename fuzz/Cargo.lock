@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "bytemuck",
  "encoding_rs",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "geographiclib-rs",
  "libc",
