@@ -176,20 +176,14 @@ impl<'a> Builder<'a> {
     /// Counts text about to be copied as if it were read again: one long name can be that of many
     /// groups, dimensions and attributes, or in the path of many datasets.
     fn charge(&self, text: &str) -> Result<()> {
-        let repeats = |_| {
-            Error::Repeats(
-                "the records of the file's directory, and the names in them each time they are used, are together far larger than the file"
-                    .into(),
-            )
-        };
-        self.meta.charge(text.len() as u64).map_err(repeats)
+        self.meta.charge(text.len() as u64)
     }
 
     /// Goes on without a part of the file that is damaged or not read, and says so.
     fn kept<T>(&mut self, result: Result<T>, what: &str) -> Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
-            Err(error @ (Error::Other(_) | Error::Repeats(_))) => Err(error),
+            Err(error @ (Error::Other(_) | Error::Overrun(_))) => Err(error),
             Err(error) => {
                 let note = format!("{what} was left out: {error}");
                 self.charge(&note)?;

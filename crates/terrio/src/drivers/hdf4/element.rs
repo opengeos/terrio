@@ -108,7 +108,10 @@ impl<'a> Meta<'a> {
         // Records of a sound file don't overlap, and few are looked at more than once.
         let taken = self.taken.get().saturating_add(len);
         if taken > self.src.len().saturating_mul(4).saturating_add(MAX_META / 8) {
-            return Err(Error::TooLarge("the records of the file's directory overlap: together they are far larger than the file".into()));
+            return Err(Error::Overrun(
+                "the records of the file's directory, and the names in them each time they are used, are together far larger than the file"
+                    .into(),
+            ));
         }
         self.taken.set(taken);
         Ok(())
@@ -372,7 +375,7 @@ impl Directory {
             // One that is damaged is an error for those who read its array.
             match self.resolve(meta, (VDATA_BYTES, table.reference)).and_then(Body::in_this_file) {
                 Ok(body) => drop(self.tables.insert(table.reference, (table, body))),
-                Err(error @ Error::Other(_)) => return Err(error),
+                Err(error @ (Error::Other(_) | Error::Overrun(_))) => return Err(error),
                 Err(_) => {}
             }
         }

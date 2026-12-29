@@ -1,7 +1,7 @@
 //! The grids and swaths of HDF-EOS2, which the file's `StructMetadata` attributes describe.
 
 use super::source::{Error, Result};
-use crate::drivers::hdfeos::{Dim, Grid, Node, dims_of, parse_odl};
+use crate::drivers::hdfeos::{Dim, Grid, Node, Value, dims_of, parse_odl};
 
 /// The most fields read, and the most listed as merged. The HDF4 library opens files of up to 5,000
 /// datasets (`H4_MAX_NC_VARS`), and each can hold several merged fields.
@@ -131,8 +131,12 @@ fn merged_fields(node: &Node, dims: &[Dim], room: &mut Room) -> Result<Vec<(Stri
         for name in merged.list("FieldList") {
             room.merged = room.merged.checked_sub(1).ok_or_else(|| too_large(format!("merges more than {MAX_FIELDS} fields")))?;
             room.names(&[&name, dataset])?;
-            let names = fields.iter().find(|f| f.text("DataFieldName") == Some(&name)).map(|f| f.list("DimList")).unwrap_or_default();
-            let first = names.first().filter(|_| names.len() > 2).and_then(|n| dims.iter().find(|d| d.name == *n));
+            // Looked at in place: a long list can be that of many of these.
+            let names = fields.iter().find(|f| f.text("DataFieldName") == Some(&name)).and_then(|f| f.get("DimList"));
+            let first = match names {
+                Some(Value::List(names)) if names.len() > 2 => names.first().and_then(|n| dims.iter().find(|d| d.name == *n)),
+                _ => None,
+            };
             out.push((name, dataset.to_owned(), at));
             at = at.saturating_add(first.map_or(1, |d| d.size));
         }

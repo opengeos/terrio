@@ -584,7 +584,7 @@ fn repeated_special_metadata_and_chunk_part_lists_are_bounded() {
     for _ in 0..8 {
         match dir.bytes(&meta, (1963, 1)) {
             Ok(_) => hits += 1,
-            Err(Error::TooLarge(_)) => {
+            Err(Error::Overrun(_)) => {
                 refused = true;
                 break;
             }
@@ -683,10 +683,22 @@ fn a_long_name_of_a_group_of_many_datasets_is_refused() {
     assert_eq!((model.variables.len(), model.notes.len()), (2_000, 0));
     assert_eq!(model.variables[0].path[0], "group");
     // The path of each dataset has it: 120 MB, of a file of 100 KB.
-    // The file is refused too when few are past the limit, not opened without them.
     for datasets in [2_000, 150] {
         let model = Model::open(&file(&"g".repeat(60_000), datasets));
-        assert!(matches!(model, Err(Error::Repeats(_))), "{datasets}");
+        assert!(matches!(model, Err(Error::Overrun(_))), "{datasets}");
+    }
+    // Whatever goes past the limit, a name or a record read after them, a file never opens with
+    // some datasets left out for it.
+    for padding in (0..12_000).step_by(1_000) {
+        let mut data = file(&"g".repeat(60_000), 130);
+        // The shared dimensions, made longer by what follows them.
+        let at = 10 + 12;
+        assert_eq!(data[at..at + 4], [0x02, 0xbd, 0, 1]);
+        data[at + 8..at + 12].copy_from_slice(&(14_u32 + padding).to_be_bytes());
+        match Model::open(&data) {
+            Ok(model) => assert_eq!((model.variables.len(), model.notes.len()), (130, 0), "{padding}"),
+            Err(error) => assert!(matches!(error, Error::Overrun(_)), "{padding}: {error}"),
+        }
     }
     assert_eq!(Model::open(&file(&"g".repeat(60_000), 100)).unwrap().variables.len(), 100);
 }
