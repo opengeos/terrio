@@ -57,7 +57,7 @@ pub(super) struct Field {
 }
 
 impl Structure {
-    /// `None` when the text describes neither, an error when it describes far more than a file holds.
+    /// `None` when the text describes neither, an error when it goes past the limits above.
     pub fn parse(text: &str) -> Result<Option<Self>> {
         let mut room = Room { bytes: text.len().saturating_add(MAX_REPEATED), fields: MAX_FIELDS, merged: MAX_FIELDS };
         let root = parse_odl(text);

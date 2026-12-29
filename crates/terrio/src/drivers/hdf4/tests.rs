@@ -648,6 +648,11 @@ fn a_long_name_repeated_by_many_fields_is_refused() {
         "m".repeat(500_000)
     );
     assert!(matches!(open(&grid_of("grid", 1, &merged)), Err(crate::Error::ResourceLimit(why)) if why.contains("repeats names")));
+    let merged = format!(
+        "GROUP=MergedFields\nOBJECT=M\nMergedFieldName=\"m\"\nFieldList=({}\"b\")\nEND_OBJECT=M\nEND_GROUP=MergedFields\n",
+        "\"a\",".repeat(20_000)
+    );
+    assert!(matches!(open(&grid_of("grid", 1, &merged)), Err(crate::Error::ResourceLimit(why)) if why.contains("merges more than 16384")));
     assert!(matches!(open(&grid_of("grid", 20_000, "")), Err(crate::Error::ResourceLimit(why)) if why.contains("16384 fields")));
 }
 
@@ -688,7 +693,8 @@ fn a_long_name_of_a_group_of_many_datasets_is_refused() {
         assert!(matches!(model, Err(Error::Overrun(_))), "{datasets}");
     }
     // Whatever goes past the limit, a name or a record read after them, a file never opens with
-    // some datasets left out for it.
+    // some datasets left out for it. The record is read for each of the 130 datasets.
+    let (mut opened, mut refused) = (0, 0);
     for padding in (0..12_000).step_by(1_000) {
         let mut data = file(&"g".repeat(60_000), 130);
         // The shared dimensions, made longer by what follows them.
@@ -696,9 +702,16 @@ fn a_long_name_of_a_group_of_many_datasets_is_refused() {
         assert_eq!(data[at..at + 4], [0x02, 0xbd, 0, 1]);
         data[at + 8..at + 12].copy_from_slice(&(14_u32 + padding).to_be_bytes());
         match Model::open(&data) {
-            Ok(model) => assert_eq!((model.variables.len(), model.notes.len()), (130, 0), "{padding}"),
-            Err(error) => assert!(matches!(error, Error::Overrun(_)), "{padding}: {error}"),
+            Ok(model) => {
+                assert_eq!((model.variables.len(), model.notes.len()), (130, 0), "{padding}");
+                opened += 1;
+            }
+            Err(error) => {
+                assert!(matches!(error, Error::Overrun(_)), "{padding}: {error}");
+                refused += 1;
+            }
         }
     }
+    assert!(opened > 0 && refused > 0, "{opened} opened, {refused} refused");
     assert_eq!(Model::open(&file(&"g".repeat(60_000), 100)).unwrap().variables.len(), 100);
 }
