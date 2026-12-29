@@ -2439,40 +2439,74 @@ fn redact(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The bytes of a reply that [`excerpt`] draws from, beyond twice the longest echo it looks for, as
+/// long as XML references can make that echo ([`crate::vsi::listing::MAX_XML_REFERENCE`] bytes for
+/// each of its own).
+const MAX_QUOTE_SCAN: usize = 64 << 10;
+/// The most bytes of a reply that [`excerpt`] reads, whatever the length of the names: its memory
+/// is a small multiple of this.
+const MAX_QUOTE_READ: usize = 1 << 20;
+/// The most work [`excerpt`] does on a reply: what it looks for, times the bytes it looks in.
+const MAX_QUOTE_WORK: usize = 1 << 27;
+
 /// A service's reply quoted in an error: its first 300 bytes, with the request's own `names` shown
-/// as [`echoes_redacted`] shows them. They are redacted before the excerpt is cut, over as much of
-/// the reply as the excerpt draws from and the longest echo spans, so that an echo across the
-/// excerpt's end is not left in part, however long.
+/// as [`echoes_redacted`] shows them, however long the reply and its echoes (see [`excerpt`]).
 fn quoted_reply(body: &[u8], names: &[&str]) -> String {
-    let text = String::from_utf8_lossy(body);
+    excerpt(body, names, 300).trim().to_string()
+}
+
+/// The first 4096 bytes of `text`, a service's reply, without what follows the `?` or `#` of the
+/// request's own `names` (an object key, which may hold one, or a URL, whose query may hold a
+/// signature) wherever the reply repeats them: each echo, raw, XML-escaped (with entities or
+/// character references, `&quot;`, `&#34;`, `&#x22;`), percent-decoded or percent-encoded, is shown
+/// up to its `?` or `#` (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A
+/// parameter value long enough to be a credential (8 bytes or more) is redacted wherever else the
+/// reply repeats it, however it escapes the parameters around it. Echoes are found in `text` both
+/// as written and as XML reads it ([`xml_view`]), and those that overlap are redacted as one,
+/// whatever the order of `names`.
+fn echoes_redacted(text: &str, names: &[&str]) -> String {
+    excerpt(text.as_bytes(), names, 4096)
+}
+
+/// The first `limit` bytes of `body`, redacted as [`echoes_redacted`] says. Echoes are redacted
+/// before the excerpt is cut, over as much of the reply as the excerpt draws from and the longest
+/// echo spans, so that an echo across the excerpt's end is not left in part. A service chooses its
+/// reply, and names too (a redirect's query), so the work is bounded: no more than
+/// [`MAX_QUOTE_SCAN`] bytes and two echoes, as long as XML references can make them, are read of the
+/// reply, the excerpt ending early where they do not settle it, and a reply that would take more
+/// than [`MAX_QUOTE_READ`] bytes or [`MAX_QUOTE_WORK`] is not quoted.
+fn excerpt(body: &[u8], names: &[&str], limit: usize) -> String {
     let needles = echo_needles(names);
     let longest = needles.iter().map(|(_, needle)| needle.len()).max().unwrap_or(0);
+    // An echo written with XML references spans up to MAX_XML_REFERENCE bytes for each of its
+    // needle's.
+    let longest_escaped = longest.saturating_mul(crate::vsi::listing::MAX_XML_REFERENCE);
+    let read = &body[..body.len().min(longest_escaped.saturating_mul(2).saturating_add(MAX_QUOTE_SCAN))];
+    if read.len() > MAX_QUOTE_READ || needles.len().saturating_mul(read.len()) > MAX_QUOTE_WORK {
+        return "<redacted>".into();
+    }
+    let text = String::from_utf8_lossy(read);
+    let boundary = |at: usize| (0..=at.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
     let mut window = 4096;
     loop {
-        let end = (0..=window.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-        let (excerpt, consumed) = redacted(&text[..end], &echo_spans(&text[..end], &needles), 300);
-        // An echo written with XML references spans up to MAX_XML_REFERENCE bytes for each of its
-        // needle's.
-        let echo = if text[..end].contains('&') { longest.saturating_mul(crate::vsi::listing::MAX_XML_REFERENCE) } else { longest };
+        let end = boundary(window);
+        let mut spans = echo_spans(&text[..end], &needles);
+        let (excerpt, consumed) = redacted(&text[..end], &spans, limit);
+        let echo = if text[..end].contains('&') { longest_escaped } else { longest };
         // Each echo that starts in what the excerpt was read from ends within the window.
-        if end == text.len() || consumed.saturating_add(echo) <= end {
-            return excerpt.trim().to_string();
+        if (end == text.len() && read.len() == body.len()) || consumed.saturating_add(echo) <= end {
+            return excerpt;
+        }
+        if end == text.len() {
+            // An echo that starts after `settled` may run past what was read: only the text before
+            // it, and the echoes that start there, are shown.
+            let settled = boundary(end.saturating_sub(echo));
+            spans.retain(|&(start, _)| start < settled);
+            let stop = spans.last().map_or(settled, |&(_, last)| last.max(settled));
+            return redacted(&text[..stop], &spans, limit).0;
         }
         window *= 2;
     }
-}
-
-/// `text`, a service's reply, without what follows the `?` or `#` of the request's own `names` (an
-/// object key, which may hold one, or a URL, whose query may hold a signature) wherever the reply
-/// repeats them: each echo, raw, XML-escaped (with entities or character references, `&quot;`,
-/// `&#34;`, `&#x22;`), percent-decoded or percent-encoded, is shown up to its `?` or `#`
-/// (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter value long
-/// enough to be a credential (8 bytes or more) is redacted wherever else the reply repeats it,
-/// however it escapes the parameters around it. Echoes are found in `text` both as written and as
-/// XML reads it ([`xml_view`]), and those that overlap are redacted as one, whatever the order of
-/// `names`.
-fn echoes_redacted(text: &str, names: &[&str]) -> String {
-    redacted(text, &echo_spans(text, &echo_needles(names)), usize::MAX).0
 }
 
 /// What [`echoes_redacted`] looks for, in ASCII lowercase, each with the length of the separator
@@ -2605,7 +2639,7 @@ fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
     if text.contains('&') {
         let (view, referenced) = xml_view(text);
         if referenced {
-            let mut view_spans = merge_spans(find_spans(&view, needles));
+            let mut view_spans = find_spans(&view, needles);
             view_to_text(text, view_spans.iter_mut().flat_map(|(start, end)| [start, end]));
             spans.extend(view_spans);
         }
@@ -2613,14 +2647,49 @@ fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
     merge_spans(spans)
 }
 
-/// All occurrences of `needles` in `haystack`, each from the end of its separator to its own end.
+/// All occurrences of `needles` in `haystack`, each from the end of its separator to its own end,
+/// in order, those that overlap or touch merged. Each needle takes time linear in the haystack's
+/// length (Knuth, Morris and Pratt's search), and all of them one `usize` per haystack byte, also
+/// when a needle occurs at every byte, over itself.
 fn find_spans(haystack: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+    let haystack = haystack.as_bytes();
+    // The end of the longest span that starts at each byte, 0 where none does.
+    let mut ends = vec![0; haystack.len()];
+    // The length of the longest proper prefix of the needle that ends each of its prefixes.
+    let mut borders: Vec<usize> = Vec::new();
     for (separator, needle) in needles {
-        let mut from = 0;
-        while let Some(at) = haystack[from..].find(needle.as_str()).map(|i| from + i) {
-            spans.push((at + separator, at + needle.len()));
-            from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
+        let needle = needle.as_bytes();
+        if needle.len() > haystack.len() || needle.len() <= *separator {
+            continue;
+        }
+        borders.clear();
+        borders.push(0);
+        let mut matched = 0;
+        for &byte in &needle[1..] {
+            while matched > 0 && needle[matched] != byte {
+                matched = borders[matched - 1];
+            }
+            matched += usize::from(needle[matched] == byte);
+            borders.push(matched);
+        }
+        matched = 0;
+        for (at, &byte) in haystack.iter().enumerate() {
+            while matched > 0 && needle[matched] != byte {
+                matched = borders[matched - 1];
+            }
+            matched += usize::from(needle[matched] == byte);
+            if matched == needle.len() {
+                let start = at + 1 - needle.len() + separator;
+                ends[start] = ends[start].max(at + 1);
+                matched = borders[matched - 1];
+            }
+        }
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ends.into_iter().enumerate().filter(|&(_, end)| end > 0) {
+        match spans.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => spans.push((start, end)),
         }
     }
     spans
@@ -5976,6 +6045,77 @@ pub(crate) mod tests {
         let url = format!("{base}/api?key=FAKE-TOKEN");
         let error = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
         assert!(error.contains("invalid key for /api?<redacted>") && !error.contains("FAKE"), "{error}");
+    }
+
+    /// A reply that repeats a value over itself, for far more bytes than an excerpt shows, is quoted
+    /// from its first part, in time and memory that do not grow with its length; one with more
+    /// names than can be looked for is not quoted. Wherever what is read of the reply ends, no part
+    /// of a token is left.
+    #[test]
+    fn quoting_a_reply_that_repeats_the_requests_names_over_themselves_is_bounded() {
+        let started = std::time::Instant::now();
+        let run = "a".repeat(4000);
+        let url = format!("http://127.0.0.1:9/search?token={run}");
+        for reply in ["a", "&#97;"] {
+            let body = reply.repeat((16 << 20) / reply.len());
+            assert_eq!(quoted_reply(body.as_bytes(), &[&url]), "<redacted>", "{reply}");
+            assert_eq!(echoes_redacted(&body, &[&url]), "<redacted>", "{reply}");
+        }
+        // Many values, each an echo at every byte.
+        let query: Vec<String> = (0..200).map(|i| format!("k{i}={}", "a".repeat(100 + i))).collect();
+        let url = format!("/search?{}", query.join("&"));
+        assert_eq!(quoted_reply(&b"a".repeat(16 << 20), &[&url]), "<redacted>");
+        // More names than are looked for: none of the reply is shown.
+        let query: Vec<String> = (0..20_000).map(|i| format!("FAKE{i:08}")).collect();
+        let url = format!("/search?{}", query.join("&"));
+        assert_eq!(quoted_reply("denied FAKE00000001 ".repeat(1 << 16).as_bytes(), &[&url]), "<redacted>");
+        assert_eq!(quoted_reply(b"denied FAKE00000001", &[&url]), "denied <redacted>");
+        // A name so long that its echoes take more than is read: none of the reply is shown.
+        let long = format!("k.tif?sig={}", "A".repeat(100_000));
+        assert_eq!(quoted_reply("denied ".repeat(1 << 18).as_bytes(), &[&long]), "<redacted>");
+        assert_eq!(quoted_reply(b"denied", &[&long]), "denied");
+        // A token at each place around the end of what is read, after a run that hides all before it.
+        let token = "FAKE-TOKEN-0123456789";
+        let url = format!("/search?a={}&sig={token}", "a".repeat(40));
+        for (separator, escaped) in [("-", 1), ("&", crate::vsi::listing::MAX_XML_REFERENCE)] {
+            let longest = url.len() * escaped;
+            for back in (0..longest + 200).step_by(7) {
+                let read = MAX_QUOTE_SCAN + 2 * (url.len() - "/search".len()) * crate::vsi::listing::MAX_XML_REFERENCE;
+                let body = format!("{}{separator}{token} {}", "a".repeat(read - back), "z".repeat(1 << 17));
+                let quoted = quoted_reply(body.as_bytes(), &[&url]);
+                assert!(quoted.starts_with("<redacted>") && !quoted.contains("FAKE"), "{separator} {back}: {quoted}");
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    }
+
+    /// [`find_spans`] finds what a search at every byte finds, for needles that overlap themselves
+    /// and each other.
+    #[test]
+    fn echo_spans_are_those_a_search_at_every_byte_finds() {
+        let mut state = 1u32;
+        let mut text = |length: usize| -> String {
+            (0..length)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ['a', 'b', 'é'][(state >> 24) as usize % 3]
+                })
+                .collect()
+        };
+        for round in 0..2000 {
+            let haystack = text(round % 60);
+            let needles: Vec<(usize, String)> = (0..3).map(|i| (0, text(1 + (round + i) % 6))).collect();
+            let mut found = Vec::new();
+            for (_, needle) in &needles {
+                found.extend(
+                    haystack
+                        .char_indices()
+                        .filter(|&(at, _)| haystack[at..].starts_with(needle.as_str()))
+                        .map(|(at, _)| (at, at + needle.len())),
+                );
+            }
+            assert_eq!(find_spans(&haystack, &needles), merge_spans(found), "{haystack} {needles:?}");
+        }
     }
 
     #[test]
