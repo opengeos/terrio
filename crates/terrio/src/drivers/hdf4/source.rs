@@ -15,6 +15,9 @@ pub(super) enum Error {
     Unsupported(String),
     /// More memory than there is, or than a sound file needs.
     TooLarge(String),
+    /// Names that repeat into far more text than the file has. An error of the file, whichever
+    /// part of it the last of them is in.
+    Repeats(String),
     /// Bytes past the end of the file.
     Truncated { at: u64 },
     /// An error of the system or the server, or a read that was cancelled.
@@ -26,7 +29,7 @@ pub(super) type Result<T> = std::result::Result<T, Error>;
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Format(m) | Self::Unsupported(m) | Self::TooLarge(m) => f.write_str(m),
+            Self::Format(m) | Self::Unsupported(m) | Self::TooLarge(m) | Self::Repeats(m) => f.write_str(m),
             Self::Truncated { at } => write!(f, "the file ends early (data at byte {at} is past its end)"),
             Self::Other(e) => e.fmt(f),
         }
@@ -51,7 +54,7 @@ impl Error {
         match self {
             Self::Other(e) => e,
             Self::Unsupported(m) => crate::Error::Unsupported(format!("{name}: {m}")),
-            Self::TooLarge(m) => crate::Error::ResourceLimit(format!("{name}: {m}")),
+            Self::TooLarge(m) | Self::Repeats(m) => crate::Error::ResourceLimit(format!("{name}: {m}")),
             e => crate::Error::InvalidData(format!("{name}: {e}")),
         }
     }

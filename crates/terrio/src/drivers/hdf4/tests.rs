@@ -641,7 +641,7 @@ fn a_long_name_repeated_by_many_fields_is_refused() {
     // Each field's name holds its grid's: these would be 2 GB of names, of a file under 1 MB.
     let text = grid_of(&"p".repeat(500_000), 4_000, "");
     assert!(matches!(open(&text), Err(crate::Error::ResourceLimit(why)) if why.contains("repeats names")));
-    // The dataset fields are merged in is kept with each of them.
+    // Each merged field keeps the name of the dataset that holds it.
     let list = "\"a\",".repeat(8_000);
     let merged = format!(
         "GROUP=MergedFields\nOBJECT=M\nMergedFieldName=\"{}\"\nFieldList=({list}\"b\")\nEND_OBJECT=M\nEND_GROUP=MergedFields\n",
@@ -653,19 +653,18 @@ fn a_long_name_repeated_by_many_fields_is_refused() {
 
 #[test]
 fn a_long_name_of_a_group_of_many_datasets_is_refused() {
-    const DATASETS: u16 = 2_000;
-    let file = |name: &str| {
+    let file = |name: &str, datasets: u16| {
         let shape = [0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 106, 0, 1];
-        let mut group = DATASETS.to_be_bytes().to_vec();
-        group.extend((0..DATASETS).flat_map(|_| 720_u16.to_be_bytes()));
-        group.extend((1..=DATASETS).flat_map(u16::to_be_bytes));
+        let mut group = datasets.to_be_bytes().to_vec();
+        group.extend((0..datasets).flat_map(|_| 720_u16.to_be_bytes()));
+        group.extend((1..=datasets).flat_map(u16::to_be_bytes));
         group.extend((name.len() as u16).to_be_bytes());
         group.extend(name.as_bytes());
         // No class, nothing that extends it, version 3.
         group.extend([0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]);
         let dataset: Vec<u8> = [701_u16, 1, 702, 1].into_iter().flat_map(u16::to_be_bytes).collect();
         let mut elements: Vec<(u16, u16, &[u8])> = vec![(106, 1, &[1, 21, 8, 1]), (701, 1, &shape), (702, 1, &[7]), (1965, 1, &group)];
-        elements.extend((1..=DATASETS).map(|n| (720, n, dataset.as_slice())));
+        elements.extend((1..=datasets).map(|n| (720, n, dataset.as_slice())));
         let mut out = vec![0x0e, 3, 0x13, 1];
         out.extend((elements.len() as u16).to_be_bytes());
         out.extend(0_u32.to_be_bytes());
@@ -680,10 +679,14 @@ fn a_long_name_of_a_group_of_many_datasets_is_refused() {
         elements.iter().for_each(|(.., bytes)| out.extend(*bytes));
         out
     };
-    let model = Model::open(&file("group")).unwrap();
+    let model = Model::open(&file("group", 2_000)).unwrap();
     assert_eq!((model.variables.len(), model.notes.len()), (2_000, 0));
     assert_eq!(model.variables[0].path[0], "group");
     // The path of each dataset has it: 120 MB, of a file of 100 KB.
-    let model = Model::open(&file(&"g".repeat(60_000)));
-    assert!(matches!(model, Err(Error::TooLarge(why)) if why.contains("names repeat")));
+    // The file is refused too when few are past the limit, not opened without them.
+    for datasets in [2_000, 150] {
+        let model = Model::open(&file(&"g".repeat(60_000), datasets));
+        assert!(matches!(model, Err(Error::Repeats(_))), "{datasets}");
+    }
+    assert_eq!(Model::open(&file(&"g".repeat(60_000), 100)).unwrap().variables.len(), 100);
 }

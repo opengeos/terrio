@@ -3,7 +3,8 @@
 use super::source::{Error, Result};
 use crate::drivers::hdfeos::{Dim, Grid, Node, dims_of, parse_odl};
 
-/// The most fields read, and the most listed as merged. HDF4 files hold at most 5,000 datasets.
+/// The most fields read, and the most listed as merged. The HDF4 library opens files of up to 5,000
+/// datasets (`H4_MAX_NC_VARS`).
 const MAX_FIELDS: usize = 1 << 14;
 /// How many more bytes than the text has the names copied from it may take: each field keeps its
 /// grid's name, and one long name can be that of many.
@@ -89,12 +90,12 @@ impl Structure {
                     let geo = longitudes.get(wanted).filter(|_| longitudes.len() == 2).map(String::as_str);
                     geo.is_some_and(|geo| dim == geo || maps.contains(&(geo, dim)))
                 };
-                let merged = merged_fields(node, &dims, &mut room)?;
+                let stored_together = merged_fields(node, &dims, &mut room)?;
                 let sizes = dims;
                 for field in children(node, "DataField") {
                     let Some(name) = field.text("DataFieldName") else { continue };
                     let dims = field.list("DimList");
-                    let merged = merged.iter().find(|m| m.0 == name);
+                    let merged = stored_together.iter().find(|m| m.0 == name);
                     room.fields = room.fields.checked_sub(1).ok_or_else(|| too_large(format!("has more than {MAX_FIELDS} fields")))?;
                     room.names(&[parent, name, merged.map_or("", |m| &m.1)])?;
                     let place = |wanted| dims.iter().position(|d| along(d, wanted));

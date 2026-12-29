@@ -176,14 +176,15 @@ impl<'a> Builder<'a> {
     /// Counts text about to be copied as if it were read again: one long name can be that of many
     /// groups, dimensions and attributes, or in the path of many datasets.
     fn charge(&self, text: &str) -> Result<()> {
-        self.meta.charge(text.len() as u64)
+        let repeats = |_| Error::Repeats("the names in the file's directory repeat: together they are far larger than the file".into());
+        self.meta.charge(text.len() as u64).map_err(repeats)
     }
 
     /// Goes on without a part of the file that is damaged or not read, and says so.
     fn kept<T>(&mut self, result: Result<T>, what: &str) -> Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
-            Err(Error::Other(error)) => Err(Error::Other(error)),
+            Err(error @ (Error::Other(_) | Error::Repeats(_))) => Err(error),
             Err(error) => {
                 let note = format!("{what} was left out: {error}");
                 self.charge(&note)?;
@@ -461,6 +462,7 @@ impl<'a> Builder<'a> {
         // The values of one record: their number is known from what was written.
         let row = shape.iter().skip(1).fold(datatype.size() as u64, |n, &len| n.saturating_mul(len)).max(1);
         let mut dimensions = Vec::new();
+        let mut growing = None;
         for (d, &len) in shape.iter().enumerate() {
             let Some(vgroup) = named.get(d).and_then(|r| self.vgroups.get(r)) else {
                 dimensions.push(self.unnamed_dimension(len));
@@ -469,7 +471,7 @@ impl<'a> Builder<'a> {
             self.charge(&vgroup.name)?;
             let name = vgroup.name.clone();
             let len = if vgroup.class == "UDim0.0" && d == 0 {
-                self.growing.push((self.model.variables.len(), vgroup.reference));
+                growing = Some(vgroup.reference);
                 let records = self.records.entry(vgroup.reference).or_default();
                 *records = (*records).max(len).max(body.len() / row);
                 *records
@@ -480,7 +482,10 @@ impl<'a> Builder<'a> {
         }
         let kind = Kind::Data(index);
         let described = Described { kind, name: vgroup.name.clone(), group: group.unwrap_or(0), datatype, big, attributes };
-        self.add(described, dimensions, body)
+        let n = self.model.variables.len();
+        self.add(described, dimensions, body)?;
+        self.growing.extend(growing.map(|reference| (n, reference)));
+        Ok(())
     }
 
     /// The datasets of the older interfaces, which have no Vgroups.
