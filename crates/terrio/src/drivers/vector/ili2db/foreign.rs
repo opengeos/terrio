@@ -117,6 +117,15 @@ fn abstract_base(
         }
         check_known(catalog, *c, "an abstract class of another model")?;
     }
+    // `catalog.chain` stops without an error at a base that is not given; the attributes above it would be lost.
+    if chain.last().is_some_and(|c| c.class.extends.is_some()) {
+        return Err(unsupported(&what));
+    }
+    // An association of the base topic that points to one of these classes would be dropped.
+    let named = |t: &str| chain.iter().any(|c| t.rsplit('.').next() == Some(c.class.name.as_str()));
+    if base_topic.associations.iter().any(|a| a.roles.iter().any(|r| r.targets.iter().any(|t| named(t)))) {
+        return Err(unsupported(&what));
+    }
     let bt = catalog.models[bm].topics.iter().position(|x| x.name == base_topic.name).expect("a topic of the model");
     let held = out.subs.entry((m, topic.name.clone())).or_default();
     for (k, c) in chain.iter().enumerate().rev() {

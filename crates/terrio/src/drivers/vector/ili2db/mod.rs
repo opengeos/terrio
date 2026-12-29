@@ -399,6 +399,8 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 // The topic that is written whole writes them in its own round.
                 let (bm, bt) = s.at;
                 if !foreign.whole.contains(&(bm, catalog.models[bm].topics[bt].name.clone())) && ili_names.insert(s.class.name.clone()) {
+                    // It has no table, but its name is taken: an enumeration table that repeats it is renamed.
+                    take(&s.table)?;
                     members.push(Member {
                         ili: s.class.name.clone(),
                         name: s.table.clone(),
@@ -2472,6 +2474,21 @@ mod tests {
         let body = "CLASS B EXTENDS Lib.LT.Z = b : TEXT*5; END B; CLASS E (ABSTRACT) EXTENDS Lib.LT.A1 = e : TEXT*5; END E;";
         let e = main(body).unwrap_err().to_string();
         assert!(e.contains("not supported yet"), "{body}: {e}");
+        // A chain whose last class extends one that is not given, and an association on an abstract ancestor, would lose what they hold.
+        for libs in [
+            "CLASS A0 (ABSTRACT) EXTENDS INTERLIS.METAOBJECT = a0 : TEXT*5; END A0;",
+            "CLASS A0 (ABSTRACT) = a0 : TEXT*5; END A0; CLASS Z = END Z; ASSOCIATION R = p -- {0..1} Z; c -- {0..*} A0; END R;",
+        ] {
+            let lib = (
+                "Lib.ili".to_string(),
+                format!("INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = {libs} END LT; END Lib.").into_bytes(),
+            );
+            let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = CLASS B EXTENDS Lib.LT.A0 = b : TEXT*5; END B; END T; END M.";
+            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.as_bytes().to_vec()), lib])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not supported yet"), "{libs}: {e}");
+        }
     }
 
     #[test]
