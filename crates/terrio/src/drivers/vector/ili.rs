@@ -2597,6 +2597,22 @@ impl Catalog {
         }
     }
 
+    /// The structure an attribute of type `ty` has as its type, alone or in a `BAG` or a `LIST`, wherever it is declared.
+    pub(crate) fn structure_of<'a>(&'a self, scope: Scope<'a>, ty: &Type) -> Option<ClassRef<'a>> {
+        let name = match ty {
+            Type::Named(name) => name,
+            Type::Collection(of) => match &**of {
+                Type::Named(name) => name,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        match self.lookup(scope, name) {
+            Ok(Defined::Structure(c)) if c.class.is_structure => Some(c),
+            _ => None,
+        }
+    }
+
     /// The class of a topic that `name` stands for in `scope`, together with the entry topic named by
     /// `name` (before walking `TOPIC ... EXTENDS`), when it is in another topic or in another model that
     /// the model of `scope` imports.

@@ -48,6 +48,7 @@ pub(super) enum Place {
 }
 
 /// A column that an embedded association adds to a table.
+#[derive(Clone)]
 pub(super) struct Key {
     /// The class of the topic whose attributes the column follows.
     pub holder: usize,

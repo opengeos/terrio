@@ -86,6 +86,55 @@ fn check_known(catalog: &Catalog, found: ClassRef<'_>, what: &str) -> Result<()>
     Ok(())
 }
 
+/// The structures that the attributes of a class of an imported model have as their types, if the other attributes are of known
+/// types. A structure of a topic is added to what its topic writes (with the structures it extends or holds); one outside a
+/// topic is found with the rest by `structures::used_foreign`.
+fn check_attributes<'a>(catalog: &'a Catalog, found: ClassRef<'a>, what: &str) -> Result<Vec<ClassRef<'a>>> {
+    let scope = Scope { model: found.model, topic: found.topic };
+    let mut structures = Vec::new();
+    for a in found.class.attributes.iter().filter(|a| !a.transient) {
+        if let Some(s) = catalog.structure_of(scope, &a.ty) {
+            structures.push(s);
+        } else if !matches!(catalog.kind(scope, &a.ty), Ok(k) if k != Kind::Json) {
+            return Err(unsupported(format_args!("{what} that has a list or a type that is not known ({}.{})", found.class.name, a.name)));
+        }
+    }
+    Ok(structures)
+}
+
+fn bm_of(catalog: &Catalog, c: &ClassRef<'_>) -> usize {
+    catalog.models.iter().position(|x| x.name == c.model.name).expect("a model of the catalog")
+}
+
+/// A structure of a topic that an abstract class uses is written by its topic, with the structures it extends and holds.
+fn add_structure(catalog: &Catalog, first: ClassRef<'_>, out: &mut Foreign) -> Result<()> {
+    let Some(topic) = first.topic else { return Ok(()) };
+    super::check_topic(topic)?;
+    let bm = catalog.models.iter().position(|x| x.name == first.model.name).expect("a model of the catalog");
+    let here = |c: &ClassRef<'_>| c.model.name == first.model.name && c.topic.map(|t| &t.name) == Some(&topic.name);
+    let mut work = vec![first];
+    while let Some(c) = work.pop() {
+        if !out.used.entry((bm, topic.name.clone())).or_default().insert(c.class.name.clone()) {
+            continue;
+        }
+        let what = format!("a structure of another model that extends or holds one of another topic or model ({})", c.class.name);
+        for base in catalog.chain(c)?.into_iter().skip(1) {
+            if !here(&base) {
+                return Err(unsupported(&what));
+            }
+            work.push(base);
+        }
+        for held in check_attributes(catalog, c, "a structure of another model")? {
+            // A structure outside a topic is written by its own round.
+            if held.topic.is_some() && !here(&held) {
+                return Err(unsupported(&what));
+            }
+            work.push(held);
+        }
+    }
+    Ok(())
+}
+
 /// A class that extends an abstract class of another model (or topic): `ili2gpkg` gives the abstract classes above it no table
 /// and writes their attributes as columns of the table of the class, as it does inside a topic. The abstract classes are added
 /// to the topic of the class, each extending the one above it, and each read where it is declared.
@@ -110,12 +159,13 @@ fn abstract_base(
     if mains.contains(&bm) || entry_topic.extends.is_some() || base_topic.extends.is_some() {
         return Err(unsupported(&what));
     }
+    let mut structures = Vec::new();
     for c in &chain {
         let same_topic = c.model.name == found.model.name && c.topic.map(|x| &x.name) == Some(&base_topic.name);
         if !(c.class.is_abstract && !c.class.is_structure && !c.class.extended && !c.class.has_oid && same_topic) {
             return Err(unsupported(&what));
         }
-        check_known(catalog, *c, "an abstract class of another model")?;
+        structures.extend(check_attributes(catalog, *c, "an abstract class of another model")?);
     }
     // `catalog.chain` stops without an error at a base that is not given; the attributes above it would be lost.
     if chain.last().is_some_and(|c| c.class.extends.is_some()) {
@@ -125,6 +175,20 @@ fn abstract_base(
     let named = |t: &str| chain.iter().any(|c| t.rsplit('.').next() == Some(c.class.name.as_str()));
     if base_topic.associations.iter().any(|a| a.roles.iter().any(|r| r.targets.iter().any(|t| named(t)))) {
         return Err(unsupported(&what));
+    }
+    for s in &structures {
+        add_structure(catalog, *s, out)?;
+    }
+    // A structure that extends one of those used and is not used itself would be written by `ili2gpkg` too.
+    for s in &structures {
+        let Some(topic) = s.topic else { continue };
+        let used = &out.used[&(bm_of(catalog, s), topic.name.clone())];
+        for c in topic.classes.iter().filter(|c| c.is_structure && !used.contains(&c.name)) {
+            let base = c.extends.as_deref().map(|e| e.rsplit('.').next().unwrap_or(e));
+            if base.is_some_and(|b| used.contains(b)) {
+                return Err(unsupported(format_args!("a structure that another structure of its topic extends ({})", c.name)));
+            }
+        }
     }
     let bt = catalog.models[bm].topics.iter().position(|x| x.name == base_topic.name).expect("a topic of the model");
     let held = out.subs.entry((m, topic.name.clone())).or_default();

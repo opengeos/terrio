@@ -5,9 +5,10 @@
 //! column, and an attribute that has it as its type (alone, or in a `BAG` or a `LIST`) is no column of the class: the table of
 //! the structure gets a column that refers to the table of the class. The cardinality changes nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use super::associations::Key;
+use super::foreign::{Foreign, Sub};
 use super::inheritance::Plan;
 use super::{Result, names, unsupported};
 use crate::Error;
@@ -71,26 +72,28 @@ pub(super) fn foreign(catalog: &Catalog, at: Scope<'_>, attribute: &Attribute) -
 /// through each other: (model, place among its classes), in the order of the catalog.
 /// Refuses a structure of an imported model that uses a structure of a third model, and a structure of a main model used by
 /// another main model, regardless of file or header order.
-pub(super) fn used_foreign(
-    catalog: &Catalog,
-    mains: &[usize],
-    foreign_used: &BTreeMap<(usize, String), BTreeSet<String>>,
-) -> Result<BTreeSet<(usize, usize)>> {
+pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize], foreign: &Foreign) -> Result<BTreeSet<(usize, usize)>> {
+    let foreign_used = &foreign.used;
     let mut used = BTreeSet::new();
-    let mut work: Vec<(usize, Option<&Topic>, &Class)> = Vec::new();
+    // The last is whether the class is an abstract one of an imported model, whose attributes are columns of a main class.
+    let mut work: Vec<(usize, Option<&Topic>, &Class, bool)> = Vec::new();
     for &m in mains {
         let model = &catalog.models[m];
-        work.extend(model.classes.iter().map(|c| (m, None, c)));
-        work.extend(model.topics.iter().flat_map(|t| t.classes.iter().map(move |c| (m, Some(t), c))));
+        work.extend(model.classes.iter().map(|c| (m, None, c, false)));
+        work.extend(model.topics.iter().flat_map(|t| t.classes.iter().map(move |c| (m, Some(t), c, false))));
     }
     for (&(m, ref topic_name), class_names) in foreign_used {
         if mains.contains(&m) {
             continue;
         }
         let Some(topic) = catalog.models[m].topics.iter().find(|t| t.name == *topic_name) else { continue };
-        work.extend(topic.classes.iter().filter(|c| class_names.contains(&c.name)).map(|c| (m, Some(topic), c)));
+        work.extend(topic.classes.iter().filter(|c| class_names.contains(&c.name)).map(|c| (m, Some(topic), c, false)));
     }
-    while let Some((m, topic, class)) = work.pop() {
+    for sub in foreign.subs.values().flatten().filter(|s| s.ancestor) {
+        let (bm, bt) = sub.at;
+        work.push((bm, Some(&catalog.models[bm].topics[bt]), &sub.class, true));
+    }
+    while let Some((m, topic, class, ancestor)) = work.pop() {
         let at = Scope { model: &catalog.models[m], topic };
         for attribute in class.attributes.iter().filter(|a| !a.transient) {
             let Some(found) = named(attribute).and_then(|n| catalog.model_structure(at, n)) else { continue };
@@ -100,7 +103,7 @@ pub(super) fn used_foreign(
             }
             let Some(fm) = catalog.models.iter().position(|x| x.name == found.model.name) else { continue };
             if fm != m {
-                if !mains.contains(&m) {
+                if !mains.contains(&m) && !ancestor {
                     return Err(unsupported(if topic.is_some() {
                         "a class of an imported model that uses a structure of another model"
                     } else if mains.contains(&fm) {
@@ -115,7 +118,7 @@ pub(super) fn used_foreign(
             }
             let Some(c) = catalog.models[fm].classes.iter().position(|c| c.name == found.class.name) else { continue };
             if used.insert((fm, c)) {
-                work.push((fm, None, &catalog.models[fm].classes[c]));
+                work.push((fm, None, &catalog.models[fm].classes[c], false));
             }
         }
     }
@@ -126,6 +129,14 @@ pub(super) fn used_foreign(
 pub(super) struct ExternalKeys<'a> {
     pub outside: &'a mut [Vec<Key>],
     pub foreign: &'a mut HashMap<(String, usize), Vec<Key>>,
+    /// The columns of the structures of the topics of other models, by model, topic and name of the structure.
+    pub topics: &'a mut HashMap<(String, String, String), Vec<Key>>,
+}
+
+/// The classes of a topic that are its own, and those of other topics and models added after them.
+pub(super) struct Classes<'a> {
+    pub own: usize,
+    pub subs: &'a [Sub],
 }
 
 /// For each structure table of the topic: the columns that refer to the tables of the classes that use it, in the order the
@@ -138,10 +149,11 @@ pub(super) fn keys(
     model: &Model,
     plan: &Plan,
     named: &[String],
-    own_classes: usize,
+    classes: Classes<'_>,
     external: &mut ExternalKeys<'_>,
 ) -> Result<Vec<Vec<Key>>> {
     let topic = scope.topic.expect("a topic");
+    let Classes { own: own_classes, subs } = classes;
     let n = topic.classes.len();
     let model_name = model.name.as_str();
     let mut keys: Vec<Vec<Key>> = (0..n).map(|_| Vec::new()).collect();
@@ -154,7 +166,15 @@ pub(super) fn keys(
             let local = target(topic, model_name, attribute);
             let other =
                 if local.is_none() && outside_of(model, topic, attribute).is_none() { foreign(catalog, scope, attribute) } else { None };
-            let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)).or(other.as_ref().map(|f| f.1)) else { continue };
+            let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)).or(other.as_ref().map(|f| f.1)) else {
+                if catalog.structure_of(scope, &attribute.ty).is_some() {
+                    return Err(unsupported(format_args!(
+                        "an attribute typed by a structure of a topic of another model ({}.{})",
+                        class.name, attribute.name
+                    )));
+                }
+                continue;
+            };
             let structures = if local.is_some() { plan.tables_holding(structure) } else { vec![structure] };
             for k in structures {
                 for j in plan.tables_holding(i) {
@@ -173,6 +193,36 @@ pub(super) fn keys(
                         _ if local.is_some() => keys[k].push(key),
                         Some(f) => external.foreign.entry(f.clone()).or_default().push(key),
                         None => external.outside[k].push(key),
+                    }
+                }
+            }
+        }
+    }
+    // An abstract class of another model has no table: each class that has its attributes gets a column in the table of the structure.
+    for (k, sub) in subs.iter().enumerate().filter(|(_, s)| s.ancestor) {
+        let i = own_classes + k;
+        let (bm, bt) = sub.at;
+        let at = Scope { model: &catalog.models[bm], topic: Some(&catalog.models[bm].topics[bt]) };
+        for attribute in sub.class.attributes.iter().filter(|a| !a.transient) {
+            let Some(found) = catalog.structure_of(at, &attribute.ty) else { continue };
+            for j in plan.tables_holding(i) {
+                let table = names::shorten(&named[j], MAX_TABLE)?;
+                let role = format!("{table}_{}", names::shorten(&attribute.name.to_ascii_lowercase(), MAX_COLUMN - table.len() - 1)?);
+                let key = Key {
+                    holder: i,
+                    ili: format!("{}.{}", sub.class.name, attribute.name),
+                    role,
+                    target: named[j].clone(),
+                    not_null: false,
+                    last: true,
+                };
+                match found.topic {
+                    Some(t) => {
+                        external.topics.entry((found.model.name.clone(), t.name.clone(), found.class.name.clone())).or_default().push(key)
+                    }
+                    None => {
+                        let place = found.model.classes.iter().position(|c| c.name == found.class.name).expect("a class of its model");
+                        external.foreign.entry((found.model.name.clone(), place)).or_default().push(key);
                     }
                 }
             }
