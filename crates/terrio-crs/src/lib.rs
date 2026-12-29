@@ -1,19 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2000, Frank Warmerdam
 // SPDX-FileCopyrightText: Copyright (c) 2008-2013, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2018, Even Rouault <even dot rouault at spatialys dot com>
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 //
 // Derived from (translated to Rust and modified):
 //   GDAL v3.12.1:
 //     ogr/ogrct.cpp
+//   PROJ 9.9.1 (the paths between geoid models and the order of their operations):
+//     src/iso19111/operation/coordinateoperationfactory.cpp
 //
 // Written to match the behavior of:
 //   GDAL v3.13.3:
 //     ogr/ogrspatialreference.cpp
 //   PROJ 9.8.1:
 //     src/trans.cpp
-//   PROJ 9.9.1:
-//     src/iso19111/operation/coordinateoperationfactory.cpp
 // No code is translated from these sources.
 
 //! Coordinate reference systems and transformations between them.
@@ -2594,7 +2595,7 @@ struct Heights {
     dst: Side,
     /// The geographic 3D CRSs of two compound CRSs, which PROJ goes through between their geoid
     /// models.
-    ends: Option<Ends>,
+    ends: Option<GeographicEnds>,
     /// Whether PROJ goes from a geoid model to another on the same CRS only.
     shared: bool,
     /// Routes between the ellipsoidal CRSs, built when first used.
@@ -2607,7 +2608,7 @@ struct Heights {
 }
 
 /// The geographic 3D CRSs of a source and a target compound CRS.
-struct Ends {
+struct GeographicEnds {
     src: Def,
     dst: Def,
     /// Whether each has a 3D version in the EPSG dataset. When one CRS alone has none, PROJ also
@@ -2791,7 +2792,7 @@ fn def_of(code: u32) -> Option<Def> {
 impl Heights {
     fn new(src: &Def, dst: &Def, all: bool) -> Self {
         let (from, to) = (Side::new(src, true, all), Side::new(dst, false, all));
-        let ends = if from.models.is_empty() || to.models.is_empty() { None } else { Ends::new(src, dst) };
+        let ends = if from.models.is_empty() || to.models.is_empty() { None } else { GeographicEnds::new(src, dst) };
         let mut h = Heights { src: from, dst: to, ends, shared: false, links: Default::default(), common: Default::default(), all };
         // Two geoid models on one CRS make a transformation between the vertical CRSs, which PROJ
         // runs in that CRS, unless it can go through both geographic 3D CRSs.
@@ -2812,7 +2813,7 @@ impl Heights {
             [src.area(), vertical(src), dst.area(), vertical(dst)]
                 .into_iter()
                 .flatten()
-                .reduce(|a, b| route::intersection(&a, &b).unwrap_or(a))
+                .reduce(|a, b| route::intersection(&a, &b).unwrap_or([0.0; 4]))
         })
     }
 
@@ -2869,7 +2870,7 @@ impl Heights {
     }
 }
 
-impl Ends {
+impl GeographicEnds {
     /// `None` for a CRS without an EPSG geographic CRS, or with a datum shift of its own.
     fn new(src: &Def, dst: &Def) -> Option<Self> {
         let end = |def: &Def| {
@@ -2880,7 +2881,7 @@ impl Ends {
             Some((end, known.is_some()))
         };
         let ((from, from_known), (to, to_known)) = (end(src)?, end(dst)?);
-        Some(Ends { src: from, dst: to, known: [from_known, to_known] })
+        Some(GeographicEnds { src: from, dst: to, known: [from_known, to_known] })
     }
 }
 
@@ -2928,22 +2929,25 @@ impl<'a> ModelRanking<'a> {
             // Models on different CRSs last, when PROJ goes between those on one only.
             let other = modelled && self.heights.shared && !self.heights.one_crs(i, j);
             let accuracy = if other { f64::INFINITY } else { accuracy };
-            let fewer = |b: &[Node]| rank(accuracy).is_finite() && self.steps(&nodes) < self.steps(b);
-            if best.as_ref().is_none_or(|(b, n)| rank(accuracy) < rank(*b) || (rank(accuracy) == rank(*b) && fewer(n))) {
+            let fewer = |b: &[Node]| comparable(accuracy).is_finite() && self.steps(&nodes) < self.steps(b);
+            if best
+                .as_ref()
+                .is_none_or(|(b, n)| comparable(accuracy) < comparable(*b) || (comparable(accuracy) == comparable(*b) && fewer(n)))
+            {
                 best = Some((accuracy, nodes));
             }
         }
         best.unwrap_or_default()
     }
 
-    fn named(&self, from: Node, to: Node) -> Option<route::Named> {
+    fn named(&self, from: Node, to: Node) -> Option<route::PickedOp> {
         let p = self.p;
         let (x, y) = if from == Node::Src(0) { (self.x, self.y) } else { (p.lon.to_degrees(), p.lat.to_degrees()) };
         self.heights.link(from, to).named_at(self.heights.def(from), x, y, p)
     }
 
     /// The transformations [`Self::target_accuracy`] adds up the accuracies of.
-    fn target_ops(&self, i: usize, (j, ops): &Model, modelled: bool) -> Vec<route::Named> {
+    fn target_ops(&self, i: usize, (j, ops): &Model, modelled: bool) -> Vec<route::PickedOp> {
         let (h, p) = (self.heights, self.p);
         let mut names: Vec<_> = self.path(i, *j, modelled).1.windows(2).filter_map(|w| self.named(w[0], w[1])).collect();
         names.extend(model_named(ops, p));
@@ -3016,7 +3020,7 @@ impl<'a> ModelRanking<'a> {
 }
 
 /// An accuracy (metres) to compare: sums of the same accuracies in another order are equal.
-fn rank(accuracy: f64) -> f64 {
+fn comparable(accuracy: f64) -> f64 {
     (accuracy * 1e9).round()
 }
 
@@ -3032,9 +3036,9 @@ fn model_accuracy(ops: &[std::sync::Arc<datum::Op>], p: datum::Point) -> f64 {
 }
 
 /// The geoid model [`model_accuracy`] is of.
-fn model_named(ops: &[std::sync::Arc<datum::Op>], p: datum::Point) -> Option<route::Named> {
+fn model_named(ops: &[std::sync::Arc<datum::Op>], p: datum::Point) -> Option<route::PickedOp> {
     let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
-    datum::pick_in(ops, |op, _| op.contains(lon, lat)).map(|op| route::Named {
+    datum::pick_in(ops, |op, _| op.contains(lon, lat)).map(|op| route::PickedOp {
         name: op.name.clone(),
         area: op.bounds,
         unknown_area: op.unknown_area,
@@ -3043,19 +3047,19 @@ fn model_named(ops: &[std::sync::Arc<datum::Op>], p: datum::Point) -> Option<rou
 
 /// `models` by increasing `accuracy`. Of the most accurate, where several are equally so, the first
 /// is the one PROJ picks of operations made of their transformations (`ops`).
-fn ranked<'m, T>(models: &'m [T], heights: &Heights, accuracy: impl Fn(&T) -> f64, ops: impl Fn(&T) -> Vec<route::Named>) -> Vec<&'m T> {
+fn ranked<'m, T>(models: &'m [T], heights: &Heights, accuracy: impl Fn(&T) -> f64, ops: impl Fn(&T) -> Vec<route::PickedOp>) -> Vec<&'m T> {
     if models.len() < 2 {
         return models.iter().collect();
     }
-    let mut by: Vec<(f64, &T)> = models.iter().map(|m| (rank(accuracy(m)), m)).collect();
+    let mut by: Vec<(f64, &T)> = models.iter().map(|m| (comparable(accuracy(m)), m)).collect();
     by.sort_by(|a, b| a.0.total_cmp(&b.0));
     let best = by[0].0;
     let equal = if best.is_finite() { by.iter().take_while(|m| m.0 == best).count() } else { 1 };
     if equal > 1 {
-        let mut chains: Vec<(Whole, &T)> = by[..equal].iter().map(|(_, m)| (Whole::new(ops(m), heights.common()), *m)).collect();
+        let mut chains: Vec<(ChainOrder, &T)> = by[..equal].iter().map(|(_, m)| (ChainOrder::new(ops(m), heights.common()), *m)).collect();
         chains.sort_by(|a, b| a.0.cmp(&b.0));
         // For a point, PROJ prefers the smaller area, but not one it cannot name to one it can.
-        let smaller = |a: &Whole, b: &Whole| a.area < b.area && (!a.unknown_area || b.unknown_area);
+        let smaller = |a: &ChainOrder, b: &ChainOrder| a.area < b.area && (!a.unknown_area || b.unknown_area);
         let first = (1..equal).fold(0, |best, i| if smaller(&chains[i].0, &chains[best].0) { i } else { best });
         let first = chains.remove(first);
         chains.insert(0, first);
@@ -3067,8 +3071,8 @@ fn ranked<'m, T>(models: &'m [T], heights: &Heights, accuracy: impl Fn(&T) -> f6
 }
 
 /// Transformations run one after the other, as PROJ sorts and picks them as one operation.
-struct Whole {
-    /// The size of the area they have in common, of [`rank`]'s precision.
+struct ChainOrder {
+    /// The size of the area they have in common, of [`comparable`]'s precision.
     area: f64,
     /// The size of its part in the area of the CRSs.
     within: f64,
@@ -3077,8 +3081,8 @@ struct Whole {
     name: String,
 }
 
-impl Whole {
-    fn new(ops: Vec<route::Named>, crss: Option<[f64; 4]>) -> Self {
+impl ChainOrder {
+    fn new(ops: Vec<route::PickedOp>, crss: Option<[f64; 4]>) -> Self {
         let common = ops.iter().map(|o| o.area).reduce(|a, b| route::intersection(&a, &b).unwrap_or([0.0; 4]));
         let named = ops.iter().any(|o| !o.unknown_area && Some(o.area) == common);
         let name = ops.into_iter().map(|o| o.name).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" + ");
@@ -3086,11 +3090,11 @@ impl Whole {
             (Some(a), Some(b)) => route::intersection(&a, &b),
             (a, _) => a,
         };
-        Whole {
-            within: rank(within.map_or(0.0, |a| route::pseudo_area(&a))),
-            area: rank(common.map_or(0.0, |a| route::pseudo_area(&a))),
+        ChainOrder {
+            within: comparable(within.map_or(0.0, |a| route::pseudo_area(&a))),
+            area: comparable(common.map_or(0.0, |a| route::pseudo_area(&a))),
             unknown_area: !named,
-            steps: name.split(" + ").count(),
+            steps: name.split(" + ").filter(|n| !n.is_empty()).count(),
             name,
         }
     }
@@ -3179,7 +3183,7 @@ fn route_grids(
     x: f64,
     y: f64,
     p: datum::Point,
-    beside: route::Beside,
+    beside: route::LegHeights,
 ) -> Option<(Vec<(String, bool)>, datum::Point)> {
     let ops = route.grid_operations_within(src, x, y, p, beside.within);
     let names = ops.iter().flat_map(|op| op.grids()).collect();
@@ -4135,7 +4139,7 @@ impl Transformer {
         let (mut start, mut source) = ((0, p0), None);
         let ranking = ModelRanking::new(h, x, y, p0);
         for model @ (i, ops) in ranking.source_models() {
-            let beside = route::Beside { three_d: false, model: true, within: ranking.area([Some(model), None]) };
+            let beside = route::LegHeights { three_d: false, model: true, within: ranking.area([Some(model), None]) };
             let (route, q) = match &h.src.routes[*i] {
                 Some(r) => match route_grids(r, &self.src, x, y, p0, beside) {
                     Some(found) => found,
@@ -4155,7 +4159,7 @@ impl Transformer {
         let ranking = ModelRanking::new(h, x, y, p);
         // From an ellipsoidal CRS to another, with the grids needed.
         let walk = |nodes: &[Node], within: Option<[f64; 4]>| {
-            let beside = route::Beside { three_d: true, model: false, within };
+            let beside = route::LegHeights { three_d: true, model: false, within };
             nodes.windows(2).try_fold((Vec::new(), p), |(mut names, q), w| {
                 let (sx, sy) = if w[0] == Node::Src(0) { (x, y) } else { (q.lon.to_degrees(), q.lat.to_degrees()) };
                 let (more, q) = route_grids(&h.link(w[0], w[1]), h.def(w[0]), sx, sy, q, beside)?;
@@ -4171,7 +4175,7 @@ impl Transformer {
             names.extend(middle);
             names.extend(op.grids());
             if let Some(r) = &h.dst.routes[*j] {
-                let beside = route::Beside { three_d: false, model: true, within };
+                let beside = route::LegHeights { three_d: false, model: true, within };
                 let (route, _) = route_grids(r, &h.dst.defs[*j], q.lon.to_degrees(), q.lat.to_degrees(), q, beside).ok_or_else(fail)?;
                 names.extend(route);
             }
@@ -4308,7 +4312,7 @@ impl Transformer {
         for model @ (i, ops) in ranking.source_models() {
             let q = match &h.src.routes[*i] {
                 Some(r) => {
-                    let beside = route::Beside { three_d: false, model: true, within: ranking.area([Some(model), None]) };
+                    let beside = route::LegHeights { three_d: false, model: true, within: ranking.area([Some(model), None]) };
                     r.apply_beside(&self.src, x, y, p0, beside)
                 }
                 None => Some(p0),
@@ -4340,15 +4344,15 @@ impl Transformer {
         let ranking = ModelRanking::new(h, x, y, p);
         // From an ellipsoidal CRS to another.
         let walk = |nodes: &[Node], within: Option<[f64; 4]>| {
-            let beside = route::Beside { three_d: true, model: false, within };
-            let mut ran = route::Ran::new();
+            let beside = route::LegHeights { three_d: true, model: false, within };
+            let mut ran = route::AppliedOps::new();
             let q = nodes.windows(2).try_fold(p, |q, w| {
                 let (sx, sy) = if w[0] == Node::Src(0) { (x, y) } else { (q.lon.to_degrees(), q.lat.to_degrees()) };
                 h.link(w[0], w[1]).apply_beside_listing(h.def(w[0]), sx, sy, q, beside, &mut ran)
             })?;
-            // Only a path of two routes or more can hold a transformation and its inverse, and
-            // every CRS on one is in the registry, so that its routes list what they run.
-            if nodes.len() > 2 { route::run_without_inverses(&ran, p).unwrap_or(Some(q)) } else { Some(q) }
+            // Only a path of two routes or more can hold a transformation and its inverse.
+            let listed = nodes.len() > 2 && nodes.windows(2).all(|w| h.link(w[0], w[1]).lists_operations());
+            Some(listed.then(|| route::run_without_inverses(&ran, p)).flatten().unwrap_or(q))
         };
         // From ellipsoidal heights to the target.
         for model @ (j, ops) in ranking.target_models(i, source.is_some()) {
@@ -4360,7 +4364,7 @@ impl Transformer {
             }
             let r = match &h.dst.routes[*j] {
                 Some(route) => {
-                    let beside = route::Beside { three_d: false, model: true, within };
+                    let beside = route::LegHeights { three_d: false, model: true, within };
                     route.apply_beside(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, beside).ok_or_else(fail)?
                 }
                 None => r,

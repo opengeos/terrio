@@ -17,7 +17,6 @@ import shutil
 import struct
 import sys
 import tempfile
-import warnings
 from pathlib import Path
 
 import pyproj
@@ -125,7 +124,6 @@ def constant_grid(value):
 
 def main():
     """Write the cases."""
-    warnings.filterwarnings("ignore")
     if pyproj.proj_version_str != "9.9.1":
         sys.exit(f"needs PROJ 9.9.1, not {pyproj.proj_version_str}")
     database = Path(pyproj.datadir.get_data_dir()) / "proj.db"

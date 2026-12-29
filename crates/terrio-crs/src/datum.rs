@@ -823,8 +823,8 @@ pub(crate) fn pick_index_within<T: AsRef<Op>>(
     within: Option<&[f64; 4]>,
     contains: impl Fn(&Op, usize) -> bool,
 ) -> Option<usize> {
-    let area = |op: &Op| match within.and_then(|w| super::route::intersection(&op.bounds, w)) {
-        Some(b) => super::route::pseudo_area(&b),
+    let area = |op: &Op| match within {
+        Some(w) => super::route::intersection(&op.bounds, w).map_or(0.0, |b| super::route::pseudo_area(&b)),
         None => op.pseudo_area(),
     };
     let mut best: Option<usize> = None;

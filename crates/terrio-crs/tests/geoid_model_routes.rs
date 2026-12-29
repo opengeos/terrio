@@ -65,7 +65,7 @@ fn heights_through_another_datum_s_geoid_model_are_proj_s() {
         let t = Transformer::new(&SpatialRef::parse(f[0]).unwrap(), &SpatialRef::parse(f[1]).unwrap()).unwrap();
         let (x, y, z) = t.transform_3d(n(2), n(3), n(4)).unwrap();
         let shift = ((x - n(5)) * n(6).to_radians().cos()).hypot(y - n(6)) * 111_195.0;
-        if shift > 1e-3 || (z - n(7)).abs() > 1e-4 {
+        if !shift.is_finite() || !z.is_finite() || shift > 1e-3 || (z - n(7)).abs() > 1e-4 {
             let name = t.operation_at(n(2), n(3), n(4)).unwrap().map(|o| o.name);
             wrong.push(format!("{} to {}: {shift:.4} m, height {z}, PROJ {}: {name:?}", f[0], f[1], f[7]));
         }
