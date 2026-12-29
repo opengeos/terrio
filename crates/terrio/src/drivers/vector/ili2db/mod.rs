@@ -212,6 +212,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
     let mut deferred = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
+    let mut ancestors: Vec<String> = Vec::new();
     // The structures of the imported models that the main ones or selected imported classes use are written after them, as the last topic of their model.
     let foreign = foreign::find(&catalog, &mains, &listed)?;
     let used_foreign = structures::used_foreign(&catalog, &mains, &foreign.used)?;
@@ -347,6 +348,13 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             let plan = Plan::of(topic, &model.name, &referenced[t], &bases)?;
             // Every class and association has a name for its table, also those that have none: it is not free for another.
             let steps = associations::declared(topic);
+            // An abstract class of another model has no table, but its name is taken before the classes of the topic are named.
+            for s in subs.iter().filter(|s| s.ancestor) {
+                let (bm, bt) = s.at;
+                if !foreign.whole.contains(&(bm, catalog.models[bm].topics[bt].name.clone())) {
+                    used.tables.insert(s.table.clone());
+                }
+            }
             let mut named = vec![String::new(); topic.classes.len()];
             let mut association_names = vec![String::new(); topic.associations.len()];
             for step in &steps {
@@ -399,8 +407,6 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 // The topic that is written whole writes them in its own round.
                 let (bm, bt) = s.at;
                 if !foreign.whole.contains(&(bm, catalog.models[bm].topics[bt].name.clone())) && ili_names.insert(s.class.name.clone()) {
-                    // It has no table, but its name is taken: an enumeration table that repeats it is renamed.
-                    take(&s.table)?;
                     members.push(Member {
                         ili: s.class.name.clone(),
                         name: s.table.clone(),
@@ -474,7 +480,13 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 }
                 tables.push(table);
             }
+            // An abstract class of another model has no table, but its name is taken unless a table of the topic already has it:
+            // `ili2gpkg` renames an enumeration table that repeats it.
+            ancestors.extend(subs.iter().filter(|s| s.ancestor).map(|s| s.table.clone()));
         }
+    }
+    for name in &ancestors {
+        let _ = take(name);
     }
     if !foreign_keys.is_empty() {
         return Err(unsupported("a structure of another model used by a structure of a third, or by a main model"));
@@ -2474,6 +2486,12 @@ mod tests {
         let body = "CLASS B EXTENDS Lib.LT.Z = b : TEXT*5; END B; CLASS E (ABSTRACT) EXTENDS Lib.LT.A1 = e : TEXT*5; END E;";
         let e = main(body).unwrap_err().to_string();
         assert!(e.contains("not supported yet"), "{body}: {e}");
+        // The name of an abstract class of another model is taken: the class of the topic that has the same one gets the name of the model before it.
+        let same = "CLASS A1 EXTENDS Lib.LT.A1 = bx : TEXT*5; END A1;";
+        let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC LT = {same} END LT; END M.");
+        let xtf = xtf.replace("M.T BID", "M.LT BID");
+        let (bytes, _) = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.into_bytes()), lib.clone()]).unwrap();
+        assert!(Db::new(bytes).unwrap().schema().unwrap().iter().any(|r| r.1 == "mlt_a1"));
         // A chain whose last class extends one that is not given, and an association on an abstract ancestor, would lose what they hold.
         for libs in [
             "CLASS A0 (ABSTRACT) EXTENDS INTERLIS.METAOBJECT = a0 : TEXT*5; END A0;",
