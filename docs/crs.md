@@ -222,10 +222,10 @@ than Terrio's raster/vector library:
 
 ```toml
 [dependencies]
-terrio-crs = "0.6.0"
+terrio-crs = "0.6.1"
 ```
 
-The [published crate](https://crates.io/crates/terrio-crs/0.6.0) works offline by
+The [published crate](https://crates.io/crates/terrio-crs/0.6.1) works offline by
 default; the feature matrix below describes the supported configurations.
 Up to 0.5.0, 44 projections (Hammer, Aitoff, Eckert I to III, V and VI and others) needed the
 `wbprojection-fallback` feature; later releases compute them in every build. The method count in the

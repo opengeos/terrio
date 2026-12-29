@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.16.1 (2026-12-29)
+
+A patch release with a security fix. Upgrading is recommended for anyone who opens URLs or writes to
+S3-compatible services they do not control.
+
+### Security
+
+- An error that quotes a service's reply (a refused write, copy or deletion, an OGC API Features or
+  STAC request) takes time and memory that do not depend on the reply's length, or on how often it
+  repeats the request's own names. Since 0.14.2, a hostile service could answer with a reply that
+  kept a CPU core busy for minutes and used gigabytes of memory: a 1 MiB reply took 26 s, and takes
+  0.05 s now. Where the names are too many to look for, the reply is shown as `<redacted>` instead
+  of being quoted, and the message of a failed batched deletion is cut to 4096 bytes (#2460).
+
+### Features
+
+- `Transformer::best_operation_grids_3d_at` in `terrio-crs` lists the grids a height conversion
+  needs at a point, those of geoid models and missing ones included, so that an application can
+  download them (#2451).
+- `--ili2db` imports an INTERLIS model whose class extends an abstract class of an imported model, in
+  the layout `ili2gpkg` 5.3.1 writes: the abstract classes have no table, and their attributes are
+  columns of the extending class's table. It stopped with `not supported yet` before. An abstract
+  topic may also have abstract classes that no concrete class extends (#2454).
+
+### Fixes
+
+- `transform_3d` between ellipsoidal heights and a vertical CRS with geoid models on several
+  geographic CRSs (NAVD88) uses the most accurate operation, as PROJ does, rather than the first
+  model listed: with several US geoid grids present, heights and positions were up to about 1 m from
+  PROJ's (#2451).
+
+### Other changes
+
+- `CITATION.cff`, the README and the "How to Cite" page add Andrew Brown, Angel Luis Robles
+  Fernández, William M. Katzenmeyer and José Gregorio Rincón Albarracín to the authors (#2456).
+- The notebooks of `docs/notebooks` no longer hold saved outputs, which makes later source archives
+  about 2 MB smaller (#2457).
+- `terrio-crs` 0.6.1 adds `Transformer::best_operation_grids_3d_at` and fixes the choice of the geoid
+  model (#2451).
+
 ## 0.16.0 (2026-12-28)
 
 ### Breaking changes
