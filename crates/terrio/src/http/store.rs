@@ -1074,7 +1074,7 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
         Some((key, error)) => Err(Error::Http(format!(
             "DeleteObjects: at least {} key(s) not deleted, the first {}: {}",
             failed.len(),
-            crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")),
+            echoes_redacted(&crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")), &names),
             echoes_redacted(error.trim_end_matches(": "), &names)
         ))),
     }
@@ -2044,6 +2044,13 @@ mod tests {
                 "<DeleteResult><Error><Key>plain.tif</Key><Code>AccessDenied</Code>\
                  <Message>Denied /bkeys-to/?delete&amp;X-Amz-Signature=FAKE-TOKEN</Message></Error></DeleteResult>",
             ),
+            moved("/bkeys-enc/", "/bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN"),
+            route(
+                "/bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN",
+                200,
+                "<DeleteResult><Error><Key>/bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN</Key><Code>AccessDenied</Code>\
+                 <Message>Denied /bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN</Message></Error></DeleteResult>",
+            ),
             moved("/bucket/parts.tif", "/bucket/parts-to.tif?X-Amz-Signature=FAKE-TOKEN"),
             // Answers each request of the upload: its start (with an id), its parts and its end.
             (
@@ -2080,6 +2087,7 @@ mod tests {
             s3_copy(&object("src.tif"), &object("moved.tif"), 4).unwrap_err(),
             delete_objects("bmoved", &[&["plain.tif".to_string()]]).unwrap_err(),
             delete_objects("bkeys", &[&["plain.tif".to_string()]]).unwrap_err(),
+            delete_objects("bkeys-enc", &[&["plain.tif".to_string()]]).unwrap_err(),
             put_parts(&Remote::S3(object("parts.tif")), parts.path(), false, 1000).unwrap_err(),
         ]
         .map(|e| e.to_string());
@@ -2096,6 +2104,7 @@ mod tests {
             "<Code>InternalError</Code><Resource>/bucket/moved-to.tif?<redacted></Resource>".into(),
             "<Code>InvalidRequest</Code><Resource>/bmoved-to/?<redacted></Resource>".into(),
             "AccessDenied: Denied /bkeys-to/?<redacted>".into(),
+            "the first s3://bkeys-enc//bkeys-enc-to/%3F<redacted>: AccessDenied: Denied /bkeys-enc-to/%3F<redacted>".into(),
             "<UploadId>1</UploadId><Resource>/bucket/parts-to.tif?<redacted></Resource>".into(),
         ]) {
             assert!(error.contains(&quoted) && !error.contains("FAKE"), "{error}");

@@ -2543,8 +2543,7 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
         }
     }
 
-    let mut needles = Vec::new();
-    for name in names {
+    fn push_separators(needles: &mut Vec<(usize, String)>, name: &str) {
         for pos in private_separators(name).into_iter().flatten() {
             let (separator, private) = (&name[pos..=pos], &name[pos + 1..]);
             if private.is_empty() {
@@ -2555,22 +2554,53 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
             let sent = crate::vsi::listing::uri_encode(private, false);
             let sent_slashes = crate::vsi::listing::uri_encode(private, true);
             for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
-                push_needle(&mut needles, separator.len(), format!("{separator}{form}"));
+                push_needle(needles, separator.len(), format!("{separator}{form}"));
             }
             for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
-                push_value(&mut needles, value);
+                push_value(needles, value);
             }
             if private.contains('&') {
                 let (private_view, referenced) = xml_view(private);
                 if referenced {
                     for value in private_view.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
-                        push_value(&mut needles, value);
+                        push_value(needles, value);
                     }
                     for value in split_params_preserving_refs(private).into_iter().map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
-                        push_value(&mut needles, value);
+                        push_value(needles, value);
                     }
                 }
             }
+        }
+    }
+
+    let mut needles = Vec::new();
+    for name in names {
+        push_separators(&mut needles, name);
+        // A URL (such as a redirect destination) may carry `?` or `#` percent-encoded in its path
+        // before any literal query or fragment, which [`redact`] redacts too.
+        let prefix = match private_separators(name) {
+            [Some(first), None]
+                if name.as_bytes()[first] == b'#'
+                    && first > 0
+                    && name.as_bytes()[first - 1] == b'&'
+                    && reply_xml_reference(&name[first - 1..]).is_some() =>
+            {
+                name
+            }
+            [_, Some(second)] => &name[..second],
+            [Some(first), None] => &name[..first],
+            [None, _] => name,
+        };
+        let encoded_sep = prefix
+            .as_bytes()
+            .windows(3)
+            .position(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"3F") || w[1..].eq_ignore_ascii_case(b"23")));
+        if let Some(at) = encoded_sep {
+            if at + 3 < prefix.len() {
+                push_needle(&mut needles, 3, prefix[at..].to_string());
+            }
+            let decoded = crate::vsi::listing::percent_decoded(prefix);
+            push_separators(&mut needles, &decoded);
         }
     }
     needles.sort_unstable();
@@ -6002,6 +6032,16 @@ pub(crate) mod tests {
             ("<Key>a'b.tif?note=FAKE</Key>", "a&#X27;b.tif?note=FAKE", "<Key>a'b.tif?<redacted></Key>"),
             ("<Message>abcdefg&amp;hijklmn</Message>", "x.tif?sig=abcdefg&#38;hijklmn", "<Message><redacted></Message>"),
             ("<Message>12345678</Message>", "x.tif?sig=12345678&#34;rest", "<Message><redacted></Message>"),
+            ("<Message>/hop%3Fsig%3DFAKE-TOKEN</Message>", "/hop%3Fsig%3DFAKE-TOKEN", "<Message>/hop%3F<redacted></Message>"),
+            ("<Message>/hop?sig=FAKE-TOKEN</Message>", "/hop%3Fsig%3DFAKE-TOKEN", "<Message>/hop?<redacted></Message>"),
+            ("<Message>/hop%3Fsig=FAKE-TOKEN</Message>", "/hop%3Fsig=FAKE-TOKEN", "<Message>/hop%3F<redacted></Message>"),
+            (
+                "<Message>/hop%3Fsig%3DFAKE-TOKEN?uploadId=1</Message>",
+                "/hop%3Fsig%3DFAKE-TOKEN?uploadId=1",
+                "<Message>/hop%3F<redacted>?<redacted></Message>",
+            ),
+            ("<Message>FAKE-TOKEN</Message>", "/hop%3Fsig%3DFAKE-TOKEN?uploadId=1", "<Message><redacted></Message>"),
+            ("<Message>/hop%23sig%3DFAKE-TOKEN</Message>", "/hop%23sig%3DFAKE-TOKEN", "<Message>/hop%23<redacted></Message>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
         }
@@ -6056,12 +6096,24 @@ pub(crate) mod tests {
                 br#"{"description":"invalid key, redirected from /hop?key=FAKE-FIRST and /hop2?sig=FAKE-MIDDLE to /end?code=FAKE-LAST"}"#
                     .to_vec(),
             ),
+            ("/start-enc".into(), 302, to("/hop%3Fsig%3DFAKE-ENC"), Vec::new()),
+            ("/hop%3Fsig%3DFAKE-ENC".into(), 302, to("/end-enc?code=FAKE-LAST"), Vec::new()),
+            (
+                "/end-enc".into(),
+                401,
+                Vec::new(),
+                br#"{"description":"invalid key, redirected from /hop%3Fsig%3DFAKE-ENC to /end-enc?code=FAKE-LAST"}"#.to_vec(),
+            ),
         ]);
         let url = format!("{base}/api?key=FAKE-TOKEN");
         let error = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
         assert!(error.contains("invalid key for /api?<redacted>") && !error.contains("FAKE"), "{error}");
         let error = request_response("GET", &format!("{base}/start"), None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
         let quoted = "redirected from /hop?<redacted> and /hop2?<redacted> to /end?<redacted>";
+        assert!(error.contains(quoted) && !error.contains("FAKE"), "{error}");
+        let error =
+            request_response("GET", &format!("{base}/start-enc"), None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
+        let quoted = "redirected from /hop%3F<redacted> to /end-enc?<redacted>";
         assert!(error.contains(quoted) && !error.contains("FAKE"), "{error}");
     }
 
