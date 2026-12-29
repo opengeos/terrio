@@ -1,6 +1,34 @@
 //! The grids and swaths of HDF-EOS2, which the file's `StructMetadata` attributes describe.
 
-use crate::drivers::hdfeos::{Dim, Grid, Node, dims_of, parse_odl};
+use super::source::{Error, Result};
+use crate::drivers::hdfeos::{Dim, Grid, Node, Value, dims_of, parse_odl};
+
+/// The most fields read from a file, and the most listed as merged. A bound chosen for the time it
+/// takes, not one of the format: each field is looked for among the merged ones and the datasets.
+/// MODIS files have tens of fields.
+const MAX_FIELDS: usize = 1 << 14;
+/// How many more bytes than the text has the names copied from it may take: each field keeps its
+/// grid's name, and one long name can be that of many.
+const MAX_REPEATED: usize = 1 << 20;
+
+/// The room left for the names and the fields of a structure.
+struct Room {
+    bytes: usize,
+    fields: usize,
+    merged: usize,
+}
+
+impl Room {
+    fn names(&mut self, names: &[&str]) -> Result<()> {
+        let taken = names.iter().fold(0_usize, |n, name| n.saturating_add(name.len()));
+        self.bytes = self.bytes.checked_sub(taken).ok_or_else(|| too_large("repeats names that are far longer than it"))?;
+        Ok(())
+    }
+}
+
+fn too_large(why: impl std::fmt::Display) -> Error {
+    Error::TooLarge(format!("the structure of the file's grids and swaths {why}"))
+}
 
 /// The fields of a file's grids and swaths, in its order.
 pub(super) struct Structure {
@@ -29,8 +57,9 @@ pub(super) struct Field {
 }
 
 impl Structure {
-    /// `None` when the text describes neither.
-    pub fn parse(text: &str) -> Option<Self> {
+    /// `None` when the text describes neither, an error when it goes past the limits above.
+    pub fn parse(text: &str) -> Result<Option<Self>> {
+        let mut room = Room { bytes: text.len().saturating_add(MAX_REPEATED), fields: MAX_FIELDS, merged: MAX_FIELDS };
         let root = parse_odl(text);
         let mut fields = Vec::new();
         for (structure, key, grids) in [("GridStructure", "GridName", true), ("SwathStructure", "SwathName", false)] {
@@ -62,11 +91,14 @@ impl Structure {
                     let geo = longitudes.get(wanted).filter(|_| longitudes.len() == 2).map(String::as_str);
                     geo.is_some_and(|geo| dim == geo || maps.contains(&(geo, dim)))
                 };
-                let merged = merged_fields(node, &dims);
+                let stored_together = merged_fields(node, &dims, &mut room)?;
                 let sizes = dims;
                 for field in children(node, "DataField") {
                     let Some(name) = field.text("DataFieldName") else { continue };
                     let dims = field.list("DimList");
+                    let merged = stored_together.iter().find(|m| m.0 == name);
+                    room.fields = room.fields.checked_sub(1).ok_or_else(|| too_large(format!("has more than {MAX_FIELDS} fields")))?;
+                    room.names(&[parent, name, merged.map_or("", |m| &m.1)])?;
                     let place = |wanted| dims.iter().position(|d| along(d, wanted));
                     fields.push(Field {
                         parent: parent.to_owned(),
@@ -75,12 +107,12 @@ impl Structure {
                         columns_rows: place(1).zip(place(0)).filter(|(x, y)| x != y),
                         dims,
                         grid: grid.clone(),
-                        merged: merged.iter().find(|m| m.0 == name).map(|m| (m.1.clone(), m.2)),
+                        merged: merged.map(|m| (m.1.clone(), m.2)),
                     });
                 }
             }
         }
-        (!fields.is_empty()).then_some(Self { fields })
+        Ok((!fields.is_empty()).then_some(Self { fields }))
     }
 }
 
@@ -91,20 +123,26 @@ fn children<'a>(node: &'a Node, name: &str) -> &'a [Node] {
 
 /// The fields of a grid or swath stored in one dataset with others: each with that dataset and its
 /// place there.
-fn merged_fields(node: &Node, dims: &[Dim]) -> Vec<(String, String, usize)> {
+fn merged_fields(node: &Node, dims: &[Dim], room: &mut Room) -> Result<Vec<(String, String, usize)>> {
     let mut out = Vec::new();
     let fields = children(node, "DataField");
     for merged in children(node, "MergedFields") {
         let Some(dataset) = merged.text("MergedFieldName") else { continue };
         let mut at = 0_usize;
         for name in merged.list("FieldList") {
-            let names = fields.iter().find(|f| f.text("DataFieldName") == Some(&name)).map(|f| f.list("DimList")).unwrap_or_default();
-            let first = names.first().filter(|_| names.len() > 2).and_then(|n| dims.iter().find(|d| d.name == *n));
+            room.merged = room.merged.checked_sub(1).ok_or_else(|| too_large(format!("merges more than {MAX_FIELDS} fields")))?;
+            room.names(&[&name, dataset])?;
+            // Looked at in place: a long list can be that of many of these.
+            let names = fields.iter().find(|f| f.text("DataFieldName") == Some(&name)).and_then(|f| f.get("DimList"));
+            let first = match names {
+                Some(Value::List(names)) if names.len() > 2 => names.first().and_then(|n| dims.iter().find(|d| d.name == *n)),
+                _ => None,
+            };
             out.push((name, dataset.to_owned(), at));
             at = at.saturating_add(first.map_or(1, |d| d.size));
         }
     }
-    out
+    Ok(out)
 }
 
 /// The items of an attribute that holds ODL statements (`CoreMetadata.0`), as GDAL lists them: the
