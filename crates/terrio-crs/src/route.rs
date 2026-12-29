@@ -801,9 +801,10 @@ impl Route {
         !matches!(self.kind, Kind::Hub)
     }
 
-    /// The transformation [`Route::accuracy_at`] is of.
-    pub fn named_at(&self, src: &Def, x: f64, y: f64, p: Point) -> Option<PickedOp> {
-        let c = self.candidates(src, matches!(self.kind, Kind::Chains { .. }))?;
+    /// The transformation [`Route::accuracy_at`] is of, comparing only the parts of the areas in
+    /// `within`.
+    pub fn named_at(&self, src: &Def, x: f64, y: f64, p: Point, within: Option<[f64; 4]>) -> Option<PickedOp> {
+        let c = Candidates { within, ..self.candidates(src, matches!(self.kind, Kind::Chains { .. }))? };
         let i = c.best(&At::new(src, x, y, p, false), &[]).or_else(|| c.first_without_grids())?;
         let op = c.ops.get(i)?;
         let name = match &self.kind {
@@ -874,9 +875,14 @@ impl Route {
             }
             Kind::Hub => match self.hub_pick(src, at) {
                 (Some(s), Some(d)) => {
-                    // Heights go through both, as in PROJ's pipeline (see the chains).
-                    let r = run_chain([(s, false), (d, true)].into_iter(), p, three_d)?;
-                    let result = Some(if three_d || !(s.keeps_height && d.keeps_height) { r } else { Point { h: p.h, ..r } });
+                    let result = Some(if beside.model {
+                        let q = datum::run_op(s, p, false, s.geocentric)?;
+                        datum::run_op(d, q, true, d.geocentric)?
+                    } else {
+                        // Heights go through both, as in PROJ's pipeline (see the chains).
+                        let r = run_chain([(s, false), (d, true)].into_iter(), p, three_d)?;
+                        if three_d || !(s.keeps_height && d.keeps_height) { r } else { Point { h: p.h, ..r } }
+                    });
                     if result.is_some() {
                         note(Some(s), false, OpKind::Datum);
                     }

@@ -2917,7 +2917,7 @@ impl<'a> ModelRanking<'a> {
 
     /// The number of transformations on a path.
     fn steps(&self, nodes: &[Node]) -> usize {
-        nodes.windows(2).filter_map(|w| self.named(w[0], w[1])).map(|n| n.name.split(" + ").count()).sum()
+        nodes.windows(2).filter_map(|w| self.named(w[0], w[1], None)).map(|n| n.name.split(" + ").count()).sum()
     }
 
     /// The best path between two CRSs, with its accuracy: the most accurate, then the one of the
@@ -2940,18 +2940,20 @@ impl<'a> ModelRanking<'a> {
         best.unwrap_or_default()
     }
 
-    fn named(&self, from: Node, to: Node) -> Option<route::PickedOp> {
+    fn named(&self, from: Node, to: Node, within: Option<[f64; 4]>) -> Option<route::PickedOp> {
         let p = self.p;
         let (x, y) = if from == Node::Src(0) { (self.x, self.y) } else { (p.lon.to_degrees(), p.lat.to_degrees()) };
-        self.heights.link(from, to).named_at(self.heights.def(from), x, y, p)
+        self.heights.link(from, to).named_at(self.heights.def(from), x, y, p, within)
     }
 
     /// The transformations [`Self::target_accuracy`] adds up the accuracies of.
-    fn target_ops(&self, i: usize, (j, ops): &Model, modelled: bool) -> Vec<route::PickedOp> {
+    fn target_ops(&self, i: usize, model @ (j, ops): &Model, source: Option<&Model>) -> Vec<route::PickedOp> {
         let (h, p) = (self.heights, self.p);
-        let mut names: Vec<_> = self.path(i, *j, modelled).1.windows(2).filter_map(|w| self.named(w[0], w[1])).collect();
+        let within = self.area([source, Some(model)]);
+        let mut names: Vec<_> = self.path(i, *j, source.is_some()).1.windows(2).filter_map(|w| self.named(w[0], w[1], within)).collect();
         names.extend(model_named(ops, p));
-        names.extend(h.dst.routes[*j].as_ref().and_then(|r| r.named_at(&h.dst.defs[*j], p.lon.to_degrees(), p.lat.to_degrees(), p)));
+        names
+            .extend(h.dst.routes[*j].as_ref().and_then(|r| r.named_at(&h.dst.defs[*j], p.lon.to_degrees(), p.lat.to_degrees(), p, within)));
         names
     }
 
@@ -2970,12 +2972,14 @@ impl<'a> ModelRanking<'a> {
             to + model_accuracy(ops, p) + on
         };
         let accuracy = |m: &Model| if h.dst.models.is_empty() && self.registered(&h.src, &h.dst, m) { -1.0 } else { accuracy(m) };
-        ranked(&h.src.models, h, accuracy, |(i, ops)| {
-            let mut names: Vec<_> = h.src.routes[*i].iter().filter_map(|r| r.named_at(&h.src.defs[0], self.x, self.y, p)).collect();
+        ranked(&h.src.models, h, accuracy, |model @ (i, ops)| {
+            let src_within = self.area([Some(model), None]);
+            let mut names: Vec<_> =
+                h.src.routes[*i].iter().filter_map(|r| r.named_at(&h.src.defs[0], self.x, self.y, p, src_within)).collect();
             names.extend(model_named(ops, p));
-            match self.target_models(*i, true).first() {
-                Some(m) => names.extend(self.target_ops(*i, m, true)),
-                None => names.extend(self.path(*i, 0, false).1.windows(2).filter_map(|w| self.named(w[0], w[1]))),
+            match self.target_models(*i, Some(model)).first() {
+                Some(m) => names.extend(self.target_ops(*i, m, Some(model))),
+                None => names.extend(self.path(*i, 0, false).1.windows(2).filter_map(|w| self.named(w[0], w[1], src_within))),
             }
             names
         })
@@ -2994,12 +2998,13 @@ impl<'a> ModelRanking<'a> {
     }
 
     /// The target's geoid models in PROJ's order, as [`Self::source_models`], from the source's
-    /// `i`th CRS; `modelled`: after a geoid model of the source's.
-    fn target_models(&self, i: usize, modelled: bool) -> Vec<&'a Model> {
+    /// `i`th CRS; `source`: the source geoid model already applied, if any.
+    fn target_models(&self, i: usize, source: Option<&Model>) -> Vec<&'a Model> {
         let h = self.heights;
+        let modelled = source.is_some();
         let accuracy =
             |m: &Model| if !modelled && self.registered(&h.dst, &h.src, m) { -1.0 } else { self.target_accuracy(i, m, modelled) };
-        ranked(&h.dst.models, h, accuracy, |m| self.target_ops(i, m, modelled))
+        ranked(&h.dst.models, h, accuracy, |m| self.target_ops(i, m, source))
     }
 
     fn target_accuracy(&self, i: usize, (j, ops): &Model, modelled: bool) -> f64 {
@@ -4168,7 +4173,7 @@ impl Transformer {
             })
         };
         // From ellipsoidal heights to the target.
-        for model @ (j, ops) in ranking.target_models(i, source.is_some()) {
+        for model @ (j, ops) in ranking.target_models(i, source) {
             let within = ranking.area([source, Some(model)]);
             let Some((middle, q)) = walk(&ranking.path(i, *j, source.is_some()).1, within) else { continue };
             let Some((op, q)) = needed_model(ops, q, false) else { continue };
@@ -4355,7 +4360,7 @@ impl Transformer {
             Some(listed.then(|| route::run_without_inverses(&ran, p)).flatten().unwrap_or(q))
         };
         // From ellipsoidal heights to the target.
-        for model @ (j, ops) in ranking.target_models(i, source.is_some()) {
+        for model @ (j, ops) in ranking.target_models(i, source) {
             let within = ranking.area([source, Some(model)]);
             let Some(q) = walk(&ranking.path(i, *j, source.is_some()).1, within) else { continue };
             let Some((r, applied)) = run_model(ops, q, false) else { continue };

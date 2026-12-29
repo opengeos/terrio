@@ -17,6 +17,7 @@ Terrio files derived from PROJ source files (each file's header names them):
   crates/terrio-crs/src/datum.rs
   crates/terrio-crs/src/def.rs
   crates/terrio-crs/src/grid.rs
+  crates/terrio-crs/src/lib.rs
   crates/terrio-crs/src/math.rs
   crates/terrio-crs/src/methods.rs
   crates/terrio-crs/src/params.rs
@@ -184,9 +185,10 @@ The test data crates/terrio-crs/tests/data/helmert_to_wgs84.tsv (PROJ 9.9.1's da
 transformations to WGS 84 of EPSG geographic CRSs, by scripts/gen_helmert_to_wgs84.py) is derived
 from the same dataset, under the same terms.
 The EPSG codes and areas of use in the height reference data
-crates/terrio-crs/tests/data/compound_heights.tsv, geodetic_3d.tsv and grid_uses_3d.tsv (PROJ
-9.9.1's placements and grids, by scripts/gen_compound_heights.py, scripts/gen_geodetic_3d.py and
-scripts/gen_grid_uses_3d.py) derive from the same dataset, under the same terms.
+crates/terrio-crs/tests/data/compound_heights.tsv, geodetic_3d.tsv, geoid_model_routes.tsv and
+grid_uses_3d.tsv (PROJ 9.9.1's placements and grids, by scripts/gen_compound_heights.py,
+scripts/gen_geodetic_3d.py, scripts/gen_geoid_model_routes.py and scripts/gen_grid_uses_3d.py)
+derive from the same dataset, under the same terms.
 
 -------------------------------------------------------------------------------
 Esri projection engine data
