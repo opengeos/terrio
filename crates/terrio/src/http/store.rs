@@ -398,6 +398,8 @@ struct Reply {
     etag: Option<String>,
     /// The bucket's region, once another than the one asked was found.
     region: Option<String>,
+    /// Where redirects led, which the body may repeat (see [`quoted_reply`]).
+    redirected: Vec<String>,
 }
 
 /// The final statuses a write request returns rather than failing with.
@@ -694,7 +696,7 @@ fn write_request_with(
                     redact(&url)
                 ))));
             }
-            return Ok(Reply { status, body, etag, region });
+            return Ok(Reply { status, body, etag, region, redirected: forget.destinations.clone() });
         }
         let names = request_names(remote, &url, &forget.destinations, headers);
         let text = quoted_reply(&body, &names.iter().map(String::as_str).chain(named.iter().copied()).collect::<Vec<_>>());
@@ -923,7 +925,7 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         // S3 answers 200 before it has put the parts together, and an error may follow.
         let text = String::from_utf8_lossy(&reply.body);
         if !text.contains("<CompleteMultipartUploadResult") {
-            let names = request_names(remote, "", &[], &[]);
+            let names = request_names(remote, "", &reply.redirected, &[]);
             let text = quoted_reply(&reply.body, &names.iter().map(String::as_str).collect::<Vec<_>>());
             return Err(Error::Http(format!("the store did not complete the upload in parts: {text}")));
         }
@@ -1036,6 +1038,8 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
         super::forget_object(&Remote::S3(S3Object { bucket: bucket.to_string(), key: key.to_string() }));
     }
     let reply = reply?;
+    // The reply may repeat where the request was redirected, too.
+    let names: Vec<&str> = names.into_iter().chain(reply.redirected.iter().map(String::as_str)).collect();
     let text = String::from_utf8_lossy(&reply.body);
     let code = crate::vsi::listing::xml_elements(&text, "Code").first().map(|c| c.trim().to_string()).unwrap_or_default();
     let unimplemented = match reply.status {
@@ -1070,7 +1074,7 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
         Some((key, error)) => Err(Error::Http(format!(
             "DeleteObjects: at least {} key(s) not deleted, the first {}: {}",
             failed.len(),
-            crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")),
+            echoes_redacted(&crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")), &names),
             echoes_redacted(error.trim_end_matches(": "), &names)
         ))),
     }
@@ -1118,7 +1122,9 @@ pub(crate) fn s3_copy(from: &S3Object, to: &S3Object, size: u64) -> Result<()> {
     // S3 may answer 200 with an error in the body.
     let text = String::from_utf8_lossy(&reply.body);
     if reply.status == 200 && text.contains("<Error>") {
-        let text = quoted_reply(&reply.body, &[&to.key, &from.key]);
+        let names: Vec<&str> =
+            [to.key.as_str(), from.key.as_str()].into_iter().chain(reply.redirected.iter().map(String::as_str)).collect();
+        let text = quoted_reply(&reply.body, &names);
         let to = crate::vsi::redact_diagnostic_location(&format!("s3://{}/{}", to.bucket, to.key)).into_owned();
         return Err(Error::Http(format!("copy to {to}: {text}")));
     }
@@ -1975,10 +1981,13 @@ mod tests {
     /// the `?` of the keys or the URL the request names (the target, the copy's source, the
     /// deletion's keys): the quote shows each up to its `?`, and the service's code and message.
     /// A batched deletion's refusal (400, 403, and 503 after a retry) repeats its key across the
-    /// excerpt's 300th byte: no part of what follows the `?` is left at the excerpt's end.
+    /// excerpt's 300th byte: no part of what follows the `?` is left at the excerpt's end. A copy,
+    /// a batched deletion (refused, or with a key not deleted) and an upload in parts redirected
+    /// (307) to a URL with a query, whose replies repeat it, are quoted without it.
     #[test]
     fn refusals_quote_a_reply_without_what_follows_the_query_of_the_names_it_repeats() {
         let route = |path: &str, status: u16, body: &str| (path.to_string(), status, Vec::new(), body.as_bytes().to_vec());
+        let moved = |path: &str, to: &str| (path.to_string(), 307, vec![("location".to_string(), to.to_string())], Vec::new());
         let deleted = "del.tif?X-Amz-Signature=FAKE-TOKEN";
         // The reply, whose 300th byte ends the key's `FAKE`, and what the error quotes of it.
         let refusal = |code: &str| {
@@ -2016,6 +2025,40 @@ mod tests {
             route("/b400/", 400, &refusal("InvalidRequest").0),
             route("/b403/", 403, &refusal("AccessDenied").0),
             route("/b503/", 503, &refusal("SlowDown").0),
+            moved("/bucket/moved.tif", "/bucket/moved-to.tif?X-Amz-Signature=FAKE-TOKEN"),
+            route(
+                "/bucket/moved-to.tif",
+                200,
+                "<Error><Code>InternalError</Code><Resource>/bucket/moved-to.tif?X-Amz-Signature=FAKE-TOKEN</Resource></Error>",
+            ),
+            moved("/bmoved/", "/bmoved-to/?delete&X-Amz-Signature=FAKE-TOKEN"),
+            route(
+                "/bmoved-to/",
+                400,
+                "<Error><Code>InvalidRequest</Code><Resource>/bmoved-to/?delete&amp;X-Amz-Signature=FAKE-TOKEN</Resource></Error>",
+            ),
+            moved("/bkeys/", "/bkeys-to/?delete&X-Amz-Signature=FAKE-TOKEN"),
+            route(
+                "/bkeys-to/",
+                200,
+                "<DeleteResult><Error><Key>plain.tif</Key><Code>AccessDenied</Code>\
+                 <Message>Denied /bkeys-to/?delete&amp;X-Amz-Signature=FAKE-TOKEN</Message></Error></DeleteResult>",
+            ),
+            moved("/bkeys-enc/", "/bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN"),
+            route(
+                "/bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN",
+                200,
+                "<DeleteResult><Error><Key>/bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN</Key><Code>AccessDenied</Code>\
+                 <Message>Denied /bkeys-enc-to/%3Fdelete%26X-Amz-Signature%3DFAKE-TOKEN</Message></Error></DeleteResult>",
+            ),
+            moved("/bucket/parts.tif", "/bucket/parts-to.tif?X-Amz-Signature=FAKE-TOKEN"),
+            // Answers each request of the upload: its start (with an id), its parts and its end.
+            (
+                "/bucket/parts-to.tif".into(),
+                200,
+                vec![("etag".to_string(), "\"1\"".to_string())],
+                b"<UploadId>1</UploadId><Resource>/bucket/parts-to.tif?X-Amz-Signature=FAKE-TOKEN</Resource>".to_vec(),
+            ),
         ]);
         let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
         crate::config::push_scope(HashMap::from([
@@ -2028,6 +2071,8 @@ mod tests {
         ]));
         let object = |key: &str| S3Object { bucket: "bucket".into(), key: key.into() };
         let source = object("src.tif?X-Amz-Signature=FAKE-TOKEN");
+        let parts = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(parts.path(), [1u8; 1001]).unwrap();
         let errors = [
             put(&Remote::S3(object("put.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN")), Payload::Bytes(vec![1])).unwrap_err(),
             write_request("PUT", &Remote::Url(format!("{base}/c/b.tif?sv=2024&sig=FAKE-TOKEN")), "", &[], Payload::Empty, Accept::Success)
@@ -2039,6 +2084,11 @@ mod tests {
             delete_objects("b400", &[&[deleted.to_string()]]).unwrap_err(),
             delete_objects("b403", &[&[deleted.to_string()]]).unwrap_err(),
             delete_objects("b503", &[&[deleted.to_string()]]).unwrap_err(),
+            s3_copy(&object("src.tif"), &object("moved.tif"), 4).unwrap_err(),
+            delete_objects("bmoved", &[&["plain.tif".to_string()]]).unwrap_err(),
+            delete_objects("bkeys", &[&["plain.tif".to_string()]]).unwrap_err(),
+            delete_objects("bkeys-enc", &[&["plain.tif".to_string()]]).unwrap_err(),
+            put_parts(&Remote::S3(object("parts.tif")), parts.path(), false, 1000).unwrap_err(),
         ]
         .map(|e| e.to_string());
         crate::config::pop_scope();
@@ -2051,6 +2101,11 @@ mod tests {
             refusal("InvalidRequest").1,
             refusal("AccessDenied").1,
             refusal("SlowDown").1,
+            "<Code>InternalError</Code><Resource>/bucket/moved-to.tif?<redacted></Resource>".into(),
+            "<Code>InvalidRequest</Code><Resource>/bmoved-to/?<redacted></Resource>".into(),
+            "AccessDenied: Denied /bkeys-to/?<redacted>".into(),
+            "the first s3://bkeys-enc//bkeys-enc-to/%3F<redacted>: AccessDenied: Denied /bkeys-enc-to/%3F<redacted>".into(),
+            "<UploadId>1</UploadId><Resource>/bucket/parts-to.tif?<redacted></Resource>".into(),
         ]) {
             assert!(error.contains(&quoted) && !error.contains("FAKE"), "{error}");
         }

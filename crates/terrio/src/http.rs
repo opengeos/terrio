@@ -2543,8 +2543,7 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
         }
     }
 
-    let mut needles = Vec::new();
-    for name in names {
+    fn push_separators(needles: &mut Vec<(usize, String)>, name: &str) {
         for pos in private_separators(name).into_iter().flatten() {
             let (separator, private) = (&name[pos..=pos], &name[pos + 1..]);
             if private.is_empty() {
@@ -2555,22 +2554,53 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
             let sent = crate::vsi::listing::uri_encode(private, false);
             let sent_slashes = crate::vsi::listing::uri_encode(private, true);
             for (separator, form) in [(separator, private), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)] {
-                push_needle(&mut needles, separator.len(), format!("{separator}{form}"));
+                push_needle(needles, separator.len(), format!("{separator}{form}"));
             }
             for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
-                push_value(&mut needles, value);
+                push_value(needles, value);
             }
             if private.contains('&') {
                 let (private_view, referenced) = xml_view(private);
                 if referenced {
                     for value in private_view.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
-                        push_value(&mut needles, value);
+                        push_value(needles, value);
                     }
                     for value in split_params_preserving_refs(private).into_iter().map(|p| p.split_once('=').map_or(p, |(_, v)| v)) {
-                        push_value(&mut needles, value);
+                        push_value(needles, value);
                     }
                 }
             }
+        }
+    }
+
+    let mut needles = Vec::new();
+    for name in names {
+        push_separators(&mut needles, name);
+        // A URL (such as a redirect destination) may carry `?` or `#` percent-encoded in its path
+        // before any literal query or fragment, which [`redact`] redacts too.
+        let prefix = match private_separators(name) {
+            [Some(first), None]
+                if name.as_bytes()[first] == b'#'
+                    && first > 0
+                    && name.as_bytes()[first - 1] == b'&'
+                    && reply_xml_reference(&name[first - 1..]).is_some() =>
+            {
+                name
+            }
+            [_, Some(second)] => &name[..second],
+            [Some(first), None] => &name[..first],
+            [None, _] => name,
+        };
+        let encoded_sep = prefix
+            .as_bytes()
+            .windows(3)
+            .position(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"3F") || w[1..].eq_ignore_ascii_case(b"23")));
+        if let Some(at) = encoded_sep {
+            if at + 3 < prefix.len() {
+                push_needle(&mut needles, 3, prefix[at..].to_string());
+            }
+            let decoded = crate::vsi::listing::percent_decoded(prefix);
+            push_separators(&mut needles, &decoded);
         }
     }
     needles.sort_unstable();
@@ -3153,6 +3183,8 @@ pub(crate) fn request_response(
     // Each response is counted for the URL asked, with the body sent.
     let (name, sent) = (stats_name_of(&Remote::Url(asked.to_string())), body.map_or(0, |b| b.len() as u64));
     let mut url = url.to_string();
+    // Where redirects led, which the reply to the last one may repeat too.
+    let mut hops = Vec::new();
     let (mut redirects, mut attempt) = (0, 0);
     loop {
         if cancelled() {
@@ -3222,6 +3254,7 @@ pub(crate) fn request_response(
             if !policy.allow(asked, &to) {
                 return Err(redirect_refused(policy, asked, &to));
             }
+            hops.push(to.clone());
             url = to;
             continue;
         }
@@ -3255,7 +3288,9 @@ pub(crate) fn request_response(
             return Err(over_cap(&url, cap));
         }
         if !(200..300).contains(&status) {
-            let text = quoted_reply(&data, &[asked, &url]);
+            // `url` is the URL asked, or the last one a redirect led to.
+            let names: Vec<&str> = std::iter::once(asked).chain(hops.iter().map(String::as_str)).collect();
+            let text = quoted_reply(&data, &names);
             return Err(Error::Http(format!("{}: status {status}: {text}", redact(&url))));
         }
         return Ok(JsonResponse { body: data, url });
@@ -5927,7 +5962,9 @@ pub(crate) mod tests {
     /// without a query stay as they are. Echoes that overlap (a name's query the start of
     /// another's, a value the start of another, a value repeated over itself) are redacted whole,
     /// whatever the names' order, and no part of a token is left at the excerpt's end, also when
-    /// an echo, raw or written with references, runs past the reply's first 4096 bytes.
+    /// an echo, raw or written with references, runs past the reply's first 4096 bytes. A refused
+    /// service request redirected three times is quoted without the query of any URL it was
+    /// redirected to.
     #[test]
     fn quoted_replies_show_the_requests_names_without_what_follows_their_query() {
         let key = "dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN";
@@ -5995,6 +6032,16 @@ pub(crate) mod tests {
             ("<Key>a'b.tif?note=FAKE</Key>", "a&#X27;b.tif?note=FAKE", "<Key>a'b.tif?<redacted></Key>"),
             ("<Message>abcdefg&amp;hijklmn</Message>", "x.tif?sig=abcdefg&#38;hijklmn", "<Message><redacted></Message>"),
             ("<Message>12345678</Message>", "x.tif?sig=12345678&#34;rest", "<Message><redacted></Message>"),
+            ("<Message>/hop%3Fsig%3DFAKE-TOKEN</Message>", "/hop%3Fsig%3DFAKE-TOKEN", "<Message>/hop%3F<redacted></Message>"),
+            ("<Message>/hop?sig=FAKE-TOKEN</Message>", "/hop%3Fsig%3DFAKE-TOKEN", "<Message>/hop?<redacted></Message>"),
+            ("<Message>/hop%3Fsig=FAKE-TOKEN</Message>", "/hop%3Fsig=FAKE-TOKEN", "<Message>/hop%3F<redacted></Message>"),
+            (
+                "<Message>/hop%3Fsig%3DFAKE-TOKEN?uploadId=1</Message>",
+                "/hop%3Fsig%3DFAKE-TOKEN?uploadId=1",
+                "<Message>/hop%3F<redacted>?<redacted></Message>",
+            ),
+            ("<Message>FAKE-TOKEN</Message>", "/hop%3Fsig%3DFAKE-TOKEN?uploadId=1", "<Message><redacted></Message>"),
+            ("<Message>/hop%23sig%3DFAKE-TOKEN</Message>", "/hop%23sig%3DFAKE-TOKEN", "<Message>/hop%23<redacted></Message>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
         }
@@ -6036,15 +6083,38 @@ pub(crate) mod tests {
         let quotes = format!("k.tif?sig=FAKE{}", "\"".repeat(1000));
         let quoted = quoted_reply(format!("<Key>k.tif?sig=FAKE{}</Key>", "&#34;".repeat(1000)).repeat(3).as_bytes(), &[&quotes]);
         assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));
-        let (base, _) = test_routes(vec![(
-            "/api".into(),
-            401,
-            Vec::new(),
-            br#"{"code":"Unauthorized","description":"invalid key for /api?key=FAKE-TOKEN"}"#.to_vec(),
-        )]);
+        let to = |path: &str| vec![("location".to_string(), path.to_string())];
+        let (base, _) = test_routes(vec![
+            ("/api".into(), 401, Vec::new(), br#"{"code":"Unauthorized","description":"invalid key for /api?key=FAKE-TOKEN"}"#.to_vec()),
+            ("/start".into(), 302, to("/hop?key=FAKE-FIRST"), Vec::new()),
+            ("/hop".into(), 302, to("/hop2?sig=FAKE-MIDDLE"), Vec::new()),
+            ("/hop2".into(), 302, to("/end?code=FAKE-LAST"), Vec::new()),
+            (
+                "/end".into(),
+                401,
+                Vec::new(),
+                br#"{"description":"invalid key, redirected from /hop?key=FAKE-FIRST and /hop2?sig=FAKE-MIDDLE to /end?code=FAKE-LAST"}"#
+                    .to_vec(),
+            ),
+            ("/start-enc".into(), 302, to("/hop%3Fsig%3DFAKE-ENC"), Vec::new()),
+            ("/hop%3Fsig%3DFAKE-ENC".into(), 302, to("/end-enc?code=FAKE-LAST"), Vec::new()),
+            (
+                "/end-enc".into(),
+                401,
+                Vec::new(),
+                br#"{"description":"invalid key, redirected from /hop%3Fsig%3DFAKE-ENC to /end-enc?code=FAKE-LAST"}"#.to_vec(),
+            ),
+        ]);
         let url = format!("{base}/api?key=FAKE-TOKEN");
         let error = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
         assert!(error.contains("invalid key for /api?<redacted>") && !error.contains("FAKE"), "{error}");
+        let error = request_response("GET", &format!("{base}/start"), None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
+        let quoted = "redirected from /hop?<redacted> and /hop2?<redacted> to /end?<redacted>";
+        assert!(error.contains(quoted) && !error.contains("FAKE"), "{error}");
+        let error =
+            request_response("GET", &format!("{base}/start-enc"), None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
+        let quoted = "redirected from /hop%3F<redacted> to /end-enc?<redacted>";
+        assert!(error.contains(quoted) && !error.contains("FAKE"), "{error}");
     }
 
     /// A reply that repeats a value over itself, for far more bytes than an excerpt shows, is quoted
