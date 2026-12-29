@@ -2538,24 +2538,80 @@ mod tests {
             let files = [("M.ili".into(), ili.as_bytes().to_vec()), ("Lib.ili".into(), lib.into_bytes())];
             import_interlis_ili2db_bytes(xtf.as_bytes(), None, &files).map(|r| r.0)
         };
-        let bytes =
-            import("STRUCTURE S = s : TEXT*5; END S; CLASS A0 (ABSTRACT) = a0 : TEXT*5; x : S; y : BAG {0..*} OF S; END A0;").unwrap();
+        let bytes = import(
+            "STRUCTURE S = s : TEXT*5; END S; CLASS A0 (ABSTRACT) = a0 : TEXT*5; x : S; y : BAG {0..*} OF S; z : LIST {0..*} OF S; END A0;",
+        )
+        .unwrap();
         let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
         let sql = |name: &str| schema.iter().find(|r| r.1 == name).map(|r| r.4.clone());
         assert!(sql("lt_a0").is_none() && sql("t_b").is_some() && sql("t_c").is_some());
         let structure = sql("lt_s").unwrap();
-        for column in ["t_b_x", "t_c_x", "t_b_y", "t_c_y"] {
+        for column in ["t_b_x", "t_c_x", "t_b_y", "t_c_y", "t_b_z", "t_c_z"] {
             assert!(structure.contains(&format!(",{column} INTEGER NULL")), "{column}: {structure}");
         }
-        assert!(!sql("t_b").unwrap().contains(",x ") && !sql("t_b").unwrap().contains(",y "), "{:?}", sql("t_b"));
+        assert!(
+            !sql("t_b").unwrap().contains(",x ") && !sql("t_b").unwrap().contains(",y ") && !sql("t_b").unwrap().contains(",z "),
+            "{:?}",
+            sql("t_b")
+        );
         let attributes = rows(&bytes, "T_ILI2DB_ATTRNAME");
         let row = |ili: &str, column: &str, owner: &str, target: &str| [ili, column, owner, target].map(|v| Value::Text(v.into())).to_vec();
         assert!(attributes.contains(&row("Lib.LT.A0.x", "t_c_x", "lt_s", "t_c")), "{attributes:?}");
+        assert!(attributes.contains(&row("Lib.LT.A0.z", "t_b_z", "lt_s", "t_b")), "{attributes:?}");
+        let inheritance = rows(&bytes, "T_ILI2DB_INHERITANCE");
+        assert!(inheritance.contains(&vec![Value::Text("Lib.LT.S".into()), Value::Null]), "{inheritance:?}");
         // A structure that another one extends, and that is not used, would be written too: refused.
         let e =
             import("STRUCTURE S = s : TEXT*5; END S; STRUCTURE S2 EXTENDS S = t : TEXT*5; END S2; CLASS A0 (ABSTRACT) = x : S; END A0;")
                 .unwrap_err()
                 .to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+        // A subclass of a used structure that is used by a later extending class is accepted regardless of declaration order.
+        let lib = "INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = \
+                   STRUCTURE S = s : TEXT*5; END S; STRUCTURE S2 EXTENDS S = t : TEXT*5; END S2; \
+                   CLASS A0 (ABSTRACT) = x : S; END A0; CLASS A1 (ABSTRACT) EXTENDS A0 = y : S2; END A1; END LT; END Lib.";
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = \
+                   CLASS B EXTENDS Lib.LT.A0 = bx : TEXT*5; END B; CLASS C EXTENDS Lib.LT.A1 = cx : TEXT*5; END C; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(
+            xtf.as_bytes(),
+            None,
+            &[("M.ili".into(), ili.as_bytes().to_vec()), ("Lib.ili".into(), lib.as_bytes().to_vec())],
+        )
+        .unwrap();
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let structure = schema.iter().find(|r| r.1 == "lt_s").map(|r| r.4.clone()).unwrap();
+        for column in ["t_b_x", "t_c_x", "t_c_y"] {
+            assert!(structure.contains(&format!(",{column} INTEGER NULL")), "{column}: {structure}");
+        }
+        // A model-level structure held by a topic structure does not retain an unrelated same-named class in that topic.
+        let lib = "INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = STRUCTURE Leaf = v : TEXT*5; END Leaf; \
+                   TOPIC LT (ABSTRACT) = CLASS Leaf = u : TEXT*5; END Leaf; \
+                   STRUCTURE S = leaf : Lib.Leaf; END S; CLASS A0 (ABSTRACT) = x : S; END A0; END LT; END Lib.";
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = \
+                   CLASS B EXTENDS Lib.LT.A0 = bx : TEXT*5; END B; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(
+            xtf.as_bytes(),
+            None,
+            &[("M.ili".into(), ili.as_bytes().to_vec()), ("Lib.ili".into(), lib.as_bytes().to_vec())],
+        )
+        .unwrap();
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        assert!(schema.iter().any(|r| r.1 == "leaf") && schema.iter().any(|r| r.1 == "lt_s"));
+        assert!(!schema.iter().any(|r| r.1 == "lt_leaf"), "{schema:?}");
+        // A structure from a model that the abstract class's model does not import is refused.
+        let other = "INTERLIS 2.3; MODEL Other (en) AT \"u\" VERSION \"1\" = TOPIC OT (ABSTRACT) = STRUCTURE OS = s : TEXT*5; END OS; END OT; END Other.";
+        let lib = "INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = CLASS A0 (ABSTRACT) = x : Other.OT.OS; END A0; END LT; END Lib.";
+        let e = import_interlis_ili2db_bytes(
+            xtf.as_bytes(),
+            None,
+            &[
+                ("M.ili".into(), ili.as_bytes().to_vec()),
+                ("Lib.ili".into(), lib.as_bytes().to_vec()),
+                ("Other.ili".into(), other.as_bytes().to_vec()),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("not supported yet"), "{e}");
     }
 

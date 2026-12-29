@@ -169,7 +169,7 @@ pub(super) fn keys(
             let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)).or(other.as_ref().map(|f| f.1)) else {
                 if catalog.structure_of(scope, &attribute.ty).is_some() {
                     return Err(unsupported(format_args!(
-                        "an attribute typed by a structure of a topic of another model ({}.{})",
+                        "an attribute typed by a structure of another topic or model ({}.{})",
                         class.name, attribute.name
                     )));
                 }

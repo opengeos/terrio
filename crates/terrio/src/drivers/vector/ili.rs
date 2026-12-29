@@ -2597,7 +2597,7 @@ impl Catalog {
         }
     }
 
-    /// The structure an attribute of type `ty` has as its type, alone or in a `BAG` or a `LIST`, wherever it is declared.
+    /// The structure an attribute of type `ty` has as its type, alone or in a `BAG` or a `LIST`, in its model or one it imports.
     pub(crate) fn structure_of<'a>(&'a self, scope: Scope<'a>, ty: &Type) -> Option<ClassRef<'a>> {
         let name = match ty {
             Type::Named(name) => name,
@@ -2608,7 +2608,7 @@ impl Catalog {
             _ => return None,
         };
         match self.lookup(scope, name) {
-            Ok(Defined::Structure(c)) if c.class.is_structure => Some(c),
+            Ok(Defined::Structure(c)) if c.class.is_structure && imports_model(scope.model, c.model) => Some(c),
             _ => None,
         }
     }

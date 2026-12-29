@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Result, names, unsupported};
 use crate::Error;
-use crate::drivers::vector::ili::{Catalog, Class, ClassRef, Kind, Scope};
+use crate::drivers::vector::ili::{Catalog, Class, ClassRef, Kind, Scope, Type};
 
 /// A class that has the table of the class it extends.
 pub(super) struct Sub {
@@ -110,12 +110,16 @@ fn bm_of(catalog: &Catalog, c: &ClassRef<'_>) -> usize {
 fn add_structure(catalog: &Catalog, first: ClassRef<'_>, out: &mut Foreign) -> Result<()> {
     let Some(topic) = first.topic else { return Ok(()) };
     super::check_topic(topic)?;
-    let bm = catalog.models.iter().position(|x| x.name == first.model.name).expect("a model of the catalog");
+    let bm = bm_of(catalog, &first);
     let here = |c: &ClassRef<'_>| c.model.name == first.model.name && c.topic.map(|t| &t.name) == Some(&topic.name);
+    let mut seen: BTreeSet<(usize, Option<&str>, &str)> = BTreeSet::new();
     let mut work = vec![first];
     while let Some(c) = work.pop() {
-        if !out.used.entry((bm, topic.name.clone())).or_default().insert(c.class.name.clone()) {
+        if !seen.insert((bm_of(catalog, &c), c.topic.map(|t| t.name.as_str()), c.class.name.as_str())) {
             continue;
+        }
+        if here(&c) {
+            out.used.entry((bm, topic.name.clone())).or_default().insert(c.class.name.clone());
         }
         let what = format!("a structure of another model that extends or holds one of another topic or model ({})", c.class.name);
         for base in catalog.chain(c)?.into_iter().skip(1) {
@@ -150,7 +154,7 @@ fn abstract_base(
     let (m, t) = at;
     let topic = &catalog.models[m].topics[t];
     let base_topic = found.topic.expect("a class of a topic");
-    let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
+    let bm = bm_of(catalog, &found);
     let chain = catalog.chain(found)?;
     let what = format!(
         "a class that extends an abstract class of another topic or model that is not alone in its topic's hierarchy ({})",
@@ -178,17 +182,6 @@ fn abstract_base(
     }
     for s in &structures {
         add_structure(catalog, *s, out)?;
-    }
-    // A structure that extends one of those used and is not used itself would be written by `ili2gpkg` too.
-    for s in &structures {
-        let Some(topic) = s.topic else { continue };
-        let used = &out.used[&(bm_of(catalog, s), topic.name.clone())];
-        for c in topic.classes.iter().filter(|c| c.is_structure && !used.contains(&c.name)) {
-            let base = c.extends.as_deref().map(|e| e.rsplit('.').next().unwrap_or(e));
-            if base.is_some_and(|b| used.contains(b)) {
-                return Err(unsupported(format_args!("a structure that another structure of its topic extends ({})", c.name)));
-            }
-        }
     }
     let bt = catalog.models[bm].topics.iter().position(|x| x.name == base_topic.name).expect("a topic of the model");
     let held = out.subs.entry((m, topic.name.clone())).or_default();
@@ -343,6 +336,25 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                     let ili = names::ili(&found.model.name, &base_topic.name, &class.name);
                     out.roles.insert(key, Base { ili, table: names::table(&base_topic.name, &class.name)? });
                 }
+            }
+        }
+    }
+    // A structure that extends one of those used and is not used itself would be written by `ili2gpkg` too.
+    for (&(bm, ref topic_name), used) in &out.used {
+        if mains.contains(&bm) {
+            continue;
+        }
+        let model = &catalog.models[bm];
+        let Some(topic) = model.topics.iter().find(|t| t.name == *topic_name) else { continue };
+        let scope = Scope { model, topic: Some(topic) };
+        for c in topic.classes.iter().filter(|c| c.is_structure && !used.contains(&c.name)) {
+            let Some(base) = &c.extends else { continue };
+            if let Some(parent) = catalog.structure_of(scope, &Type::Named(base.clone()))
+                && parent.model.name == model.name
+                && parent.topic.map(|t| &t.name) == Some(topic_name)
+                && used.contains(&parent.class.name)
+            {
+                return Err(unsupported(format_args!("a structure that another structure of its topic extends ({})", c.name)));
             }
         }
     }
