@@ -176,7 +176,12 @@ impl<'a> Builder<'a> {
     /// Counts text about to be copied as if it were read again: one long name can be that of many
     /// groups, dimensions and attributes, or in the path of many datasets.
     fn charge(&self, text: &str) -> Result<()> {
-        let repeats = |_| Error::Repeats("the names in the file's directory repeat: together they are far larger than the file".into());
+        let repeats = |_| {
+            Error::Repeats(
+                "the records of the file's directory, and the names in them each time they are used, are together far larger than the file"
+                    .into(),
+            )
+        };
         self.meta.charge(text.len() as u64).map_err(repeats)
     }
 

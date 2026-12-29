@@ -15,8 +15,8 @@ pub(super) enum Error {
     Unsupported(String),
     /// More memory than there is, or than a sound file needs.
     TooLarge(String),
-    /// Names that repeat into far more text than the file has. An error of the file, whichever
-    /// part of it the last of them is in.
+    /// Names used so often that, with the records read, they are far larger than the file. The file
+    /// is refused: leaving out only the part that went past the limit would hide what is wrong.
     Repeats(String),
     /// Bytes past the end of the file.
     Truncated { at: u64 },
