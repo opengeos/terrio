@@ -215,8 +215,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     let mut ancestors: Vec<String> = Vec::new();
     // The structures of the imported models that the main ones or selected imported classes use are written after them, as the last topic of their model.
     let foreign = foreign::find(&catalog, &mains, &listed)?;
-    let used_foreign = structures::used_foreign(&catalog, &mains, &foreign.used)?;
+    let used_foreign = structures::used_foreign(&catalog, &mains, &foreign)?;
     let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
+    let mut topic_keys: HashMap<(String, String, String), Vec<associations::Key>> = HashMap::new();
     let rounds: Vec<(usize, bool)> = mains
         .iter()
         .map(|&at| (at, false))
@@ -380,9 +381,25 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             }
             roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
             let mut layout = associations::layout(model, t, &plan, &roots, &foreign)?;
-            let mut external = structures::ExternalKeys { outside: &mut outside, foreign: &mut foreign_keys };
-            for (k, own) in structures::keys(&catalog, scope, model, &plan, &named, own_classes, &mut external)?.into_iter().enumerate() {
+            let mut external = structures::ExternalKeys { outside: &mut outside, foreign: &mut foreign_keys, topics: &mut topic_keys };
+            for (k, own) in
+                structures::keys(&catalog, scope, model, &plan, &named, structures::Classes { own: own_classes, subs }, &mut external)?
+                    .into_iter()
+                    .enumerate()
+            {
                 layout.keys[k].extend(own);
+            }
+            // The columns that the abstract classes of another model add to the structures of this topic.
+            for (c, class) in topic.classes.iter().enumerate() {
+                if let Some(keys) = topic_keys.remove(&(model.name.clone(), topic.name.clone(), class.name.clone())) {
+                    let holding = plan.tables_holding(c);
+                    if holding.is_empty() {
+                        return Err(unsupported(format_args!("a structure without a table ({})", class.name)));
+                    }
+                    for k in holding {
+                        layout.keys[k].extend(keys.iter().cloned());
+                    }
+                }
             }
             if topic.name.is_empty() {
                 for (k, own) in outside.drain(..).enumerate() {
@@ -488,7 +505,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     for name in &ancestors {
         let _ = take(name);
     }
-    if !foreign_keys.is_empty() {
+    if !foreign_keys.is_empty() || !topic_keys.is_empty() {
         return Err(unsupported("a structure of another model used by a structure of a third, or by a main model"));
     }
     // The domains of the imported models that the tables use get a table too; the others do not.
@@ -766,6 +783,7 @@ fn class_table(
         if structures::target(otopic, omodel, attribute).is_some()
             || structures::outside_of(at.model, otopic, attribute).is_some()
             || structures::foreign(catalog, at, attribute).is_some()
+            || catalog.structure_of(at, &attribute.ty).is_some()
         {
             continue;
         }
@@ -2507,6 +2525,94 @@ mod tests {
                 .to_string();
             assert!(e.contains("not supported yet"), "{libs}: {e}");
         }
+    }
+
+    /// The structures that an abstract class of another model uses get a column for each class that has its attributes (`ili2gpkg`, K70, K72, K73).
+    #[test]
+    fn ili2db_writes_the_structures_of_an_abstract_class_of_another_model() {
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        let import = |lib_topic: &str| {
+            let lib = format!("INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = {lib_topic} END LT; END Lib.");
+            let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = \
+                       CLASS B EXTENDS Lib.LT.A0 = bx : TEXT*5; END B; CLASS C EXTENDS Lib.LT.A0 = cx : TEXT*5; END C; END T; END M.";
+            let files = [("M.ili".into(), ili.as_bytes().to_vec()), ("Lib.ili".into(), lib.into_bytes())];
+            import_interlis_ili2db_bytes(xtf.as_bytes(), None, &files).map(|r| r.0)
+        };
+        let bytes = import(
+            "STRUCTURE S = s : TEXT*5; END S; CLASS A0 (ABSTRACT) = a0 : TEXT*5; x : S; y : BAG {0..*} OF S; z : LIST {0..*} OF S; END A0;",
+        )
+        .unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|r| r.1 == name).map(|r| r.4.clone());
+        assert!(sql("lt_a0").is_none() && sql("t_b").is_some() && sql("t_c").is_some());
+        let structure = sql("lt_s").unwrap();
+        for column in ["t_b_x", "t_c_x", "t_b_y", "t_c_y", "t_b_z", "t_c_z"] {
+            assert!(structure.contains(&format!(",{column} INTEGER NULL")), "{column}: {structure}");
+        }
+        assert!(
+            !sql("t_b").unwrap().contains(",x ") && !sql("t_b").unwrap().contains(",y ") && !sql("t_b").unwrap().contains(",z "),
+            "{:?}",
+            sql("t_b")
+        );
+        let attributes = rows(&bytes, "T_ILI2DB_ATTRNAME");
+        let row = |ili: &str, column: &str, owner: &str, target: &str| [ili, column, owner, target].map(|v| Value::Text(v.into())).to_vec();
+        assert!(attributes.contains(&row("Lib.LT.A0.x", "t_c_x", "lt_s", "t_c")), "{attributes:?}");
+        assert!(attributes.contains(&row("Lib.LT.A0.z", "t_b_z", "lt_s", "t_b")), "{attributes:?}");
+        let inheritance = rows(&bytes, "T_ILI2DB_INHERITANCE");
+        assert!(inheritance.contains(&vec![Value::Text("Lib.LT.S".into()), Value::Null]), "{inheritance:?}");
+        // A structure that another one extends, and that is not used, would be written too: refused.
+        let e =
+            import("STRUCTURE S = s : TEXT*5; END S; STRUCTURE S2 EXTENDS S = t : TEXT*5; END S2; CLASS A0 (ABSTRACT) = x : S; END A0;")
+                .unwrap_err()
+                .to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+        // A subclass of a used structure that is used by a later extending class is accepted regardless of declaration order.
+        let lib = "INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = \
+                   STRUCTURE S = s : TEXT*5; END S; STRUCTURE S2 EXTENDS S = t : TEXT*5; END S2; \
+                   CLASS A0 (ABSTRACT) = x : S; END A0; CLASS A1 (ABSTRACT) EXTENDS A0 = y : S2; END A1; END LT; END Lib.";
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = \
+                   CLASS B EXTENDS Lib.LT.A0 = bx : TEXT*5; END B; CLASS C EXTENDS Lib.LT.A1 = cx : TEXT*5; END C; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(
+            xtf.as_bytes(),
+            None,
+            &[("M.ili".into(), ili.as_bytes().to_vec()), ("Lib.ili".into(), lib.as_bytes().to_vec())],
+        )
+        .unwrap();
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let structure = schema.iter().find(|r| r.1 == "lt_s").map(|r| r.4.clone()).unwrap();
+        for column in ["t_b_x", "t_c_x", "t_c_y"] {
+            assert!(structure.contains(&format!(",{column} INTEGER NULL")), "{column}: {structure}");
+        }
+        // A model-level structure held by a topic structure does not retain an unrelated same-named class in that topic.
+        let lib = "INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = STRUCTURE Leaf = v : TEXT*5; END Leaf; \
+                   TOPIC LT (ABSTRACT) = CLASS Leaf = u : TEXT*5; END Leaf; \
+                   STRUCTURE S = leaf : Lib.Leaf; END S; CLASS A0 (ABSTRACT) = x : S; END A0; END LT; END Lib.";
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = \
+                   CLASS B EXTENDS Lib.LT.A0 = bx : TEXT*5; END B; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(
+            xtf.as_bytes(),
+            None,
+            &[("M.ili".into(), ili.as_bytes().to_vec()), ("Lib.ili".into(), lib.as_bytes().to_vec())],
+        )
+        .unwrap();
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        assert!(schema.iter().any(|r| r.1 == "leaf") && schema.iter().any(|r| r.1 == "lt_s"));
+        assert!(!schema.iter().any(|r| r.1 == "lt_leaf"), "{schema:?}");
+        // A structure from a model that the abstract class's model does not import is refused.
+        let other = "INTERLIS 2.3; MODEL Other (en) AT \"u\" VERSION \"1\" = TOPIC OT (ABSTRACT) = STRUCTURE OS = s : TEXT*5; END OS; END OT; END Other.";
+        let lib = "INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT (ABSTRACT) = CLASS A0 (ABSTRACT) = x : Other.OT.OS; END A0; END LT; END Lib.";
+        let e = import_interlis_ili2db_bytes(
+            xtf.as_bytes(),
+            None,
+            &[
+                ("M.ili".into(), ili.as_bytes().to_vec()),
+                ("Lib.ili".into(), lib.as_bytes().to_vec()),
+                ("Other.ili".into(), other.as_bytes().to_vec()),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not supported yet"), "{e}");
     }
 
     #[test]
