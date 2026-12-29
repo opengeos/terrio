@@ -788,18 +788,19 @@ pub(crate) fn wgs84_leg_boundary(op: &Op) -> usize {
 
 /// Whether `op` ranks before `best` for a point both hold, as PROJ's
 /// `pj_get_suggested_operation` compares them.
-fn better(op: &Op, best: &Op) -> bool {
-    better_by(op, op.accuracy, best, best.accuracy)
+fn better(op: &Op, best: &Op, area: impl Fn(&Op) -> f64) -> bool {
+    better_in(op, op.accuracy, best, best.accuracy, area)
 }
 
 /// [`better`] with the accuracies given apart: those of the operations as PROJ chains them with
 /// others (a vertical transformation and the horizontal one to its interpolation CRS).
 pub(crate) fn better_by(op: &Op, accuracy: f64, best: &Op, best_accuracy: f64) -> bool {
+    better_in(op, accuracy, best, best_accuracy, Op::pseudo_area)
+}
+
+fn better_in(op: &Op, accuracy: f64, best: &Op, best_accuracy: f64, area: impl Fn(&Op) -> f64) -> bool {
     ((accuracy >= 0.0 && accuracy < best_accuracy)
-        || (accuracy == best_accuracy
-            && op.pseudo_area() < best.pseudo_area()
-            && !(op.unknown_area && !best.unknown_area)
-            && !best.priority))
+        || (accuracy == best_accuracy && area(op) < area(best) && !(op.unknown_area && !best.unknown_area) && !best.priority))
         && !op.offshore
 }
 
@@ -812,12 +813,26 @@ pub(crate) fn pick_in<T: AsRef<Op>>(ops: &[T], contains: impl Fn(&Op, usize) -> 
 
 /// The index of the transformation PROJ picks for a point, skipping `excluded`.
 pub(crate) fn pick_index<T: AsRef<Op>>(ops: &[T], excluded: &[usize], contains: impl Fn(&Op, usize) -> bool) -> Option<usize> {
+    pick_index_within(ops, excluded, None, contains)
+}
+
+/// [`pick_index`], comparing only the parts of the areas in `within`.
+pub(crate) fn pick_index_within<T: AsRef<Op>>(
+    ops: &[T],
+    excluded: &[usize],
+    within: Option<&[f64; 4]>,
+    contains: impl Fn(&Op, usize) -> bool,
+) -> Option<usize> {
+    let area = |op: &Op| match within.and_then(|w| super::route::intersection(&op.bounds, w)) {
+        Some(b) => super::route::pseudo_area(&b),
+        None => op.pseudo_area(),
+    };
     let mut best: Option<usize> = None;
     for (i, op) in ops.iter().map(AsRef::as_ref).enumerate() {
         if excluded.contains(&i) || !contains(op, i) {
             continue;
         }
-        if best.is_none_or(|b| better(op, ops[b].as_ref())) {
+        if best.is_none_or(|b| better(op, ops[b].as_ref(), area)) {
             best = Some(i);
         }
     }

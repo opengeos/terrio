@@ -1265,6 +1265,15 @@ pub(crate) fn has_geographic_on(datum: u32) -> bool {
     !geographic_on(datum).is_empty()
 }
 
+/// The EPSG geographic 3D CRS of a geographic 2D one, as PROJ promotes it: the current one of its
+/// name on its datum.
+pub(crate) fn geographic_3d_of(code: u32) -> Option<u32> {
+    let reg = &registry().geodetic;
+    let g = reg.get(&code)?;
+    let named = |c: &&u32| reg.get(c).is_some_and(|n| matches!(n.kind, GeodeticKind::Geographic3D) && n.name == g.name);
+    geodetic_on(g.datum).iter().find(named).copied()
+}
+
 /// The EPSG projected CRSs on a geographic CRS, current ones first, each in order of code, with
 /// their projection method (`+proj=tmerc`).
 pub(crate) fn projected_on(geog: u32) -> &'static [(u32, &'static str)] {

@@ -447,6 +447,12 @@ pub(crate) fn epsg_method(code: u32) -> Option<&'static str> {
     (c.method != NO_ID).then(|| sec.methods.get(c.method as usize).map(String::as_str)).flatten()
 }
 
+/// The area of use of an EPSG CRS of the catalog, vertical ones included.
+pub(crate) fn epsg_area(code: u32) -> Option<[f64; 4]> {
+    let sec = sections();
+    find_area_direct(sec, find_c_line(sec, EPSG_INDEX, code)?.area).0
+}
+
 fn catalog() -> &'static Catalog {
     CATALOG.get().unwrap_or_else(|| {
         crate::host::before_lock();

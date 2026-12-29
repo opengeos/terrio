@@ -205,6 +205,78 @@ fn run_chain<'a>(legs: impl Clone + Iterator<Item = (&'a Op, bool)>, p: Point, t
     }
 }
 
+/// The operations a point went through, in order, each with whether it ran inverted.
+pub(crate) type Ran = Vec<(Arc<Op>, bool)>;
+
+/// A transformation a route picks for a point: its name as it runs, its area, and whether that is
+/// one PROJ cannot name.
+pub(crate) struct Named {
+    pub name: String,
+    pub area: [f64; 4],
+    pub unknown_area: bool,
+}
+
+/// Runs operations between 3D CRSs without the steps followed by their own inverse, which PROJ
+/// takes out of its pipeline: a Helmert transformation and back moves the height by millimetres,
+/// as its inverse is approximate. `None` when there are no such steps.
+pub(crate) fn run_without_inverses(ran: &Ran, p: Point) -> Option<Option<Point>> {
+    let whole = |op: &Op| datum::keeps_wgs84_leg_height(op, true);
+    let mut taken = false;
+    // The steps left of each operation, with the operation when it must run as one.
+    let mut rest: Vec<(&[Step], bool, Option<&Op>)> = Vec::with_capacity(ran.len());
+    for (op, reverse) in ran {
+        let (mut steps, one) = (op.steps.as_slice(), Some(op.as_ref()).filter(|op| whole(op)));
+        while let Some((last, inverted, last_one)) = rest.pop() {
+            let pairs = last.len().min(steps.len());
+            let same = if inverted == *reverse {
+                0
+            } else if inverted {
+                last.iter().zip(steps).take_while(|(a, b)| a == b).count()
+            } else {
+                last.iter().rev().zip(steps.iter().rev()).take_while(|(a, b)| a == b).count()
+            };
+            let all = same == last.len() && same == steps.len();
+            if same == 0 || (!all && (one.is_some() || last_one.is_some())) {
+                rest.push((last, inverted, last_one));
+                break;
+            }
+            taken = true;
+            let cut = |s: &'_ [Step]| if inverted { same..s.len() } else { 0..s.len() - same };
+            let (kept, left) = (cut(last), cut(steps));
+            steps = steps.get(left).unwrap_or(&[]);
+            if same < last.len() {
+                rest.push((last.get(kept).unwrap_or(&[]), inverted, None));
+            }
+            if same == pairs && steps.is_empty() {
+                break;
+            }
+        }
+        if !steps.is_empty() {
+            rest.push((steps, *reverse, one));
+        }
+    }
+    taken.then(|| {
+        rest.into_iter().try_fold(p, |q, (steps, reverse, one)| match one {
+            Some(op) => datum::run_op(op, q, reverse, true),
+            None => datum::run(steps, q, reverse, true),
+        })
+    })
+}
+
+/// How a route runs as a leg of a chain through a geoid model.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Beside {
+    /// Between 3D CRSs: every transformation moves the ellipsoidal height.
+    pub three_d: bool,
+    /// Between the CRS of the heights and the geoid model's: the transformations PROJ's database
+    /// registers between geocentric CRSs move the height there too, as PROJ writes them without
+    /// the `push v_3` and `pop v_3` that keep it through those of geographic 2D CRSs.
+    pub model: bool,
+    /// The area of the geoid models. PROJ compares whole chains, whose area is the intersection
+    /// of their steps': transformations whose areas both hold the models' have equal ones there.
+    pub within: Option<[f64; 4]>,
+}
+
 #[derive(Debug)]
 enum Kind {
     /// Same datum: no shift.
@@ -325,7 +397,7 @@ pub(crate) fn intersection(a: &[f64; 4], b: &[f64; 4]) -> Option<[f64; 4]> {
 }
 
 /// PROJ's measure of the size of an area.
-fn pseudo_area(a: &[f64; 4]) -> f64 {
+pub(crate) fn pseudo_area(a: &[f64; 4]) -> f64 {
     let [w, s, mut e, n] = *a;
     if w > e {
         e += 360.0;
@@ -671,7 +743,7 @@ impl Route {
             ),
             _ => return None,
         };
-        Some(Candidates { ops, boxes, ballpark_holds })
+        Some(Candidates { ops, boxes, ballpark_holds, within: None })
     }
 
     /// The source's and target's transformations to WGS 84 a `Hub` route picks for a point: the
@@ -712,6 +784,28 @@ impl Route {
         self.apply_reporting(src, x, y, p, three_d, &|_, _| {})
     }
 
+    /// [`Route::apply`] for a leg PROJ chains with a geoid model.
+    pub fn apply_beside(&self, src: &Def, x: f64, y: f64, p: Point, beside: Beside) -> Option<Point> {
+        self.apply_picked(src, &At::new(src, x, y, p, false), p, beside, &|_, _| {}, &mut |_| {})
+    }
+
+    /// [`Route::apply_beside`], adding the operations run to `ran`.
+    pub fn apply_beside_listing(&self, src: &Def, x: f64, y: f64, p: Point, beside: Beside, ran: &mut Ran) -> Option<Point> {
+        self.apply_picked(src, &At::new(src, x, y, p, false), p, beside, &|_, _| {}, &mut |l| ran.push((l.op.clone(), l.reverse)))
+    }
+
+    /// The transformation [`Route::accuracy_at`] is of.
+    pub fn named_at(&self, src: &Def, x: f64, y: f64, p: Point) -> Option<Named> {
+        let c = self.candidates(src, matches!(self.kind, Kind::Chains { .. }))?;
+        let i = c.best(&At::new(src, x, y, p, false), &[]).or_else(|| c.first_without_grids())?;
+        let op = c.ops.get(i)?;
+        let name = match &self.kind {
+            Kind::List(list) => step_names(op, list.get(i)?.reverse).join(" + "),
+            _ => op.name.clone(),
+        };
+        Some(Named { name, area: op.bounds, unknown_area: op.unknown_area })
+    }
+
     /// Apply a route and report the operation that actually succeeded, including retries.
     pub fn apply_reporting(
         &self,
@@ -722,34 +816,56 @@ impl Route {
         three_d: bool,
         record: &impl Fn(Option<&Op>, bool),
     ) -> Option<Point> {
+        self.apply_picked(src, &At::new(src, x, y, p, false), p, Beside { three_d, model: false, within: None }, record, &mut |_| {})
+    }
+
+    fn apply_picked(
+        &self,
+        src: &Def,
+        at: &At,
+        p: Point,
+        beside: Beside,
+        record: &impl Fn(Option<&Op>, bool),
+        ran: &mut impl FnMut(&Leg),
+    ) -> Option<Point> {
+        let three_d = beside.three_d;
         let report = |result: Option<Point>, op: Option<&Op>, reverse: bool, outside: bool| {
             result.inspect(|_| {
                 note(op, reverse, OpKind::Datum);
                 record(op, outside)
             })
         };
-        let at = At::new(src, x, y, p, false);
         match &self.kind {
             Kind::Same => Some(p),
             Kind::List(_) | Kind::Chains { .. } => {
                 let run_chain = |c: &Chain| {
+                    if beside.model {
+                        return c.legs.iter().try_fold(p, |q, l| datum::run_op(&l.op, q, l.reverse, l.op.geocentric));
+                    }
                     let r = c.run(p, three_d)?;
                     Some(if three_d || !c.rank.keeps_height { r } else { Point { h: p.h, ..r } })
                 };
                 match self.pick_candidate(
                     src,
-                    &at,
+                    at,
+                    beside.within,
                     WithoutGridsFallback::First,
-                    |leg| datum::run_op(&leg.op, p, leg.reverse, three_d),
+                    |leg| datum::run_op(&leg.op, p, leg.reverse, three_d || (beside.model && leg.op.geocentric)),
                     |chain, _| run_chain(chain),
                 )? {
                     Picked::Ballpark => report(Some(p), None, false, false),
-                    Picked::List { leg, value, outside } => report(Some(value), Some(&leg.op), leg.reverse, outside),
-                    Picked::Chain { chain, value, outside } => report(Some(value), Some(&chain.rank), false, outside),
+                    Picked::List { leg, value, outside } => {
+                        ran(leg);
+                        report(Some(value), Some(&leg.op), leg.reverse, outside)
+                    }
+                    Picked::Chain { chain, value, outside } => {
+                        chain.legs.iter().for_each(ran);
+                        report(Some(value), Some(&chain.rank), false, outside)
+                    }
                     Picked::StoppedList(_) | Picked::StoppedChain(_) => None,
                 }
             }
-            Kind::Hub => match self.hub_pick(src, &at) {
+            Kind::Hub => match self.hub_pick(src, at) {
                 (Some(s), Some(d)) => {
                     // Heights go through both, as in PROJ's pipeline (see the chains).
                     let r = run_chain([(s, false), (d, true)].into_iter(), p, three_d)?;
@@ -789,6 +905,7 @@ impl Route {
         &'a self,
         src: &Def,
         at: &At,
+        within: Option<[f64; 4]>,
         fallback: WithoutGridsFallback,
         mut try_list: impl FnMut(&'a Leg) -> Option<T>,
         mut try_chain: impl FnMut(&'a Chain, bool) -> Option<T>,
@@ -796,7 +913,7 @@ impl Route {
         match &self.kind {
             Kind::List(list) if list.is_empty() => Some(Picked::Ballpark),
             Kind::List(list) => {
-                let c = self.candidates(src, false).expect("a list");
+                let c = Candidates { within, ..self.candidates(src, false).expect("a list") };
                 for i in c.tries(at) {
                     if let Some(value) = try_list(&list[i]) {
                         return Some(Picked::List { leg: &list[i], value, outside: !c.inside(at, i) });
@@ -815,7 +932,7 @@ impl Route {
             }
             Kind::Chains { chains, .. } if chains.is_empty() => Some(Picked::Ballpark),
             Kind::Chains { chains, ballpark } => {
-                let c = self.candidates(src, true).expect("chains");
+                let c = Candidates { within, ..self.candidates(src, true).expect("chains") };
                 // A single operation is used for every point, whatever its area, as PROJ does.
                 if chains.len() == 1 && ballpark.is_none() {
                     return try_chain(&chains[0], true).map(|value| Picked::Chain { chain: &chains[0], value, outside: !c.inside(at, 0) });
@@ -867,12 +984,18 @@ impl Route {
     /// picks with every grid present (asking again after each grid is added). Empty when the
     /// transformation the point goes through needs no grid.
     pub fn grid_operations_at<'a>(&'a self, src: &Def, x: f64, y: f64, p: Point) -> Vec<&'a Op> {
+        self.grid_operations_within(src, x, y, p, None)
+    }
+
+    /// [`Route::grid_operations_at`] for a leg chained with a geoid model ([`Beside::within`]).
+    pub fn grid_operations_within<'a>(&'a self, src: &Def, x: f64, y: f64, p: Point, within: Option<[f64; 4]>) -> Vec<&'a Op> {
         let at = At::new(src, x, y, p, false);
         match &self.kind {
             Kind::Same => Vec::new(),
             Kind::List(_) | Kind::Chains { .. } => Self::grid_ops_from_picked(self.pick_candidate(
                 src,
                 &at,
+                within,
                 WithoutGridsFallback::None,
                 |leg| {
                     let op = leg.op.as_ref();
@@ -939,6 +1062,8 @@ struct Candidates<'a> {
     boxes: &'a Boxes,
     /// Whether a ballpark holds every point, whatever its area.
     ballpark_holds: bool,
+    /// The area the operations' own are cut to when PROJ compares them ([`Beside::within`]).
+    within: Option<[f64; 4]>,
 }
 
 impl Candidates<'_> {
@@ -955,7 +1080,7 @@ impl Candidates<'_> {
     /// The operation PROJ picks for the point among those that hold it, but `excluded`: the most
     /// accurate, then the one of the smallest area.
     fn best(&self, at: &At, excluded: &[usize]) -> Option<usize> {
-        datum::pick_index(&self.ops, excluded, |_, i| self.holds(at, i))
+        datum::pick_index_within(&self.ops, excluded, self.within.as_ref(), |_, i| self.holds(at, i))
     }
 
     /// The first operation that needs no grid, which PROJ's `proj_trans` uses when none holds
@@ -1347,7 +1472,13 @@ fn ranked(reg: &epsg::Registry, found: Vec<Found>, ctx: &OperationContext) -> Ve
             None
         };
         let (a1, a2) = (o1.chain_accuracy, o2.chain_accuracy);
-        let accuracy = if a1 >= 0.0 && a2 >= 0.0 { a1 + a2 } else { -1.0 };
+        let accuracy = if a1 < 0.0 || a2 < 0.0 {
+            -1.0
+        } else if within_etrs89(reg, &f, a1.max(a2)) {
+            a1.max(a2)
+        } else {
+            a1 + a2
+        };
         let name = found_name(reg, &f);
         let rank = Op {
             bounds,
@@ -1379,6 +1510,27 @@ fn ranked(reg: &epsg::Registry, found: Vec<Found>, ctx: &OperationContext) -> Ve
         out.push((key, Chain { legs, rank }));
     }
     out
+}
+
+/// Whether a chain goes from a national realization of ETRS89 to another through ETRS89 or an ETRF,
+/// by a null transformation at least one way, both of the ensemble's accuracy (0.1 m) at most:
+/// PROJ 9.9 then counts the accuracy once (`getAccuracy` in oputils.cpp).
+fn within_etrs89(reg: &epsg::Registry, f: &Found, worst: f64) -> bool {
+    let ends = |(i, reverse): (usize, bool)| {
+        let r = &reg.ops[i];
+        if reverse { (r.target, r.source) } else { (r.source, r.target) }
+    };
+    let name = |code: u32| reg.geodetic.get(&code).map_or("", |g| g.name.as_str());
+    let ((from, middle), (_, to)) = (ends(f.legs[0]), ends(f.legs[1]));
+    let null = |(i, _): (usize, bool)| {
+        let r = &reg.ops[i];
+        !r.op.geocentric && r.op.is_null_shift()
+    };
+    worst <= 0.1
+        && (name(middle) == "ETRS89" || name(middle).starts_with("ETRF"))
+        && name(from).starts_with("ETRS89-")
+        && name(to).starts_with("ETRS89-")
+        && f.legs.iter().any(|&l| null(l))
 }
 
 /// PROJ's list from the chains it found, sorted: then its ballpark, unless a chain that needs no
@@ -2128,6 +2280,7 @@ mod tests {
             let picked = list_route.pick_candidate(
                 &src,
                 &at,
+                None,
                 WithoutGridsFallback::None,
                 |leg| {
                     tried.push(leg.op.name.as_str());
@@ -2163,6 +2316,7 @@ mod tests {
             let picked = chain_route.pick_candidate(
                 &src,
                 &at,
+                None,
                 WithoutGridsFallback::None,
                 |_| unreachable!("chain route"),
                 |chain, single| {
