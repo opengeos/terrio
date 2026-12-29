@@ -29,11 +29,8 @@ const OTHERWISE: &[(&str, &[u32])] = &[
     // NTF to RGF93 v1 by the NTv2 grid, not by the geocentric grid it is made from.
     ("fr_ign_RAF18.tif,fr_ign_ntf_r93.tif", &[5707, 7400, 7421, 7422]),
     ("fr_ign_RAC23.tif,fr_ign_ntf_r93.tif", &[5708]),
-    // Baltic 1957 height by the Czech geoid model near the border, not by the Slovak one.
-    ("cz_cuzk_CR-2005.tif", &[8360]),
     // Another NAD83 to NAD83(HARN) grid where the areas of several states' hold the point.
     ("us_noaa_g1999u05.tif,us_noaa_nadcon5_nad83_1986_nad83_harn_conus.tif", &[8714]),
-    ("us_noaa_g1999u05.tif,us_noaa_nvhpgn.tif", &[8758]),
     // BI height by OSGM15's grid of Great Britain, not its grid of Malin Head: 45 cm apart.
     ("uk_os_OSGM15_GB.tif", &[9922]),
 ];

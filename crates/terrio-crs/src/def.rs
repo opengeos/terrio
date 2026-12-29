@@ -2000,6 +2000,11 @@ impl Def {
         self.bound.as_deref().is_some_and(|b| b.target.is_some())
     }
 
+    /// Whether it is a CRS PROJ reads as bound to another (`BOUNDCRS`).
+    pub fn is_bound(&self) -> bool {
+        self.bound.is_some()
+    }
+
     /// For a CRS PROJ reads as bound to a hub CRS (a WKT 2 `BOUNDCRS`, a `+towgs84` or
     /// `+nadgrids` shift to WGS 84) and that has no geographic CRS of its own: the hub CRS, and the
     /// shift into it, under `all`'s grid-availability policy. The hub has no area of its own, as

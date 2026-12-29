@@ -987,7 +987,11 @@ through NAVD88 height's GEOID18. A geoid model without grid that EPSG registers 
 height (1), whose heights are Saba's ellipsoidal heights) is applied as one. Among geoid models on
 several geographic CRSs, the one used is, as in PROJ, that of the most accurate operation, the datum
 shifts to and from its CRS included: with every grid present, WGS 84 (3D) goes to NAVD88 height by
-GEOID99 through NAD83(HARN), and NAD83(2011) (3D) by GEOID18. When no geoid model
+GEOID99 through NAD83(HARN), and NAD83(2011) (3D) by GEOID18. The datum shift to the model's CRS and
+the one back both move the height when EPSG registers them between geocentric CRSs, as those between
+NAD83(2011) and WGS 84 (G2296), so that the metre each adds or takes cancels out; those between
+geographic 2D CRSs, and horizontal grids, keep it. Between two geoid models on different datums, the
+height goes through the geographic 3D CRSs of the source and the target, as in PROJ. When no geoid model
 applies, heights are kept, as PROJ's ballpark vertical transformation does. When the vertical
 CRS has no geoid model or transformation that can be used (their grids missing), PROJ chains that
 ballpark with each horizontal transformation, which makes every one of unknown accuracy, and uses
