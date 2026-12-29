@@ -20,7 +20,7 @@ To cite a specific version instead, open the
 
 ```bibtex
 @software{wu_terrio,
-  author    = {Wu, Qiusheng and Karasiak, Nicolas and Strebel, Dominik and {Morales Sanchez}, Guillermo and Brown, Andrew and {Robles Fernández}, Angel Luis and Katzenmeyer, William M. and {Rincón Albarracín}, José Gregorio and Fitzgerald, Mavrick},
+  author    = {Wu, Qiusheng and Karasiak, Nicolas and Strebel, Dominik and {Morales Sanchez}, Guillermo and Brown, Andrew and {Robles Fern{\'a}ndez}, Angel Luis and Katzenmeyer, William M. and {Rinc{\'o}n Albarrac{\'i}n}, Jos{\'e} Gregorio and Fitzgerald, Mavrick},
   title     = {{terrio: Pure-Rust geospatial raster, vector and point cloud data I/O}},
   year      = {2026},
   publisher = {Zenodo},
