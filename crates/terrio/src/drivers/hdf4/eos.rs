@@ -3,8 +3,9 @@
 use super::source::{Error, Result};
 use crate::drivers::hdfeos::{Dim, Grid, Node, Value, dims_of, parse_odl};
 
-/// The most fields read, and the most listed as merged. The HDF4 library opens files of up to 5,000
-/// datasets (`H4_MAX_NC_VARS`), and each can hold several merged fields.
+/// The most fields read from a file, and the most listed as merged. A bound chosen for the time it
+/// takes, not one of the format: each field is looked for among the merged ones and the datasets.
+/// MODIS files have tens of fields.
 const MAX_FIELDS: usize = 1 << 14;
 /// How many more bytes than the text has the names copied from it may take: each field keeps its
 /// grid's name, and one long name can be that of many.
