@@ -871,7 +871,7 @@ is currently available through the CLI; JSON serialization flags apply to CLI ou
 `dataset.stacItem("https://example.com/scene.tif", {datetime: "2024-06-01T10:30:00Z"})` returns the
 STAC 1.1 Item of an open raster at that location. Options: `id`, `datetime`,
 `startDatetime`, `endDatetime`, `collection`, `collectionUrl`, `properties`, `aSrs`, `withProj`, `withRaster`,
-`withEo`, `extensions`, `assetName`, `assetMediaType`, `assetRoles`, `stats`, `densifyGeom` and
+`withEo`, `extensions`, `assetName`, `assetHref`, `assetMediaType`, `assetRoles`, `stats`, `densifyGeom` and
 `geomPrecision`, as for [`terrio stac raster`](cli.md#stac-raster). A COG's media type is given only as
 that of a GeoTIFF: set `assetMediaType` for the `cloud-optimized` profile.
 `openPoints(bytes, name).stacItem(location, options)` returns the item of a point cloud, as

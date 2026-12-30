@@ -315,7 +315,7 @@ fn written_items_link_and_open_their_raster() {
     #[cfg(unix)]
     {
         let v: Value = serde_json::from_str(&ok(d, &["stac", "raster", "data/a.tif", WHEN[0], WHEN[1], "-o", "/dev/stdout"])).unwrap();
-        assert_eq!(v["type"], "Feature");
+        assert_eq!(v, item(d, &["data/a.tif", WHEN[0], WHEN[1]]));
     }
 }
 

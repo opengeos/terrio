@@ -240,18 +240,17 @@ fn create_item(input: &str, kind: StacItemOptions, a: ItemArgs, create: Create, 
         precision: a.geom_precision,
         ..kind
     };
-    let Some(output) = a.output else {
+    // Written to standard output, the item is in no folder that its links could be relative to.
+    let Some(output) = a.output.filter(|output| !super::writes_stdout(output)) else {
         let item = super::quiet(|| create(input, &options))?;
         println!("{}", serde_json::to_string_pretty(&item).map_err(|e| Error::InvalidData(e.to_string()))?);
         return Ok(());
     };
-    if !a.overwrite && !super::writes_stdout(&output) && std::path::Path::new(&output).exists() {
+    if !a.overwrite && std::path::Path::new(&output).exists() {
         let shown = terrio::vfs::shown_local_path(&output);
         return Err(Error::InvalidArgument(format!("'{shown}' already exists: give --overwrite to replace it")));
     }
-    super::quiet_write(&output, || write(input, &output, &options))?;
-    if !super::writes_stdout(&output) {
-        println!("wrote {output}");
-    }
+    super::quiet(|| write(input, &output, &options))?;
+    println!("wrote {output}");
     Ok(())
 }

@@ -513,7 +513,7 @@ elevations (and stray points), when it was flown, its intensities. Those of code
 `Classification`, have no meaning beyond their range: `--with-classification` counts each class.
 
 - `--datetime` takes a date-time, a date, or `START/END`; without an offset it is UTC. By default it
-  is the time of the first and last points, from the statistics (`--with-pointcloud`) or a COPC
+  is the time of the first and last points, from the statistics (`--with-pointcloud`, `--with-classification`) or a COPC
   header, when they are stored as adjusted standard GPS time (converted to UTC), else the header's
   creation date, which is that of the file and not always of the survey.
 - The geometry and `bbox` are those of the horizontal bounds. A compound CRS without a code is written

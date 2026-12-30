@@ -4826,6 +4826,8 @@ test("stacItem describes a raster at its location", () => {
   assert.throws(() => raster.stacItem("a.tif", {datetime: "2024-06-01", withPointcloud: true}), /not for rasters/);
   const season = raster.stacItem("a.tif", {datetime: "2024-02-01", startDatetime: "2024-01-01", endDatetime: "2024-03-01"}).properties;
   assert.deepEqual([season.datetime, season.start_datetime, season.end_datetime], ["2024-02-01T00:00:00Z", "2024-01-01T00:00:00Z", "2024-03-01T00:00:00Z"]);
+  const linked = raster.stacItem("https://example.com/a.tif?sig=x", {datetime: "2024-06-01", assetHref: "../a.tif"});
+  assert.deepEqual([linked.id, linked.assets.data.href], ["a", "../a.tif"]);
   assert.throws(() => raster.stacItem("a.tif", {}), /give a datetime/);
   assert.throws(() => raster.stacItem("a.tif", {unknown: true}), /unknown field/);
   raster.free();
