@@ -1111,9 +1111,9 @@ dependencies = [
 
 [[package]]
 name = "hdf5-core"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8677f7e6cdd34853d824de6d4394395aff5f4d00e388e75b7366e08fefe91236"
+checksum = "3c3084a94cf1be26110bc0355755ea0299db915cc230743c28ebe77c684d3fec"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1139,12 +1139,12 @@ dependencies = [
 
 [[package]]
 name = "hdf5-reader"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34ef20fa8f104da38fbc79438b31d18c790e5f65d7200021987f974d69e7462"
+checksum = "f147d89399f49b290927d496a53a256abf472f31b4b8415cec8268aa6f23f0bd"
 dependencies = [
  "flate2",
- "hdf5-core 0.13.0",
+ "hdf5-core 0.13.1",
  "libc",
  "lru 0.19.0",
  "lz4_flex 0.14.2",
@@ -1712,7 +1712,7 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "511aa141b4ac02fc0c40ffe3282f296eaba60a73696f9b66abbe1f26bddc8e0d"
 dependencies = [
- "hdf5-reader 0.13.0",
+ "hdf5-reader 0.13.1",
  "memmap2",
  "ndarray",
  "netcdf-core",
@@ -2689,7 +2689,7 @@ dependencies = [
  "geo",
  "gungraun",
  "half",
- "hdf5-reader 0.13.0",
+ "hdf5-reader 0.13.1",
  "hmac",
  "image-webp",
  "jpeg-decoder",
