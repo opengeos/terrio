@@ -1900,12 +1900,20 @@ impl TrMosaicPlan {
             if !compress.trim().is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty() {
                 return Err(savvy::Error::new("creation options do not apply to a VRT output"));
             }
+            let mut verified = Vec::with_capacity(self.inputs.len());
             for inp in &self.inputs {
                 match inp {
-                    MosaicInput::Path(src_path) | MosaicInput::Rast { source_path: Some(src_path), .. } => {
+                    MosaicInput::Path(src_path) => {
                         if src_path == dst || terrio::ops::overwrites(dst, std::slice::from_ref(src_path)) {
                             return Err(savvy::Error::new("a virtual mosaic cannot overwrite one of its sources"));
                         }
+                        verified.push((src_path.as_str(), None));
+                    }
+                    MosaicInput::Rast { lazy, source_path: Some(src_path), .. } => {
+                        if src_path == dst || terrio::ops::overwrites(dst, std::slice::from_ref(src_path)) {
+                            return Err(savvy::Error::new("a virtual mosaic cannot overwrite one of its sources"));
+                        }
+                        verified.push((src_path.as_str(), Some(lazy.as_ref())));
                     }
                     MosaicInput::Rast { source_path: None, .. } => {
                         return Err(savvy::Error::new(
@@ -1914,18 +1922,13 @@ impl TrMosaicPlan {
                     }
                 }
             }
-            let mut headers = Vec::with_capacity(self.inputs.len());
-            for inp in &self.inputs {
-                match inp {
-                    MosaicInput::Path(src_path) => {
-                        let ds = terrio::open_raster_lazy_or_whole(src_path).map_err(to_err)?.into_lazy().header();
-                        headers.push((src_path.clone(), ds));
-                    }
-                    MosaicInput::Rast { lazy, source_path: Some(src_path), .. } => {
-                        headers.push((src_path.clone(), lazy.header()));
-                    }
-                    MosaicInput::Rast { source_path: None, .. } => unreachable!(),
-                }
+            let mut headers = Vec::with_capacity(verified.len());
+            for (src_path, lazy_opt) in verified {
+                let ds = match lazy_opt {
+                    Some(lazy) => lazy.header(),
+                    None => terrio::open_raster_lazy_or_whole(src_path).map_err(to_err)?.into_lazy().header(),
+                };
+                headers.push((src_path.to_string(), ds));
             }
             check_ext_against_first(&headers[0].1.crs())?;
             if let Some(target_srs) = &o.dst_srs
@@ -1934,7 +1937,8 @@ impl TrMosaicPlan {
                 for (src_path, ds) in &headers {
                     if !ds.crs().is_unknown() && !ds.crs().same_as(target_srs) {
                         return Err(savvy::Error::new(format!(
-                            "'{src_path}' is in another CRS ({}, not {target_srs}): reproject it, or write a raster instead of a VRT",
+                            "'{}' is in another CRS ({}, not {target_srs}): reproject it, or write a raster instead of a VRT",
+                            terrio::vsi::redact_diagnostic_location(src_path),
                             ds.crs()
                         )));
                     }
@@ -1942,11 +1946,7 @@ impl TrMosaicPlan {
             }
             let sources: Vec<MosaicSource> = headers.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
             let dir = std::path::Path::new(dst).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-            let mut vrt = build_vrt(&sources, &o, Some(dir)).map_err(to_err)?;
-            if vrt.srs.is_none() && o.dst_srs.as_ref().is_some_and(|s| !s.is_unknown()) {
-                vrt.srs = o.dst_srs.clone();
-            }
-            vrt.write(dst).map_err(to_err)?;
+            build_vrt(&sources, &o, Some(dir)).map_err(to_err)?.write(dst).map_err(to_err)?;
             return TrRast::open_path(dst, true);
         }
 

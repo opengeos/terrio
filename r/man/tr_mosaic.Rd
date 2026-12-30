@@ -28,8 +28,8 @@ tr_mosaic(
 }
 \arguments{
 \item{x}{A non-empty \code{list} of \code{terrio_rast} objects (or objects accepted by
-\code{\link[=tr_raster]{tr_raster()}}) and/or raster paths/URLs, or a character vector of raster
-paths/URLs.}
+\code{\link[=tr_raster]{tr_raster()}}) and/or raster paths/URLs, a character vector of raster
+paths/URLs, or a single \code{terrio_rast}.}
 
 \item{dst}{Optional output path. When given, the mosaic is written there and
 returned opened lazily (including \code{.vrt} virtual mosaics).}
@@ -85,8 +85,8 @@ from \code{dst}.
 \description{
 Mosaics two or more (or one) rasters into a single \code{terrio_rast}
 (\verb{terrio::ops::mosaic}, matching \verb{terrio mosaic}, \code{gdalbuildvrt}, and
-\code{gdal_merge.py} / Python's \code{terrio.mosaic()}). When sources have different
-CRSs, they are reprojected into \code{dst_crs} (or the first source's CRS).
+Python's \code{terrio.mosaic()}). When sources have different CRSs, they are
+reprojected into \code{dst_crs} (or the first source's CRS).
 }
 \details{
 When \code{dst} ends with \code{".vrt"} (or \code{format = "VRT"}), \code{tr_mosaic()} reads
@@ -94,7 +94,8 @@ only source headers, writes a local virtual mosaic VRT referencing the
 sources (which must be file paths/URLs or path-backed \code{terrio_rast}s in the
 same CRS), and returns it opened lazily. When \code{dst} is a lossless GeoTIFF or
 COG and all sources are path-backed, pixels are streamed in row strips
-without loading whole rasters into memory.
+rather than loaded whole; sources reprojected into \code{dst_crs} (mixed CRSs),
+and any source that \code{dst} overwrites, are read whole.
 }
 \examples{
 r1 <- tr_raster(matrix(1, 2, 2),

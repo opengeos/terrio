@@ -55,12 +55,45 @@ test_that("tr_mosaic() supports VRT output, strip-streamed GeoTIFF/COG, and over
   expect_identical(tr_crs(mv_same_crs)$epsg, 32610L)
   expect_error(tr_mosaic(c(t1, t2), dst = t1, format = "VRT", overwrite = TRUE), "overwrite")
 
-  # Strip-streamed GeoTIFF + overwrite guard
-  mt <- tr_mosaic(list(tr_raster(t1), tr_raster(t2)), dst = out_tif, compress = "DEFLATE")
+  # VRT separate + nodata + streamed GeoTIFF with creation options + overwrite guard
+  vrt_sep <- tempfile(fileext = ".vrt")
+  on.exit(unlink(vrt_sep), add = TRUE)
+  mv_sep <- tr_mosaic(c(t1, t2), dst = vrt_sep, separate = TRUE, nodata = 2)
+  expect_identical(dim(mv_sep), c(2L, 4L, 2L))
+  expect_true(is.na(as.array(mv_sep)[1L, 2L, 1L]))
+
+  mt <- tr_mosaic(list(tr_raster(t1), tr_raster(t2)), dst = out_tif, compress = "DEFLATE", options = c(PREDICTOR = "2"))
   expect_identical(tr_read(mt), tr_read(mv))
   expect_error(tr_mosaic(c(t1, t2), dst = out_tif), "already exists")
   mt2 <- tr_mosaic(c(t1, t2), dst = out_tif, overwrite = TRUE)
   expect_identical(tr_read(mt2), tr_read(mv))
+})
+
+test_that("tr_mosaic() preserves dst_crs on unknown-CRS sources and retains band names", {
+  u1 <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2))
+  names(u1) <- "height"
+  m_u <- tr_mosaic(u1, dst_crs = "EPSG:32610")
+  expect_identical(tr_crs(m_u)$epsg, 32610L)
+  expect_identical(names(m_u), "height")
+
+  t_u1 <- tempfile(fileext = ".tif")
+  t_u2 <- tempfile(fileext = ".tif")
+  t_stream <- tempfile(fileext = ".tif")
+  t_vrt <- tempfile(fileext = ".vrt")
+  on.exit(unlink(c(t_u1, t_u2, t_stream, t_vrt)), add = TRUE)
+
+  b1 <- tr_raster(array(1:8, dim = c(2, 2, 2)), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), names = c("elev", "slope"))
+  b2 <- tr_raster(array(11:18, dim = c(2, 2, 2)), ext = c(xmin = 2, ymin = 0, xmax = 4, ymax = 2), names = c("elev2", "aspect"))
+  tr_write(b1, t_u1)
+  tr_write(b2, t_u2)
+
+  m_disk <- tr_mosaic(c(t_u1, t_u2), dst = t_stream, separate = TRUE, bands = 2L, dst_crs = "EPSG:32610")
+  expect_identical(tr_crs(m_disk)$epsg, 32610L)
+  expect_identical(names(m_disk), c("slope", "aspect"))
+
+  m_vrt <- tr_mosaic(c(t_u1, t_u2), dst = t_vrt, separate = TRUE, bands = 2L, dst_crs = "EPSG:32610")
+  expect_identical(tr_crs(m_vrt)$epsg, 32610L)
+  expect_identical(names(m_vrt), c("slope", "aspect"))
 })
 
 test_that("tr_mosaic() supports resolution, res, ext, tap, separate, bands, and cross-CRS", {

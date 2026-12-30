@@ -636,8 +636,8 @@ tr_warp <- function(
 #'
 #' Mosaics two or more (or one) rasters into a single `terrio_rast`
 #' (`terrio::ops::mosaic`, matching `terrio mosaic`, `gdalbuildvrt`, and
-#' `gdal_merge.py` / Python's `terrio.mosaic()`). When sources have different
-#' CRSs, they are reprojected into `dst_crs` (or the first source's CRS).
+#' Python's `terrio.mosaic()`). When sources have different CRSs, they are
+#' reprojected into `dst_crs` (or the first source's CRS).
 #'
 #' @details
 #' When `dst` ends with `".vrt"` (or `format = "VRT"`), `tr_mosaic()` reads
@@ -645,11 +645,12 @@ tr_warp <- function(
 #' sources (which must be file paths/URLs or path-backed `terrio_rast`s in the
 #' same CRS), and returns it opened lazily. When `dst` is a lossless GeoTIFF or
 #' COG and all sources are path-backed, pixels are streamed in row strips
-#' without loading whole rasters into memory.
+#' rather than loaded whole; sources reprojected into `dst_crs` (mixed CRSs),
+#' and any source that `dst` overwrites, are read whole.
 #'
 #' @param x A non-empty `list` of `terrio_rast` objects (or objects accepted by
-#'   [tr_raster()]) and/or raster paths/URLs, or a character vector of raster
-#'   paths/URLs.
+#'   [tr_raster()]) and/or raster paths/URLs, a character vector of raster
+#'   paths/URLs, or a single `terrio_rast`.
 #' @param dst Optional output path. When given, the mosaic is written there and
 #'   returned opened lazily (including `.vrt` virtual mosaics).
 #' @param resolution Resolution rule when `res` is `NULL`: `"average"`
