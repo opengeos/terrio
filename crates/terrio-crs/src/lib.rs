@@ -3685,6 +3685,13 @@ impl Transformer {
         }
     }
 
+    /// Whether the horizontal transformation can choose operations or grid samples by position.
+    /// Such transformations can change between the nodes of a warp's sparse lattice.
+    #[doc(hidden)]
+    pub fn position_dependent_datum_operation(&self) -> bool {
+        self.motion.is_some() || self.route.position_dependent()
+    }
+
     /// Suppresses all pending warnings on a one-shot transformer that is about to be dropped
     /// after returning an error, so `Drop` does not emit warnings alongside the error.
     pub fn suppress_warnings_on_drop(&self) {

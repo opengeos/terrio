@@ -1436,8 +1436,8 @@ warp's working memory (64 MiB) bounds: a coarse output, such as `--ts 1 1`, is a
 to split, whose window, often the whole source, is read and summed a strip of rows at a time,
 with the same output. A strip holds as many rows as the working memory does, at least one, and
 the next strip is read while one is summed, so two are held at once. A `sum` with several
-sources or a cutline holds every source (or the overview read) whole. Either way, the shares of
-each output pixel's footprint are computed a few rows at a time. When the source pixels a `sum`
+sources holds one of them (or its overview read) at a time: the window that the output takes from
+it. Either way, the shares of each output pixel's footprint are computed a few rows at a time. When the source pixels a `sum`
 would hold at once (4 bytes per pixel for one Float32 band) exceed 4 GiB, the `sum` is refused
 before its source is read; set `TERRIO_WARP_SUM_MAX_BYTES` to a positive integer byte count to
 change the budget, or sum a level with `--overview n`. Invalid settings are argument errors.
@@ -1511,6 +1511,11 @@ change them. It does not promise pixel-identical results with GDAL's default war
 The shared warper also uses this default for reprojection inside tiles, retile,
 mosaic, catalogs and update operations. Those paths use `TERRIO_WARP_GRID=GDAL`
 to select the historical sampling policy.
+
+Mosaic sources whose inverse datum transformation can use grids or switch operations by location
+are planned over the full output in chunks so a sparse lattice cannot miss a local change. Lazy
+sources in these mosaics still read the source windows needed by the output. Area-based reads can
+round slightly differently when a window changes where accumulation starts.
 
 Stable sampling spends additional CPU on local source-support planning. It recomputes
 bounded row scratch rather than retaining a scale matrix for a whole working chunk.

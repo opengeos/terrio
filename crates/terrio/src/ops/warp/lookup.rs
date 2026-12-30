@@ -206,6 +206,7 @@ impl NearestWarpPlan {
             poles: std::sync::OnceLock::new(),
             sum_scale: 1.0,
             seq_accum: false,
+            shared_window: None,
             whole_window_valid: std::sync::OnceLock::new(),
             area_tolerance: std::sync::OnceLock::new(),
         };
