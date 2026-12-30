@@ -96,6 +96,29 @@ def test_no_geometries_make_an_empty_layer():
     assert len(terrio.Layer.from_arrays(np.empty((0, 2)), [0])) == 0
 
 
+def test_masked_payloads_are_ignored_before_validation():
+    """Treat masked unsigned and object payloads as null while validating visible values."""
+    unsigned = np.array([7, 2**64 - 1], dtype="u8")
+    objects = np.array(["kept", 23], dtype=object)
+    fields = {
+        "unsigned": np.ma.array(unsigned, mask=[False, True]),
+        "text": np.ma.array(objects, mask=[False, True]),
+        "missing": np.ma.array(unsigned, mask=True),
+    }
+    layer = terrio.Layer.from_arrays(TRIANGLES, fields=fields)
+    assert layer.fields == {"unsigned": "Integer", "text": "Text", "missing": "Integer"}
+    assert layer.columns() == {
+        "unsigned": [7, None],
+        "text": ["kept", None],
+        "missing": [None, None],
+    }
+    for payload, message in [(unsigned, "exceeds int64"), (objects, "mixes types")]:
+        with pytest.raises(terrio.InvalidArgumentError, match=message):
+            terrio.Layer.from_arrays(
+                TRIANGLES, fields={"bad": np.ma.array(payload, mask=[True, False])}
+            )
+
+
 @pytest.mark.parametrize(
     ("args", "options", "message"),
     [

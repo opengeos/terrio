@@ -285,9 +285,6 @@ class _ArrowArrayExportable(Protocol):
     ) -> tuple[object, object]: ...
 
 _ArrowData: TypeAlias = _ArrowStreamExportable | _ArrowArrayExportable
-_ArrayGeometryType: TypeAlias = Literal[
-    "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon"
-]
 _GeometryEncoding: TypeAlias = Literal["wkb", "geoarrow"]
 _CoordinateLayout: TypeAlias = Literal["separated", "interleaved"]
 
@@ -722,7 +719,7 @@ class Layer:
         offsets: ArrayLike | tuple[ArrayLike, ...] | None = None,
         fields: dict[str, Any] | None = None,
         *,
-        geometry_type: _ArrayGeometryType = "Polygon",
+        geometry_type: str = "Polygon",
         name: str = "layer",
         crs: str | None = None,
     ) -> Layer: ...

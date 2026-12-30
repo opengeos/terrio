@@ -54,33 +54,47 @@ fn levels(offsets: Option<&Bound<'_, PyAny>>, corners: Option<(usize, usize)>) -
 
 /// A field of `n` values and its type.
 fn field(name: &str, values: &Bound<'_, PyAny>, n: usize) -> PyResult<(FieldType, Vec<FieldValue>)> {
-    let ma = values.py().import("numpy")?.getattr("ma")?;
+    let np = values.py().import("numpy")?;
+    let ma = np.getattr("ma")?;
     let masked = ma.call_method1("is_masked", (values,))?.extract::<bool>()?;
-    let mask: Option<Vec<bool>> = masked.then(|| flat(&ma.call_method1("getmaskarray", (values,))?, "bool")).transpose()?;
     let data = if masked { ma.call_method1("getdata", (values,))? } else { values.clone() };
     let array = array(&data, &format!("the values of field '{name}'"), "biufUTO")?;
     if array.shape() != [n] {
         return Err(invalid(format!("field '{name}' has shape {:?}: give one value for each of the {n} geometries", array.shape())));
     }
-    let (field_type, mut values) = match array.dtype().kind() {
-        b'b' => (FieldType::Boolean, flat::<bool>(&array, "bool")?.into_iter().map(FieldValue::Boolean).collect()),
+    // Convert only visible values. A masked entry need not contain a valid value for the field.
+    let visible = masked
+        .then(|| {
+            let mask = ma.call_method1("getmaskarray", (values,))?;
+            np.call_method1("logical_not", (mask,))
+        })
+        .transpose()?;
+    let selected = visible.as_ref().map(|visible| array.get_item(visible)).transpose()?;
+    let payload = selected.as_ref().unwrap_or(array.as_any());
+    let (field_type, values) = match array.dtype().kind() {
+        b'b' => (FieldType::Boolean, flat::<bool>(payload, "bool")?.into_iter().map(FieldValue::Boolean).collect()),
         b'u' => {
             let whole =
                 |v: u64| i64::try_from(v).map(FieldValue::Integer).map_err(|_| invalid(format!("field '{name}': {v} exceeds int64")));
-            (FieldType::Integer, flat::<u64>(&array, "uint64")?.into_iter().map(whole).collect::<PyResult<Vec<_>>>()?)
+            (FieldType::Integer, flat::<u64>(payload, "uint64")?.into_iter().map(whole).collect::<PyResult<Vec<_>>>()?)
         }
-        b'i' => (FieldType::Integer, flat::<i64>(&array, "int64")?.into_iter().map(FieldValue::Integer).collect()),
-        b'f' => (FieldType::Float, flat::<f64>(&array, "float64")?.into_iter().map(FieldValue::Float).collect()),
+        b'i' => (FieldType::Integer, flat::<i64>(payload, "int64")?.into_iter().map(FieldValue::Integer).collect()),
+        b'f' => (FieldType::Float, flat::<f64>(payload, "float64")?.into_iter().map(FieldValue::Float).collect()),
         _ => {
-            let texts = array.call_method0("tolist")?.extract::<Vec<Option<String>>>();
+            let texts = payload.call_method0("tolist")?.extract::<Vec<Option<String>>>();
             let texts = texts.map_err(|_| {
                 invalid(format!("field '{name}' mixes types: give numbers as an array of them, a masked array when some are missing, and text as str or None"))
             })?;
             (FieldType::Text, texts.into_iter().map(|t| t.map_or(FieldValue::Null, FieldValue::Text)).collect::<Vec<_>>())
         }
     };
-    for (value, _) in values.iter_mut().zip(mask.iter().flatten()).filter(|(_, masked)| **masked) {
-        *value = FieldValue::Null;
+    let Some(visible) = visible else {
+        return Ok((field_type, values));
+    };
+    let mut selected_values = values.into_iter();
+    let mut values = Vec::with_capacity(n);
+    for present in flat::<bool>(&visible, "bool")? {
+        values.push(if present { selected_values.next().expect("each visible row has a selected value") } else { FieldValue::Null });
     }
     Ok((field_type, values))
 }
