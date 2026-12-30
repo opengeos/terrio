@@ -47,7 +47,7 @@ when the result is large; batch jobs over many files belong to the CLI.
       `as.data.frame`), lossless `bit64::integer64` attributes, and safe dead-pointer handling across `readRDS()`.
 - [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
       `tr_to_crs`, `tr_warp`, `tr_clip` (including `snap = c("out", "in", "near")`), `tr_sample`,
-      `tr_contour`, `tr_rasterize`, `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
+      `tr_contour`, `tr_rasterize`, `tr_polygonize`, `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
 - [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,
       `tr_slice`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with `tr_to_zarr_store`
       writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`, `gs://`, `az://`)
