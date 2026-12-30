@@ -245,7 +245,7 @@ fn create_item(input: &str, kind: StacItemOptions, a: ItemArgs, create: Create, 
         println!("{}", serde_json::to_string_pretty(&item).map_err(|e| Error::InvalidData(e.to_string()))?);
         return Ok(());
     };
-    if !a.overwrite && std::path::Path::new(&output).exists() {
+    if !a.overwrite && !super::writes_stdout(&output) && std::path::Path::new(&output).exists() {
         let shown = terrio::vfs::shown_local_path(&output);
         return Err(Error::InvalidArgument(format!("'{shown}' already exists: give --overwrite to replace it")));
     }

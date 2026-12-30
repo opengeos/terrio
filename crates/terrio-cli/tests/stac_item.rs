@@ -314,8 +314,7 @@ fn written_items_link_and_open_their_raster() {
     assert_eq!(std::fs::read(d.join("data/a.tif")).unwrap(), before);
     #[cfg(unix)]
     {
-        let v: Value =
-            serde_json::from_str(&ok(d, &["stac", "raster", "data/a.tif", WHEN[0], WHEN[1], "-o", "/dev/stdout", "--overwrite"])).unwrap();
+        let v: Value = serde_json::from_str(&ok(d, &["stac", "raster", "data/a.tif", WHEN[0], WHEN[1], "-o", "/dev/stdout"])).unwrap();
         assert_eq!(v["type"], "Feature");
     }
 }
