@@ -1298,7 +1298,6 @@ fn warp_lazy_cutline_with_mask_and_multi_chunk_matches_warp() {
     crate::write_raster_dataset(&src, path.to_str().unwrap(), &write_opts).unwrap();
 
     let cutline = Cutline { polygons: vec![vec![vec![(12.0, 12.0), (52.0, 12.0), (32.0, 52.0), (12.0, 12.0)]]], srs: None };
-    let bool_mask: Vec<bool> = mask.iter().map(|&v| v != 0).collect();
 
     for all_touched in [false, true] {
         let o = WarpOptions {
@@ -1310,7 +1309,10 @@ fn warp_lazy_cutline_with_mask_and_multi_chunk_matches_warp() {
             ..Default::default()
         };
         let p = Plan::new(&[&src], &o).unwrap();
-        let expected = warp_data_masked(&p, &[&src], &o, None, p.out_type, &[Some(bool_mask.clone())], None).unwrap();
+        // The source and its mask, read in one window.
+        let mut whole = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        let pixels = Pixels::Readers(&mut [&mut whole], vec![None]);
+        let expected = warp_data_masked(&p, pixels, &o, None, p.out_type, None).unwrap();
         let mut lazy = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
         assert!(lazy.has_mask());
         let actual = warp_lazy(&mut lazy, &o).unwrap();

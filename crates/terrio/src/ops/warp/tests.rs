@@ -1354,7 +1354,7 @@ fn a_whole_turn_pixel_keeps_its_kernel_span_with_endpoint_sampling() {
             // At least five perimeter samples are required before a window is planned.
             let (sx, sy, sw, sh, _, raw_w, raw_h) = ctx.source_window(0, 0, 1, 2).unwrap();
             assert!((raw_w - width as f64).abs() < 1e-9, "source {west} + {width}, all {all}: {raw_w}");
-            let scales = ctx.scales(&Chunk { dx: 0, dy: 0, dw: 1, dh: 2, sx, sy, sw, sh, raw_w, raw_h });
+            let scales = ctx.scales(&Chunk { dx: 0, dy: 0, dw: 1, dh: 2, sx, sy, sw, sh, raw_w, raw_h, frame: None });
             assert!((scales.0 - 1. / width as f64).abs() < 1e-14, "source {west} + {width}, all {all}: {scales:?}");
         }
     }
@@ -3790,7 +3790,7 @@ fn sum_chunk_planning_counts_read_buffers_before_allocating_footprints() {
         let options = WarpOptions { resampling: Resampling::Sum, output_type: Some(dtype), ..Default::default() };
         let plan = Plan::new(&[&header], &options).unwrap();
         let transform = plan.transformer(0).unwrap();
-        let (context, chunks, _) = plan.context(0, &transform, &options, Some(source_bytes));
+        let (context, chunks, _) = plan.context(0, &transform, &options, Some(source_bytes), &mut Vec::new());
         assert!(chunks.len() > 1, "{dtype:?}, {source_bytes} source bytes: output was not split");
         for chunk in chunks {
             assert!(context.sum_strip_rows(&chunk) == chunk.sh || (chunk.dw <= 2 && chunk.dh <= 2));
@@ -4946,7 +4946,7 @@ fn nodata_case(value: f64, r: Resampling) -> (RasterDataset, WarpOptions, Vec<Ch
     };
     let p = Plan::new(&[&ds], &o).unwrap();
     let t = p.transformer(0).unwrap();
-    let (_, chunks, _) = p.context(0, &t, &o, None);
+    let (_, chunks, _) = p.context(0, &t, &o, None, &mut Vec::new());
     assert!(chunks.len() > 1, "{} chunks", chunks.len());
     (ds, o, chunks)
 }
@@ -5074,7 +5074,7 @@ fn average_in_place_equals_area_value_over_the_collected_pairs() {
     let bands = [data.as_slice()];
     let masks = [Some(valid)];
     let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (0, 0) };
-    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 1, sy: 0, sw: 6, sh: 6, raw_w: 6.0, raw_h: 6.0 };
+    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 1, sy: 0, sw: 6, sh: 6, raw_w: 6.0, raw_h: 6.0, frame: None };
     let k = Kernel::new(&src, win, 0.3, 0.3, Resampling::Average);
     // Fractional edge weights as `warp_area_row` gives them, a zero-weight last column and row
     // (a pixel corner on a source edge), and a column of zero weight inside.
@@ -5111,7 +5111,7 @@ fn general_kernel_weights_wide_and_narrow_footprints_alike() {
     let bands = [data.as_slice()];
     let masks = [Some(valid.clone())];
     let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (0, 0) };
-    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: 200.0, raw_h: 9.0 };
+    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: 200.0, raw_h: 9.0, frame: None };
     let (sx, sy, yscale): (f64, f64, f64) = (100.3, 4.7, 0.5);
     let per_tap = |xscale: f64| {
         let w = |d: f64, s: f64| Resampling::Bilinear.weight(d * s);
@@ -5159,7 +5159,8 @@ fn bilinear_downsampling_ignores_zero_weight_leading_row_and_column() {
     let bands = [data.as_slice()];
     let masks = [None];
     let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (0, 0) };
-    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: width as f64, raw_h: height as f64 };
+    let win =
+        Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: width as f64, raw_h: height as f64, frame: None };
     for scale in [0.5, 0.6, 0.64] {
         let k = Kernel::new(&src, win, scale, scale, Resampling::Bilinear);
         assert_eq!(k.init, (1 - k.reach.0, 1 - k.reach.1));
@@ -5776,7 +5777,7 @@ fn chunk_scales_do_not_depend_on_where_the_chunk_is() {
         ((195, 0, 195, 331), (0.713707, 0.361624)),
         ((4687, 993, 195, 331), (0.713707, 0.361624)),
     ] {
-        let (x, y) = ctx.scales(&Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: 4800, sh: 4800, raw_w: 4800.0, raw_h: 4800.0 });
+        let (x, y) = ctx.scales(&Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: 4800, sh: 4800, raw_w: 4800.0, raw_h: 4800.0, frame: None });
         let close = (x - expected.0).abs() < 1e-6 && (y - expected.1).abs() < 1e-6;
         assert!(close, "{:?}: {x}, {y}, not {expected:?}", (dx, dy, dw, dh));
     }
@@ -6294,7 +6295,7 @@ fn unmasked_bilinear_matches_the_per_band_kernel_everywhere() {
     let bands = [data.as_slice()];
     let masks = [None];
     let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (3, 2) };
-    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 4, sy: 3, sw: 6, sh: 5, raw_w: 6.0, raw_h: 5.0 };
+    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 4, sy: 3, sw: 6, sh: 5, raw_w: 6.0, raw_h: 5.0, frame: None };
     let k = Kernel::new(&src, win, 1.0, 1.0, Resampling::Bilinear);
     let sink = Storage {
         work_type: DataType::F64,
@@ -6333,7 +6334,7 @@ fn unmasked_kernels_preserve_cancellation_and_avoid_f64_overflow() {
     let bands = [i64_data.as_slice()];
     let masks = [None];
     let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width: 2, origin: (0, 0) };
-    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 2, sh: 2, raw_w: 2.0, raw_h: 2.0 };
+    let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 2, sh: 2, raw_w: 2.0, raw_h: 2.0, frame: None };
     let k = Kernel::new(&src, win, 1.0, 1.0, Resampling::Bilinear);
     let sink = Storage {
         work_type: DataType::I64,
@@ -6360,7 +6361,7 @@ fn unmasked_kernels_preserve_cancellation_and_avoid_f64_overflow() {
     f64_data[3..9].copy_from_slice(&row);
     let fbands = [f64_data.as_slice()];
     let fsrc = SrcData { bands: &fbands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width: 12, origin: (0, 0) };
-    let fwin = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 12, sh: 4, raw_w: 12.0, raw_h: 4.0 };
+    let fwin = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 12, sh: 4, raw_w: 12.0, raw_h: 4.0, frame: None };
     let fk = Kernel::new(&fsrc, fwin, 1.0 / 3.0, 1.0, Resampling::Bilinear);
     let fsink = Storage {
         work_type: DataType::F64,

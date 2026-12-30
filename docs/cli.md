@@ -1436,7 +1436,8 @@ warp's working memory (64 MiB) bounds: a coarse output, such as `--ts 1 1`, is a
 to split, whose window, often the whole source, is read and summed a strip of rows at a time,
 with the same output. A strip holds as many rows as the working memory does, at least one, and
 the next strip is read while one is summed, so two are held at once. A `sum` with several
-sources or a cutline holds every source (or the overview read) whole. Either way, the shares of
+sources holds one of them (or its overview read) at a time: the window that the output takes from
+it. Either way, the shares of
 each output pixel's footprint are computed a few rows at a time. When the source pixels a `sum`
 would hold at once (4 bytes per pixel for one Float32 band) exceed 4 GiB, the `sum` is refused
 before its source is read; set `TERRIO_WARP_SUM_MAX_BYTES` to a positive integer byte count to

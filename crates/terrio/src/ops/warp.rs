@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod lookup;
+mod reach;
 pub mod window;
 
 pub use lookup::{NearestWarpOptions, NearestWarpPlan};
@@ -864,25 +865,30 @@ impl GenImgProj {
         Ok(())
     }
 
+    #[inline]
     fn reproject(&self, dst_to_src: bool, x: f64, y: f64) -> Option<(f64, f64)> {
         let r = match self.ct.as_deref() {
             None => Some((x, y)),
             Some((fwd, inv)) => {
                 let transform = if dst_to_src { inv } else { fwd };
-                if let Some(error) = &self.policy_error {
-                    match transform.transform_domain(x, y) {
-                        Ok(point) => point,
-                        Err(err) => {
-                            error.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(err);
-                            None
-                        }
-                    }
-                } else {
-                    transform.transform(x, y).ok()
+                match &self.policy_error {
+                    None => transform.transform(x, y).ok(),
+                    Some(error) => Self::reproject_recording(transform, error, x, y),
                 }
             }
         };
         r.filter(|(a, b)| a.is_finite() && b.is_finite())
+    }
+
+    /// A point transformed under strict options, its refusal recorded in `error`. Apart from
+    /// [`GenImgProj::reproject`], which every point goes through, so that it stays inlined.
+    #[cold]
+    #[inline(never)]
+    fn reproject_recording(transform: &Transformer, error: &Mutex<Option<Error>>, x: f64, y: f64) -> Option<(f64, f64)> {
+        transform.transform_domain(x, y).unwrap_or_else(|err| {
+            error.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(err);
+            None
+        })
     }
 
     fn point(&self, dst_to_src: bool, x: f64, y: f64) -> Option<(f64, f64)> {
@@ -2238,13 +2244,15 @@ impl<'a> Plan<'a> {
     }
 
     /// The warp of source `k`, through `t` ([`Plan::transformer`]), and the chunks of the output
-    /// it is warped in, in order.
+    /// it is warped in, in order. `lattices` holds those found for other sources (see
+    /// [`Plan::reach`]).
     fn context<'t>(
         &self,
         k: usize,
         t: &'t GenImgProj,
         o: &WarpOptions,
         source_bytes: Option<usize>,
+        lattices: &mut Vec<(usize, reach::Lattice)>,
     ) -> (WarpContext<'t>, Vec<Chunk>, Storage) {
         let s = &self.srcs[k];
         let nodata = self.src_nodata(k, o);
@@ -2287,6 +2295,7 @@ impl<'a> Plan<'a> {
             poles: std::sync::OnceLock::new(),
             sum_scale: s.sum_scale,
             seq_accum: false,
+            shared_window: None,
             whole_window_valid: std::sync::OnceLock::new(),
             area_tolerance: std::sync::OnceLock::new(),
         };
@@ -2296,16 +2305,6 @@ impl<'a> Plan<'a> {
             && !ctx.resampling.is_area_based()
             && ctx.source_extra.is_none()
             && ctx.global_longitude_turn().is_none();
-        let mut chunks = Vec::new();
-        if let Some((x, y, w, h)) = self.rpc_window(k, t, o) {
-            ctx.collect_chunks(x, y, w, h, &mut chunks);
-        }
-        chunks.sort_by_key(|c| (c.dy, c.dx));
-        // A chunk given the whole of a source in memory looks at all of it for invalid pixels (see
-        // `warp_chunk`): for an output of few pixels, that costs more than the validity planes do.
-        if ctx.resident && ctx.src_w * ctx.src_h / SCANNED_PER_OUTPUT_PIXEL > chunks.iter().map(|c| c.dw * c.dh).sum() {
-            ctx.whole_window_valid = false.into();
-        }
         // As GDAL's warp kernels: warped values equal to the output nodata are moved off it, by
         // the kernels GDAL picks for each chunk (see `Storage::sink`). Pixels are masked by nodata
         // values, alpha bands and cutlines (see `validity`).
@@ -2327,7 +2326,76 @@ impl<'a> Plan<'a> {
             avoid_nodata: unified_multiband.then_some(false),
             avoid_all_nodata: unified_multiband,
         };
+        let mut chunks = Vec::new();
+        match (self.rpc_window(k, t, o), self.reach(k, &ctx, lattices)) {
+            (None, _) | (_, Some(None)) => {}
+            (Some((x, y, w, h)), None) => ctx.collect_chunks(x, y, w, h, &mut chunks),
+            (Some((x, y, w, h)), Some(Some(reach))) => {
+                // Whether warped values are moved off the nodata value can depend on the values a
+                // chunk finds in the output: they are those of the chunk GDAL warps, though only
+                // the source's part of it is warped.
+                let framed = ctx.resident
+                    && self.bands == 1
+                    && !masked
+                    && storage.first_nodata().is_some()
+                    && has_no_mask_kernel(storage.work_type, o.resampling);
+                if framed {
+                    ctx.collect_chunks(x, y, w, h, &mut chunks);
+                    chunks.retain_mut(|c| c.cut(reach.output));
+                } else {
+                    let (x, y, w, h) = reach.output;
+                    ctx.collect_chunks(x, y, w, h, &mut chunks);
+                }
+                if ctx.resident && ctx.takes_whole_source() {
+                    let (sx, sy, sw, sh) = reach.source;
+                    chunks.iter_mut().for_each(|c| (c.sx, c.sy, c.sw, c.sh) = (sx, sy, sw, sh));
+                    ctx.shared_window = Some(reach.source);
+                }
+            }
+        }
+        chunks.sort_by_key(|c| (c.dy, c.dx));
+        // A chunk given the whole of a source in memory looks at all of it for invalid pixels (see
+        // `warp_chunk`): for an output of few pixels, that costs more than the validity planes do.
+        let (_, _, window_w, window_h) = ctx.shared_window.unwrap_or((0, 0, ctx.src_w, ctx.src_h));
+        if ctx.resident && window_w * window_h / SCANNED_PER_OUTPUT_PIXEL > chunks.iter().map(|c| c.dw * c.dh).sum() {
+            ctx.whole_window_valid = false.into();
+        }
         (ctx, chunks, storage)
+    }
+
+    /// The output that source `k` reaches, and what it reads there ([`WarpContext::reach`]): for a
+    /// mosaic, and for one source in a large output. `None` when it is not known, when a missing
+    /// grid anywhere in the output refuses the warp ([`crate::crs::TransformOptions::only_best`]),
+    /// and when one source reaches most of the output. `lattices` holds those of other sources of
+    /// this plan, with the source each was made for: sources in the same CRS share one.
+    fn reach(&self, k: usize, ctx: &WarpContext, lattices: &mut Vec<(usize, reach::Lattice)>) -> Option<Option<reach::Reach>> {
+        #[cfg(test)]
+        if WHOLE_OUTPUT.with(std::cell::Cell::get) {
+            return None;
+        }
+        /// The pixels of an output in which finding the part of its only source costs nothing beside
+        /// the warp.
+        const LARGE_OUTPUT: usize = 1 << 20;
+        let pixels = self.grid.width * self.grid.height;
+        let s = &self.srcs[k];
+        let alone = self.srcs.len() == 1;
+        if pixels == 0 || (alone && pixels < LARGE_OUTPUT) || s.transform_options.only_best || !ctx.grid_invariant || s.gcp.is_some() {
+            return None;
+        }
+        let shares = |j: usize| {
+            let other = &self.srcs[j];
+            // Sources in the output's CRS all take its coordinates.
+            match (same_crs(&s.srs, &self.dst_srs), same_crs(&other.srs, &self.dst_srs)) {
+                (false, false) => s.srs.same_as(&other.srs) && s.transform_options == other.transform_options,
+                (a, b) => a == b,
+            }
+        };
+        let at = lattices.iter().position(|(j, _)| shares(*j)).unwrap_or_else(|| {
+            lattices.push((k, reach::Lattice::new(ctx.t, self.grid.width, self.grid.height)));
+            lattices.len() - 1
+        });
+        let reach = ctx.reach(&lattices[at].1)?;
+        (!alone || reach.is_none_or(|r| r.output.2 * r.output.3 < pixels / 4 * 3)).then_some(reach)
     }
 }
 
@@ -2435,7 +2503,7 @@ fn warp_data_with_storage(
     initial: Option<&RasterData>,
     storage: DataType,
 ) -> Result<RasterDataset> {
-    warp_data_masked(p, sources, o, initial, storage, &[], None)
+    warp_data_masked(p, Pixels::Memory(sources), o, initial, storage, None)
 }
 
 /// The pixels of a band of an output held in memory, whose `bands` together must fit the largest
@@ -2447,13 +2515,27 @@ fn band_len(width: usize, height: usize, bands: usize, storage: DataType) -> Res
         .ok_or_else(|| Error::InvalidArgument(format!("output raster too large for memory: {width} x {height}, {bands} band(s)")))
 }
 
+/// Where the pixels of a warp's sources are: in memory, or behind readers with the overview read of
+/// each. A reader gives the window its source is warped from, when it is warped, so that one
+/// window is held at a time.
+enum Pixels<'a, 'r, 's> {
+    Memory(&'a [&'a RasterDataset]),
+    Readers(&'r mut [&'s mut dyn WarpSource], Vec<Option<usize>>),
+}
+
+/// The window of the source that holds those of all `chunks`, which are some.
+fn window_of(chunks: &[Chunk]) -> crate::Window {
+    let (x, y) = (chunks.iter().map(|c| c.sx).min().unwrap_or(0), chunks.iter().map(|c| c.sy).min().unwrap_or(0));
+    let (right, bottom) = (chunks.iter().map(|c| c.sx + c.sw).max().unwrap_or(0), chunks.iter().map(|c| c.sy + c.sh).max().unwrap_or(0));
+    crate::Window::new(x, y, right - x, bottom - y)
+}
+
 fn warp_data_masked(
     p: &Plan<'_>,
-    sources: &[&RasterDataset],
+    mut sources: Pixels<'_, '_, '_>,
     o: &WarpOptions,
     initial: Option<&RasterData>,
     storage: DataType,
-    masks: &[Option<Vec<bool>>],
     dst_alpha_bits: Option<u16>,
 ) -> Result<RasterDataset> {
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
@@ -2493,31 +2575,58 @@ fn warp_data_masked(
         prog.report(0.0)?;
     }
     let n_srcs = p.srcs.len().max(1) as f64;
-    for (k, s) in p.srcs.iter().enumerate() {
+    let transformers = (0..p.srcs.len()).map(|k| p.transformer(k)).collect::<Result<Vec<_>>>()?;
+    let mut lattices = Vec::new();
+    let mut warps = Vec::with_capacity(transformers.len());
+    for (k, t) in transformers.iter().enumerate() {
         if let Some(c) = cancel {
             c.check()?;
         }
-        let t = p.transformer(k)?;
-        let (mut ctx, chunks, mut storage) = p.context(k, &t, o, None);
+        let (ctx, chunks, storage) = p.context(k, t, o, None, &mut lattices);
         t.check_policy()?;
+        if o.resampling == Resampling::Sum && !chunks.is_empty() && matches!(sources, Pixels::Readers(..)) {
+            let (window, raster) = (window_of(&chunks), &p.srcs[k].ds.raster);
+            check_sum_budget(sum_estimate(window.width as u64 * window.height as u64, raster.data_type.size_bytes() * raster.bands))?;
+        }
+        warps.push((ctx, chunks, storage));
+    }
+    for (k, (mut ctx, chunks, mut storage)) in warps.into_iter().enumerate() {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        let (s, t) = (&p.srcs[k], &transformers[k]);
+        let report = || progress.as_ref().map_or(Ok(()), |prog| prog.report((k + 1) as f64 / p.srcs.len() as f64));
+        if chunks.is_empty() {
+            report()?;
+            continue;
+        }
+        let read;
+        let (source, mask, window) = match &mut sources {
+            Pixels::Memory(sources) => (sources[k], None, crate::Window::full(s.grid.width, s.grid.height)),
+            Pixels::Readers(sources, overviews) => {
+                let (window, overview) = (window_of(&chunks), overviews[k]);
+                let options = crate::WindowOptions { overview, bands: Vec::new() };
+                read = sources[k].read_window_with_cancel(window, &options, cancel)?;
+                (&read, source_mask(sources[k], window, overview)?, window)
+            }
+        };
         let nodata = p.src_nodata(k, o);
         let unified = o.unified_src_nodata.unwrap_or(matches!(o.src_nodata, Nodata::Values(_))) && bands > 1;
-        let src_bands: Vec<super::BandView> = p.alpha.data_src.iter().map(|&sb| super::BandView::of(&sources[k].raster, sb)).collect();
-        let sn = s.grid.width * s.grid.height;
+        let src_bands: Vec<super::BandView> = p.alpha.data_src.iter().map(|&sb| super::BandView::of(&source.raster, sb)).collect();
+        let sn = window.width * window.height;
         let (src_density, alpha_valid) = match p.alpha.src_alpha {
             Some(sa) => {
-                let (d, av) =
-                    build_src_density_data(&sources[k].raster.data, sa, sn, sources[k].raster.data_type, sources[k].band_sample_bits(sa));
+                let (d, av) = build_src_density_data(&source.raster.data, sa, sn, source.raster.data_type, source.band_sample_bits(sa));
                 (d, Some(av))
             }
             None => (None, None),
         };
         let mut cut_mask = match &o.cutline {
-            Some(c) => Some(cutline_mask(c, s, o.cutline_all_touched)?),
+            Some(c) => Some(rasterize_cutline_window(&cutline_pixel_polygons(c, s)?, window, o.cutline_all_touched)),
             None => None,
         };
-        if let Some(mask) = masks.get(k).and_then(Option::as_ref) {
-            cut_mask = combine_masks(cut_mask, Some(mask.clone()));
+        if mask.is_some() {
+            cut_mask = combine_masks(cut_mask, mask);
             ctx.global_validity = true;
             storage.src_masked = true;
         }
@@ -2538,7 +2647,7 @@ fn warp_data_masked(
             first: k == 0 && initial.is_none(),
         };
         let src_progress = progress.as_ref().map(|prog| ChunkProgress { progress: prog, base: k as f64 / n_srcs, span: 1.0 / n_srcs });
-        crate::pixel::with_data!(&sources[k].raster.data, v => {
+        crate::pixel::with_data!(&source.raster.data, v => {
             let typed: Vec<&[_]> = p.alpha.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
             let data = SrcData {
                 bands: &typed,
@@ -2546,16 +2655,14 @@ fn warp_data_masked(
                 density: src_density.as_deref(),
                 alpha_valid: alpha_valid.as_deref(),
                 shared_valid: combined.as_deref(),
-                width: s.grid.width,
-                origin: (0, 0),
+                width: window.width,
+                origin: (window.x, window.y),
             };
             warp_source(&ctx, &chunks, &data, &storage, target, cancel, src_progress)
         })?;
         t.check_policy()?;
         // A source warped whole reports the fraction of the sources warped.
-        if let Some(prog) = &progress {
-            prog.report((k + 1) as f64 / p.srcs.len() as f64)?;
-        }
+        report()?;
     }
     if let Some(c) = cancel {
         c.check()?;
@@ -2987,7 +3094,7 @@ fn warp_reader_selected(
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = band_len(grid.width, grid.height, out_bands, out_type)?;
     let t = p.transformer(0)?;
-    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes), &mut Vec::new());
     // Preserve exact sequential tap accumulation when writing directly to typed outputs without
     // f64 staging so integer pixels match the previous f64-staged `warp_chunks` path bit-for-bit.
     ctx.seq_accum = true;
@@ -3225,8 +3332,8 @@ fn warp_reader_selected(
 
 /// Warps multiple lazy rasters, selecting a stored source resolution for each one.
 /// The target grid is computed from full-resolution headers before selection.
-/// Single sources (including cutlines) use windowed reads; mosaics load only the
-/// selected source levels into memory before rendering.
+/// Only the windows of the sources that the output takes are read: of a mosaic, one source's at
+/// a time, and nothing of a source that does not reach the output.
 ///
 /// ```no_run
 /// let mut a = terrio::open_raster_lazy("a.tif")?;
@@ -3240,8 +3347,8 @@ pub fn warp_lazy_many(sources: &mut [&mut crate::LazyRaster], o: &WarpOptions) -
 }
 
 /// Warps window-readable sources, retaining stored overviews across language bindings.
-/// A single source (including with a cutline) is read by chunk. Multiple sources
-/// currently load the selected source levels before compositing; the target grid is
+/// A single source (including with a cutline) is read by chunk. Of each of several, the window
+/// the output takes is read when it is drawn, after the sources before it; the target grid is
 /// always computed from full-resolution metadata.
 ///
 /// ```no_run
@@ -3274,7 +3381,7 @@ fn warp_sources_with_alpha_bits(
                 o.overview.select(first.raster.cols, &[], 1.0);
             }
             let p = Plan::new(datasets, o)?;
-            return warp_data_masked(&p, datasets, o, None, p.out_type, &[], dst_alpha_bits).map(Some);
+            return warp_data_masked(&p, Pixels::Memory(datasets), o, None, p.out_type, dst_alpha_bits).map(Some);
         };
         let mut result = Ok(None);
         first.with_dataset(&mut |dataset| {
@@ -3302,29 +3409,10 @@ fn warp_sources_with_alpha_bits(
     for (k, source) in sources.iter_mut().enumerate() {
         p.place_overview(k, overviews[k], overviews[k].and_then(|i| source.overview_geo_transform(i)), o);
     }
-    if o.resampling == Resampling::Sum {
-        // Every source is read whole.
-        let need = info.iter().enumerate().fold(0u64, |need, (k, s)| {
-            let (grid, raster) = (p.srcs[k].grid, &s.raster.raster);
-            need.saturating_add(sum_estimate(grid.width as u64 * grid.height as u64, raster.data_type.size_bytes() * raster.bands))
-        });
-        check_sum_budget(need)?;
-    }
     if let Some(c) = &o.cancel {
         c.check()?;
     }
-    let mut data = Vec::with_capacity(sources.len());
-    let mut masks = Vec::with_capacity(sources.len());
-    for (k, source) in sources.iter_mut().enumerate() {
-        if let Some(c) = &o.cancel {
-            c.check()?;
-        }
-        let (overview, grid) = (overviews[k], p.srcs[k].grid);
-        data.push(source.read_window(crate::Window::full(grid.width, grid.height), &crate::WindowOptions { overview, bands: Vec::new() })?);
-        masks.push(source_mask(*source, crate::Window::full(grid.width, grid.height), overview)?);
-    }
-    let refs: Vec<_> = data.iter().collect();
-    warp_data_masked(&p, &refs, o, None, p.out_type, &masks, dst_alpha_bits)
+    warp_data_masked(&p, Pixels::Readers(sources, overviews), o, None, p.out_type, dst_alpha_bits)
 }
 
 fn source_mask(source: &mut dyn WarpSource, window: crate::Window, overview: Option<usize>) -> Result<Option<Vec<bool>>> {
@@ -3362,7 +3450,7 @@ fn warp_paths_with_alpha_bits(paths: &[String], o: &WarpOptions, dst_alpha_bits:
 /// Warps rasters as [`warp`] does and writes the output to `path`. A single source without a
 /// cutline is read a chunk at a time (the source window each chunk of the output needs), and a
 /// GeoTIFF output written as its rows are done: neither is held whole. Otherwise (and when
-/// `path` is the source) the sources are read whole. Without `o.gcps` and `o.rpc`, a first source
+/// `path` is the source) the output is held whole, and the sources are read as by [`warp_sources`]. Without `o.gcps` and `o.rpc`, a first source
 /// with no geotransform is georeferenced by its GCPs (else its RPCs), as `gdalwarp` does.
 ///
 /// ```no_run
@@ -3452,7 +3540,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let w = grid.width;
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
-    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes), &mut Vec::new());
     // As in `warp_reader_selected`: the values are those of a chunk warped as `f64`.
     ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
@@ -4091,6 +4179,7 @@ fn rasterize_cutline_window(polys: &Polygons, window: crate::Window, all_touched
 /// With `all_touched`, pixels the cutline touches are valid too.
 /// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
 /// per segment (matching GDAL 3.13.3 behavior).
+#[cfg(test)]
 fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>> {
     let polys = cutline_pixel_polygons(c, s)?;
     Ok(rasterize_cutline_window(&polys, crate::Window::full(s.grid.width, s.grid.height), all_touched))
@@ -4167,6 +4256,26 @@ struct Chunk {
     /// The unpadded size of the source window (GDAL's `dfSrcXSizeRaw`, `dfSrcYSizeRaw`).
     raw_w: f64,
     raw_h: f64,
+    /// The part of the output, `(x, y, width, height)`, that GDAL warps at once, when the chunk is
+    /// only what a source reaches of it ([`Chunk::cut`]).
+    frame: Option<(usize, usize, usize, usize)>,
+}
+
+impl Chunk {
+    /// Leaves the chunk the part of it in `window` of the output, and returns whether any is left.
+    fn cut(&mut self, (x, y, w, h): (usize, usize, usize, usize)) -> bool {
+        let frame = (self.dx, self.dy, self.dw, self.dh);
+        let (x0, y0) = (self.dx.max(x), self.dy.max(y));
+        let (x1, y1) = ((self.dx + self.dw).min(x + w), (self.dy + self.dh).min(y + h));
+        if x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        (self.dx, self.dy, self.dw, self.dh) = (x0, y0, x1 - x0, y1 - y0);
+        if (x0, y0, x1 - x0, y1 - y0) != frame {
+            self.frame = Some(frame);
+        }
+        true
+    }
 }
 
 /// For four transformed unit-square corners in GDAL's 00, 10, 01, 11 order that make a nearly
@@ -4321,6 +4430,9 @@ static UNIT_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 
 #[cfg(test)]
 thread_local! {
+    /// Warps every source over the whole output, read whole, in tests that compare it with the part
+    /// it reaches ([`Plan::reach`]).
+    static WHOLE_OUTPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Source pixels taken off every side of a guessed window, in tests.
     static GUESS_SHRINK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Chunks warped again from their exact window on this thread, in tests.
@@ -4390,6 +4502,9 @@ struct WarpContext<'a> {
     sum_scale: f64,
     /// Keep sequential tap accumulation even when writing directly to non-`f64` output types.
     seq_accum: bool,
+    /// The window `(x, y, width, height)` given to every chunk of a source in memory, when it is
+    /// not the whole source ([`Plan::reach`]).
+    shared_window: Option<(usize, usize, usize, usize)>,
     /// Whether a window of the whole source holds no invalid pixel (see `WarpContext::warp_chunk`),
     /// found once per context, which warps one source: a source in memory on a grid-invariant grid
     /// gives every chunk all of it.
@@ -4541,7 +4656,14 @@ fn warp_chunks(
         // starts with: the initial value for the first source, else the values already there.
         let holds_nodata = match storage.first_nodata() {
             Some(nd) if t.first => is_nodata(warp_round(nd, storage.work_type), nd),
-            Some(nd) => staged.iter().take(1).any(|band| band.iter().any(|v| is_nodata(*v, nd))),
+            Some(nd) => {
+                staged.iter().take(1).any(|band| band.iter().any(|v| is_nodata(*v, nd)))
+                    || c.frame.is_some_and(|(x, y, fw, fh)| {
+                        let band = t.data_dst[0] * n;
+                        crate::pixel::with_data!(&*t.out, v => (y..y + fh)
+                            .any(|r| v[band + r * w + x..][..fw].iter().any(|v| is_nodata(crate::pixel::Pixel::to_f64(*v), nd))))
+                    })
+            }
             None => false,
         };
         let sink = storage.sink(holds_nodata);
@@ -5103,6 +5225,13 @@ impl WarpContext<'_> {
         (src_bits as f64 * sw as f64 * sh as f64 + dst_bits as f64 * dw as f64 * dh as f64) / 8.0
     }
 
+    /// Whether a source in memory is given whole to each chunk: with stable sampling, whose kernels
+    /// are bounded by the source's edges alone, but for `sum` and the area methods on longitudes,
+    /// whose footprints the chunks' windows are estimated from.
+    fn takes_whole_source(&self) -> bool {
+        self.grid_invariant && self.resampling != Resampling::Sum && !self.uses_angular_area()
+    }
+
     /// GDAL's `CollectChunkListInternal()`: splits the output in halves until a chunk's working
     /// memory fits.
     fn collect_chunks(&self, dx: usize, dy: usize, dw: usize, dh: usize, out: &mut Vec<Chunk>) {
@@ -5124,13 +5253,13 @@ impl WarpContext<'_> {
             split(out);
             return;
         }
-        let stable_window = self.grid_invariant && self.resampling != Resampling::Sum && !self.uses_angular_area();
+        let stable_window = self.takes_whole_source();
         if stable_window && self.resident {
             // The whole source is in memory and stable kernels are clipped only at its edges: its
             // whole extent bounds every kernel, as `source_window` would find pixel by pixel, and
             // a pixel that maps outside it is skipped as there. The values are the same.
             let (w, h) = (self.src_w as f64, self.src_h as f64);
-            out.push(Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: self.src_w, sh: self.src_h, raw_w: w, raw_h: h });
+            out.push(Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: self.src_w, sh: self.src_h, raw_w: w, raw_h: h, frame: None });
             return;
         }
         // Polygon kernels already bound every footprint in the estimate under both policies.
@@ -5159,7 +5288,7 @@ impl WarpContext<'_> {
             return;
         }
         if win.is_some() && sw > 0 && sh > 0 {
-            out.push(Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h });
+            out.push(Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h, frame: None });
         }
     }
 
@@ -5531,7 +5660,19 @@ impl WarpContext<'_> {
         dw: usize,
         dh: usize,
     ) -> Option<(usize, usize, usize, usize, f64, f64, f64)> {
-        let c = Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: self.src_w, sh: self.src_h, raw_w: self.src_w as f64, raw_h: self.src_h as f64 };
+        let c = Chunk {
+            dx,
+            dy,
+            dw,
+            dh,
+            sx: 0,
+            sy: 0,
+            sw: self.src_w,
+            sh: self.src_h,
+            raw_w: self.src_w as f64,
+            raw_h: self.src_h as f64,
+            frame: None,
+        };
         let (mut left, mut top, mut right, mut bottom) = (self.src_w, self.src_h, 0, 0);
         let mut scratch = CornerBatch::default();
         let mut previous = self.sum_corners(&c, 0, &mut scratch);
@@ -6389,7 +6530,8 @@ impl WarpContext<'_> {
                         })
                     }))
         };
-        let whole = (c.sx, c.sy, c.sw, c.sh) == (0, 0, self.src_w, self.src_h) && src.origin == (0, 0) && src.width == self.src_w;
+        let whole = (c.sx, c.sy, c.sw, c.sh) == self.shared_window.unwrap_or((0, 0, self.src_w, self.src_h))
+            && (self.shared_window.is_some() || (src.origin == (0, 0) && src.width == self.src_w));
         // Looking at many more pixels than the chunk outputs costs more than the planes do, where
         // most are not read: by nearest and by a copy, which read one for each output pixel, and of
         // a source in memory. The other kernels read every pixel of a window they shrink, and it
@@ -10314,6 +10456,7 @@ impl RegionWarp {
             poles: std::sync::OnceLock::new(),
             sum_scale: self.sum_scale,
             seq_accum: self.resolve_working_type,
+            shared_window: None,
             whole_window_valid: std::sync::OnceLock::new(),
             area_tolerance: std::sync::OnceLock::new(),
         }
@@ -10542,7 +10685,7 @@ impl RegionWarp {
             // The warp checks that a sampled window holds every source pixel it reads.
             ctx.guessed = sampled;
             let (raw_w, raw_h) = if padded_scale { (sw as f64, sh as f64) } else { (raw_w, raw_h) };
-            let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h };
+            let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h, frame: None };
             let (work_type, src_masked, holds_nodata, avoid_nodata, avoid_all_nodata) = if self.resolve_working_type {
                 let work_type = working_type(self.kernel_version, self.out_type, data.data_type(), src_nodata, &[self.dst_nodata]);
                 let src_masked = valid.iter().any(Option::is_some) || src_nodata.iter().any(Option::is_some);
@@ -10733,3 +10876,6 @@ mod tests;
 
 #[cfg(test)]
 mod overview_tests;
+
+#[cfg(test)]
+mod reach_tests;

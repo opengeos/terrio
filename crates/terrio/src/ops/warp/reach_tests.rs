@@ -1,0 +1,300 @@
+use super::*;
+
+/// A source that records the windows read from it.
+struct Watched {
+    raster: crate::LazyRaster,
+    read: Vec<crate::Window>,
+}
+
+impl WarpSource for Watched {
+    fn has_mask(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    fn info(&mut self) -> Result<WarpSourceInfo> {
+        self.raster.info()
+    }
+    fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset> {
+        self.read.push(window);
+        self.raster.read_window(window, options)
+    }
+}
+
+fn watched(ds: &RasterDataset) -> Watched {
+    Watched { raster: ds.clone().into(), read: Vec::new() }
+}
+
+/// `f(sheet, row, col)` over a sheet of `size` pixels at `gt`, in `crs`.
+fn sheet(dt: DataType, size: (usize, usize), gt: [f64; 6], crs: &SpatialRef, f: impl Fn(usize, usize) -> f64) -> RasterDataset {
+    let values = (0..size.0 * size.1).map(|i| f(i / size.0, i % size.0)).collect();
+    let grid = Grid { width: size.0, height: size.1, geo_transform: gt };
+    super::super::build_raster(grid, vec![values], dt, None, crs, super::super::convert_value).unwrap()
+}
+
+/// `(columns, rows)` of adjacent sheets of `size` pixels in `crs`, the first at `(x, y)`, with
+/// pixels of `res`.
+fn sheets((n, rows): (usize, usize), size: usize, (x, y): (f64, f64), res: f64, crs: &SpatialRef) -> Vec<RasterDataset> {
+    let side = size as f64 * res;
+    (0..n * rows)
+        .map(|k| {
+            let gt = [x + (k % n) as f64 * side, res, 0.0, y - (k / n) as f64 * side, 0.0, -res];
+            sheet(DataType::F32, (size, size), gt, crs, |r, c| (((r * 7 + c * 13 + k * 31) % 101) as f64).sin() * 50.0 + k as f64)
+        })
+        .collect()
+}
+
+fn whole_output<R>(warp: impl FnOnce() -> R) -> R {
+    WHOLE_OUTPUT.with(|w| w.set(true));
+    let result = warp();
+    WHOLE_OUTPUT.with(|w| w.set(false));
+    result
+}
+
+fn bits(ds: &RasterDataset) -> Vec<u64> {
+    (0..ds.raster.bands).flat_map(|b| super::super::band_f64(&ds.raster, b)).map(f64::to_bits).collect()
+}
+
+const METHODS: [Resampling; 9] = [
+    Resampling::Nearest,
+    Resampling::Bilinear,
+    Resampling::Cubic,
+    Resampling::CubicSpline,
+    Resampling::Lanczos,
+    Resampling::Average,
+    Resampling::Mode,
+    Resampling::Q1,
+    Resampling::Sum,
+];
+
+/// Warps `sources` where each lies and over the whole output, from memory and read by window: the
+/// same bits. Returns how many output pixels are not NaN.
+fn same_as_over_the_whole_output(sources: &[RasterDataset], o: &WarpOptions, what: &str) -> usize {
+    let refs: Vec<&RasterDataset> = sources.iter().collect();
+    let expected = whole_output(|| warp(&refs, o)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let expected = bits(&expected);
+    assert!(bits(&warp(&refs, o).unwrap()) == expected, "{what}: from memory");
+    let mut readers: Vec<Watched> = sources.iter().map(watched).collect();
+    let mut readers: Vec<&mut dyn WarpSource> = readers.iter_mut().map(|r| r as &mut dyn WarpSource).collect();
+    let read = bits(&warp_sources(&mut readers, o).unwrap());
+    assert_eq!(read.len(), expected.len(), "{what}");
+    // An area's sums start from another column of a window: they can differ by a rounding.
+    let near = |a: f64, b: f64| (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-9 * a.abs().max(1.0);
+    let same = if o.resampling.is_area_based() {
+        read.iter().zip(&expected).all(|(a, b)| near(f64::from_bits(*a), f64::from_bits(*b)))
+    } else {
+        read == expected
+    };
+    assert!(same, "{what}: read by window");
+    expected.iter().filter(|v| !f64::from_bits(**v).is_nan()).count()
+}
+
+#[test]
+fn a_mosaic_warped_where_each_sheet_lies_is_the_one_warped_over_the_whole_output() {
+    let (epsg, proj) = (|c| SpatialRef::from_epsg(c).unwrap(), |s| SpatialRef::from_proj4(s).unwrap());
+    let (geographic, utm, mercator) = (epsg(4326), epsg(32632), epsg(3857));
+    let polar = proj("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +datum=WGS84");
+    // Sheets in degrees, in metres, over the whole Earth, across 180 degrees and around a pole.
+    let cases = [
+        ("degrees to metres", sheets((3, 3), 25, (7.0, 48.0), 0.01, &geographic), utm.clone()),
+        ("metres to degrees", sheets((3, 3), 25, (400_000.0, 5_300_000.0), 1000.0, &utm), geographic.clone()),
+        ("the same CRS", sheets((3, 3), 25, (400_000.0, 5_300_000.0), 1000.0, &utm), utm.clone()),
+        ("degrees, the same CRS", sheets((3, 3), 25, (7.0, 48.0), 0.01, &geographic), geographic.clone()),
+        ("the Earth to Mercator", sheets((4, 2), 30, (-180.0, 90.0), 3.0, &geographic), mercator.clone()),
+        ("Mercator to degrees", sheets((3, 3), 25, (-20037508.34, 20037508.34), 534333.55, &mercator), geographic.clone()),
+        ("beyond 180 degrees", sheets((3, 3), 30, (170.0, 10.0), 0.25, &geographic), mercator.clone()),
+        ("degrees around the pole", sheets((4, 1), 30, (-180.0, 90.0), 3.0, &geographic), polar.clone()),
+        ("the pole to degrees", sheets((3, 3), 25, (-3_000_000.0, 3_000_000.0), 80_000.0, &polar), geographic.clone()),
+    ];
+    for (name, sources, crs) in &cases {
+        for resampling in METHODS {
+            for (kernel_version, resolution) in
+                [(KernelVersion::Gdal312, 1.0), (KernelVersion::Gdal313, 1.3), (KernelVersion::Gdal313, 4.0)]
+            {
+                let o = WarpOptions {
+                    dst_srs: Some(crs.clone()),
+                    dst_nodata: Nodata::Values(vec![f64::NAN]),
+                    output_type: Some(DataType::F64),
+                    resampling,
+                    kernel_version,
+                    ..Default::default()
+                };
+                let grid = Plan::new(&sources.iter().collect::<Vec<_>>(), &o).unwrap().grid;
+                let size = |n: usize| (n as f64 / resolution).ceil().min(150.0) as usize;
+                let o = WarpOptions { size: Some((size(grid.width), size(grid.height))), ..o };
+                let what = format!("{name}, {resampling:?}, {kernel_version:?}, resolution / {resolution}");
+                assert!(same_as_over_the_whole_output(sources, &o, &what) > 0, "{what}: empty");
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_out_windows_of_a_mosaic_are_those_of_the_whole_output() {
+    let utm = SpatialRef::from_epsg(32632).unwrap();
+    let sources = sheets((2, 2), 100, (400_000.0, 5_300_000.0), 10.0, &utm);
+    // Where two sheets meet, inside one, at a corner, across the edge, a slanted grid, and beside all.
+    let extents = [
+        (400_950.0, 5_299_300.0, 401_050.0, 5_299_400.0),
+        (400_203.0, 5_299_303.0, 400_307.0, 5_299_404.0),
+        (400_990.0, 5_298_990.0, 401_010.0, 5_299_010.0),
+        (399_900.0, 5_299_900.0, 400_100.0, 5_300_100.0),
+        (300_000.0, 5_299_900.0, 300_100.0, 5_300_100.0),
+    ];
+    for resampling in METHODS {
+        for extent in extents {
+            for resolution in [10.0, 3.7, 26.0] {
+                let o = WarpOptions {
+                    extent: Some(extent),
+                    resolution: Some((resolution, resolution)),
+                    dst_nodata: Nodata::Values(vec![f64::NAN]),
+                    output_type: Some(DataType::F64),
+                    resampling,
+                    ..Default::default()
+                };
+                let valid = same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} {extent:?} {resolution}"));
+                assert_eq!(valid == 0, extent.0 == 300_000.0);
+            }
+        }
+        let slanted = [400_700.0, 6.0, 5.0, 5_299_300.0, 5.0, -6.0];
+        let o = WarpOptions {
+            dst_transform: Some(slanted),
+            size: Some((90, 70)),
+            dst_nodata: Nodata::Values(vec![f64::NAN]),
+            output_type: Some(DataType::F64),
+            resampling,
+            ..Default::default()
+        };
+        assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}, slanted")) > 0);
+    }
+}
+
+/// An area is the box around two opposite corners of a pixel in the source: it can meet a sheet that
+/// the slanted pixel lies beside.
+#[test]
+fn areas_of_large_slanted_pixels_reach_the_sheets_beside_them() {
+    let utm = SpatialRef::from_epsg(32633).unwrap();
+    let sources = sheets((2, 1), 64, (556_800.0, 1_256_300.0), 1600.0, &utm);
+    for size in [(60, 6), (14, 300), (587, 8)] {
+        for resampling in METHODS {
+            let o = WarpOptions {
+                dst_srs: Some(SpatialRef::parse("+proj=laea +lat_0=10 +lon_0=170 +datum=WGS84").unwrap()),
+                size: Some(size),
+                dst_nodata: Nodata::Values(vec![f64::NAN]),
+                output_type: Some(DataType::F64),
+                resampling,
+                ..Default::default()
+            };
+            assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}, {size:?}")) > 0);
+        }
+    }
+}
+
+#[test]
+fn a_mosaic_reads_of_each_sheet_what_the_output_takes() {
+    let utm = SpatialRef::from_epsg(32632).unwrap();
+    let sources = sheets((2, 2), 200, (400_000.0, 5_300_000.0), 10.0, &utm);
+    // 20 by 20 pixels, half of them in each of the two upper sheets.
+    let extent = Some((401_900.0, 5_299_000.0, 402_100.0, 5_299_200.0));
+    for (resampling, most) in [(Resampling::Nearest, 40 * 40), (Resampling::Lanczos, 50 * 50), (Resampling::Average, 40 * 40)] {
+        let mut readers: Vec<Watched> = sources.iter().map(watched).collect();
+        let o = WarpOptions { extent, resolution: Some((10.0, 10.0)), resampling, ..Default::default() };
+        warp_sources(&mut readers.iter_mut().map(|r| r as &mut dyn WarpSource).collect::<Vec<_>>(), &o).unwrap();
+        for (k, r) in readers.iter().enumerate() {
+            let pixels: usize = r.read.iter().map(|w| w.width * w.height).sum();
+            assert!(if k < 2 { pixels > 0 && pixels <= most } else { r.read.is_empty() }, "{resampling:?}, sheet {k}: {:?}", r.read);
+        }
+    }
+}
+
+#[test]
+fn each_sheet_of_a_mosaic_is_warped_where_it_lies() {
+    let utm = SpatialRef::from_epsg(32632).unwrap();
+    let sources = sheets((8, 8), 100, (400_000.0, 5_300_000.0), 10.0, &utm);
+    let refs: Vec<_> = sources.iter().collect();
+    for crs in [utm, SpatialRef::from_epsg(4326).unwrap()] {
+        for nodata in [Nodata::Values(vec![f64::NAN]), Nodata::None] {
+            let o = WarpOptions { dst_srs: Some(crs.clone()), dst_nodata: nodata, ..Default::default() };
+            let p = Plan::new(&refs, &o).unwrap();
+            let mut lattices = Vec::new();
+            let mut pixels = 0;
+            for k in 0..refs.len() {
+                let t = p.transformer(k).unwrap();
+                let (_, chunks, _) = p.context(k, &t, &o, None, &mut lattices);
+                pixels += chunks.iter().map(|c| c.dw * c.dh).sum::<usize>();
+            }
+            assert_eq!(lattices.len(), 1, "the sheets share a CRS");
+            // Over the whole output, it would be 64 times its pixels.
+            assert!(pixels < 2 * p.grid.width * p.grid.height, "{pixels} pixels of {:?}", p.grid);
+        }
+    }
+}
+
+#[test]
+fn one_small_source_is_not_warped_over_a_large_output() {
+    let utm = SpatialRef::from_epsg(32632).unwrap();
+    let sources = sheets((1, 1), 50, (400_000.0, 5_300_000.0), 10.0, &utm);
+    for resampling in [Resampling::Nearest, Resampling::Cubic, Resampling::Average] {
+        let o = WarpOptions {
+            extent: Some((395_000.0, 5_290_000.0, 407_000.0, 5_302_000.0)),
+            resolution: Some((10.0, 10.0)),
+            dst_nodata: Nodata::Values(vec![f64::NAN]),
+            resampling,
+            ..Default::default()
+        };
+        assert_eq!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}")), 2500);
+        let p = Plan::new(&[&sources[0]], &o).unwrap();
+        let t = p.transformer(0).unwrap();
+        for source_bytes in [None, Some(4)] {
+            let (_, chunks, _) = p.context(0, &t, &o, source_bytes, &mut Vec::new());
+            let pixels: usize = chunks.iter().map(|c| c.dw * c.dh).sum();
+            assert!((2500..20_000).contains(&pixels), "{resampling:?}: {pixels} pixels");
+        }
+    }
+}
+
+/// GDAL's kernels without masks leave a warped value on the nodata value, those with masks move it
+/// off: which one runs depends on the pixels that the whole chunk finds in the output, not on those
+/// that the source reaches.
+#[test]
+fn values_are_moved_off_the_nodata_value_as_over_the_whole_output() {
+    let utm = SpatialRef::from_epsg(32632).unwrap();
+    let gt = |x: f64| [x, 10.0, 0.0, 5_300_000.0, 0.0, -10.0];
+    let zero = |x: f64, n: usize| sheet(DataType::U8, (n, 60), gt(x), &utm, |r, c| ((r + c) % 3) as f64);
+    let full = |x: f64, n: usize| sheet(DataType::U8, (n, 60), gt(x), &utm, |_, _| 7.0);
+    let wide = 400_000.0;
+    for sources in [
+        // The output holds nodata beside what the last source reaches, not under it.
+        vec![full(wide, 30), zero(wide, 30), full(wide + 600.0, 40)],
+        // It holds none anywhere when the last source is drawn.
+        vec![full(wide, 100), zero(wide + 200.0, 30)],
+    ] {
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic] {
+            for value in [0.0, 1.0] {
+                let o = WarpOptions { dst_nodata: Nodata::Values(vec![value]), resampling, ..Default::default() };
+                same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}, nodata {value}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn cutlines_alpha_and_nodata_hold_where_each_sheet_lies() {
+    let utm = SpatialRef::from_epsg(32632).unwrap();
+    let mut sources = sheets((2, 2), 60, (400_000.0, 5_300_000.0), 10.0, &utm);
+    for ds in &mut sources {
+        ds.raster.nodata = 1.0;
+        ds.has_nodata = true;
+        ds.band_nodata = vec![Some(1.0)];
+    }
+    let ring = vec![(400_100.0, 5_299_900.0), (401_100.0, 5_299_800.0), (400_700.0, 5_299_000.0), (400_100.0, 5_299_900.0)];
+    let cutline = Cutline { polygons: vec![vec![ring]], srs: Some(utm.clone()) };
+    for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Average] {
+        for crs in [utm.clone(), SpatialRef::from_epsg(4326).unwrap()] {
+            for (cutline, dst_alpha) in
+                [(Some(cutline.clone()), AlphaBand::None), (None, AlphaBand::Last), (Some(cutline.clone()), AlphaBand::Last)]
+            {
+                let o = WarpOptions { dst_srs: Some(crs.clone()), cutline, dst_alpha, resampling, ..Default::default() };
+                same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}, alpha {dst_alpha:?}"));
+            }
+        }
+    }
+}
