@@ -1,6 +1,9 @@
 # Coming from GDAL
 
 terrio's commands map onto GDAL's utilities, with GDAL's option names in kebab case.
+The commands, their options and what the options mean come from GDAL's utilities, and
+[GDAL's documentation](https://gdal.org/en/stable/programs/index.html) remains the fuller
+reference for them; [Differences to know](#differences-to-know) lists where terrio departs from it.
 
 | GDAL | terrio |
 |---|---|

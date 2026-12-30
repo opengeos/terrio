@@ -2,7 +2,9 @@
 
 `terrio.xarray` brings [rioxarray](https://corteva.github.io/rioxarray/)'s API to terrio, without
 GDAL: rasters open lazily as xarray DataArrays, with rioxarray's dimensions, coordinates,
-attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods.
+attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods. The API and
+parts of the code are adapted from rioxarray, by Alan Snow and the rioxarray contributors
+(Apache-2.0, see [Acknowledgements](acknowledgements.md#python-apis)).
 
 ```sh
 pip install "terrio[xarray]"         # terrio, xarray and dask

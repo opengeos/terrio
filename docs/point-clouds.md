@@ -505,6 +505,4 @@ the cells are identical, and 99.996% once the coordinates are moved near the ori
 
 terrio also reads LASzip 1.2's first, unchunked compressor, which laspy's `lazrs` and PDAL's
 `lazperf` cannot read. PDAL does not read point formats 4, 5, 9 and 10 (waveforms); those files are
-compared with laspy only. terrio is faster than PDAL on these filters (SMRF on 4.07 million
-points: 48 s, PDAL 164 s; statistical outliers: 0.8 s, PDAL 21 s; CSF on autzen: 11.5 s, PDAL
-22 s).
+compared with laspy only.

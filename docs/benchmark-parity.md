@@ -1,27 +1,25 @@
-# Benchmark output investigation (#253)
+# Benchmark output parity
 
-The discrepancies in [#253](https://github.com/opengeos/terrio/issues/253) were
-reproduced on `9ed48c6` against GDAL 3.13.3. The
-[raw investigation](benchmark-parity-results.json) preserves baseline measurements
-and records the corrected results. Comparisons scan complete rasters and every
-overview, including masks, types, georeferencing and metadata. Benchmark pixel and
-geometry gates remain exact.
+The [2 November recheck](benchmark-253-current.md) passed all eight public cases from
+[#253](https://github.com/opengeos/terrio/issues/253). Pixels and masks had to match exactly.
+The checks allowed small differences in affine transforms and compared CRSs by meaning.
+The [raw investigation](benchmark-parity-results.json) records the original differences
+against GDAL 3.13.3 at `9ed48c6` and the results after each fix.
 
-## Current release recheck
+## November 2026 recheck
 
-A [fresh recheck at `328c3cc2`](benchmark-253-current.md), Terrio 0.6.1 against
-GDAL 3.13.3 / PROJ 9.9.0, passes the unchanged output gate on all eight
-original public-fixture cases. It includes fresh timings, independent one/two-CPU
+The [recheck at `328c3cc2`](benchmark-253-current.md), Terrio 0.6.1 against
+GDAL 3.13.3 / PROJ 9.9.0, included fresh timings, independent one/two-CPU
 tuning and complete single-thread error measurements over 508,051,812 raster
 samples. All eight cases also match at CPU counts one, two, four and twelve,
 including each tool against its own single-thread output. The
 [raw evidence](benchmark-253-current.json) records these checks separately from
 historical measurements and retains their commands and scope.
 
-All 26 current `benchmark-metadata` / `benchmark-compat` conformance cases pass.
-Current-main macOS and Windows CI also passes the native GCP, WebP and eight-layout
+All 26 `benchmark-metadata` / `benchmark-compat` conformance cases passed.
+The macOS and Windows CI jobs also passed the native GCP, WebP and eight-layout
 JPEG XL regressions. These public fixtures do not reproduce the five unavailable
-vendor cases; that external scope remains open.
+vendor cases.
 
 ## Corrections
 
@@ -130,51 +128,15 @@ The exact ICEYE, vendor elevation and optical assets/commands were unavailable.
 Their reported failure patterns now have independent regressions, but those
 particular assets cannot be certified. The native JPEG XL regressions pass on macOS and Windows, but the precise vendor
 failure still requires its reproduction.
-Keep the multi-report issue open while these items remain outstanding.
 
-## GDAL multithreaded statistics
+## Earlier rechecks
 
-On `srtm90.tif` (Int16, Deflate, 512×512 tiles), GDAL 3.13.3's `gdalinfo -stats`
-reads only about one thread's share of the pixels. Each row is a fresh run of
-`GDAL_PAM_ENABLED=NO GDAL_NUM_THREADS=N gdalinfo -json -stats srtm90.tif`, and the
-[raw metadata](benchmark-253-recheck.json) is under `gdal_statistics`:
-
-| `GDAL_NUM_THREADS` | Minimum | Maximum | `STATISTICS_VALID_PERCENT` |
-|---:|---:|---:|---:|
-| 1 | 15 | 4338 | 100 |
-| 2 | 18 | 4320 | 50.02 |
-| 3 | 23 | 4237 | 33.39 |
-| 4 | 25 | 4148 | 25.03 |
-| 8 | 26 | 4148 | 12.54 |
-| 16 | 28 | 4148 | 6.288 |
-
-Terrio and a NumPy reduction both give 15 and 4338, so this is not a Terrio defect.
-`usgs_dem.tif` (Float32) reports 100 percent at eight threads, so not every raster is
-affected. The cause inside GDAL has not been isolated, and this has not been reported
-upstream.
-
-## Final validation and timed reruns
-
-The validation and timings in this section are historical snapshots. See the
-[current release recheck](#current-release-recheck) for the newly verified state.
-
-Workspace tests (484 core tests passed, one ignored, plus workspace integration
-and binding tests), Clippy with `-D warnings`, formatting and full pre-commit
-checks pass. The 46 selected GDAL conformance cases are identical, including 20
-compatibility/codec cases. Python passes 55 API tests; release WASM passes 99
-JavaScript tests with two skips. The CLI and Python bindings were built in
-release mode; WASM uses Rust release optimization without the optional wasm-opt
-postpass.
-
-The archived `benchmark-253-rerun.md` snapshot below predates the warp and county
-corrections above. The newer rechecks include them.
-
-**Recheck on `afc7539a`.** All eight cases pass the exact output gate against GDAL
-3.13.3 ([raw results](benchmark-253-recheck.json)). Other jobs were running, so seven of
-the eight exceeded the background CPU limit and have no speed ratio. The COG case passed
-that limit. In that single run, Terrio's median was 1.269 s and GDAL's 0.822 s at CPU budget
-two, so Terrio was 1.54× slower. Tuning tried budgets one and two and selected two for both.
-The recheck found two faults in the comparison scripts, not in Terrio:
+Two rechecks preceded the [November run](#november-2026-recheck). The first,
+[a full timed rerun](benchmark-253-rerun.md), predates the warp and county corrections above: six
+cases passed exact validation, and background load withheld every speed ratio. The second, on
+`afc7539a` ([raw results](benchmark-253-recheck.json)), passed all eight cases' output checks, but
+other jobs were running, so seven had no speed ratio. It also found two faults in the comparison
+scripts, not in terrio:
 
 - `benchmark.py` asked only GDAL for average COG overviews. Terrio's default became cubic,
   matching GDAL's, in #406, so the overview comparison failed. Both now request average,
@@ -184,17 +146,3 @@ The recheck found two faults in the comparison scripts, not in Terrio:
 - `compare_warp_policy_with_gdal.py` turned the network off only for Terrio. With
   `PROJ_NETWORK=ON`, GDAL fetched a Colorado datum grid for NAD83 to WGS 84, and 15 of the
   22 cases differed. The reference now runs with the network off, and all 22 are identical.
-
-[All eight benchmark cases were rerun](benchmark-253-rerun.md) with fresh timings,
-independent tuning at one/two CPUs, seven small-file or five large-file samples,
-and the original measurement/output gates. Six cases pass exact validation;
-warp and counties still fail. Background activity exceeded the one-CPU limit,
-so all speed ratios are withheld. Raw samples remain available for review;
-these measurements do not establish new performance claims.
-
-The review regressions also check GCP-only sources converted to AAIGrid through
-whole and lazy paths, preserve explicitly supplied unsupported-option errors,
-compare decoded WebP pixels at both quality levels, and assert JPEG XL tile/strip
-block dimensions. A GDAL-authored metadata case verifies its additional escaped
-text layer, including literal entity strings. The portable 3×3 slope unit check
-allows one Float32 ULP for libm rounding; conformance and benchmark gates stay exact.

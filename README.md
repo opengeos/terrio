@@ -17,22 +17,25 @@ Pure-Rust geospatial raster, vector and point cloud data I/O.
 
 Documentation: <https://terrio.dev> · [Playground](https://terrio.dev/playground/) · [Notebooks](https://terrio.dev/notebooks/)
 
-terrio reads, writes, converts and reprojects the geospatial formats most workflows use, without
-C dependencies, so that it builds anywhere Rust does, including WebAssembly.
+terrio reads, writes, converts and reprojects the geospatial formats most workflows use, from one
+Rust codebase with no C dependencies: a single binary, a Python wheel, an npm package and a
+WebAssembly build that runs in the browser. Its commands take the options GDAL users know, and
+its results are tested against GDAL's on real data.
 
 **Status:** early development. The API may change before 1.0. See [ROADMAP.md](ROADMAP.md).
 
-terrio builds on the pure-Rust format libraries of
-[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbvector`, `wbprojection`,
-and the raster model adapted from `wbraster`) and adds format detection, remote and archived inputs, a GeoTIFF reader built on the
-[`tiff`](https://crates.io/crates/tiff) crate, fixes for what the format libraries miss, and
-GDAL-style operations. terrio runs without installing GDAL, but it is not independent of GDAL: its
-commands and options follow GDAL's, many of its algorithms and drivers are ports of GDAL, PROJ and
-PDAL code, and its results are tested against them (see [Acknowledgements](#acknowledgements)).
+terrio started from John Lindsay's pure-Rust
+[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) crates: its raster and vector
+models are adapted from `wbraster` and `wbvector`, and the default build uses
+`wbprojection` through the optional `crs-fallback` feature. terrio adds
+its own drivers (its GeoTIFF reader is built on the [`tiff`](https://crates.io/crates/tiff)
+crate), format detection, remote and archived inputs, and GDAL-style operations. terrio is an
+independent project, not affiliated with GDAL; it follows GDAL's option names, several of its
+algorithms and drivers are ports of GDAL, PROJ and PDAL code, and its results are tested against
+them (see [Acknowledgements](#acknowledgements)).
 
-Coordinate transformations match GDAL's: terrio carries the EPSG CRSs with the coordinate
-operations GDAL uses for them (generated from GDAL and PROJ by `scripts/gen_epsg_table.py`) and
-pure-Rust ports of the projections they need. For the 7,917 EPSG geographic and projected CRSs
+terrio uses Rust ports of PROJ's projections. Its EPSG table records the coordinate operations
+GDAL and PROJ select for each CRS (see `scripts/gen_epsg_table.py`). For the 7,917 EPSG geographic and projected CRSs
 with reference points in the accuracy suite (of the catalog's 7,931), transformations from and
 to WGS 84 agree with GDAL 3.13's within a centimetre, and 99 % of a sample of transformations
 between two CRSs within a metre (see `crates/terrio-crs/tests/epsg_accuracy.rs`).
@@ -351,7 +354,8 @@ terrio builds on the work of many projects and their authors, who hold the copyr
 and data terrio adapts from them:
 
 - [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) by John Lindsay, whose
-  pure-Rust format libraries (`wbraster`, `wbvector`, `wbprojection`) terrio began on.
+  pure-Rust crates terrio began on: its raster and vector models are adapted from `wbraster` and
+  `wbvector`, and `wbprojection` supplies the optional CRS fallback.
 - [GDAL](https://gdal.org), by Frank Warmerdam, Even Rouault and hundreds of contributors over more
   than twenty-five years. terrio's commands, options and much of its behavior follow GDAL's; many
   of its algorithms and drivers are ports of GDAL code (contours, nodata filling, gridding,
@@ -360,8 +364,9 @@ and data terrio adapts from them:
   If terrio is useful to you, please consider
   [sponsoring GDAL](https://gdal.org/en/stable/sponsors/index.html).
 - [PROJ](https://proj.org) and [PDAL](https://pdal.io), with GDAL the reference terrio tests
-  against; its projections are ported from PROJ, its point cloud filters follow PDAL's (the cloth
-  simulation filter of Zhang et al., 2016, is a port of the CSF code PDAL vendors).
+  against: its projections and grid handling are ported from PROJ, and many of its point cloud
+  filters are ports of PDAL's, most of them by Bradley J. Chambers (the cloth simulation filter
+  of Zhang et al., 2016, is a port of the CSF code PDAL vendors).
 - The [JTS Topology Suite](https://github.com/locationtech/jts), the source of terrio's
   simplification, hull and tile-validity ports; [GEOS](https://libgeos.org), their executable
   behavior reference; and [GeoRust](https://georust.org)'s `geo`, which
@@ -369,9 +374,12 @@ and data terrio adapts from them:
 - The [EPSG Geodetic Parameter Dataset](https://epsg.org) of IOGP and Esri's
   [projection engine data](https://github.com/Esri/projection-engine-db-doc), for the coordinate
   reference systems.
-- [rasterio](https://rasterio.readthedocs.io), [xarray](https://xarray.dev) and
-  [rioxarray](https://corteva.github.io/rioxarray), whose APIs the Python package follows and
-  whose code parts of it are adapted from.
+- [rasterio](https://rasterio.readthedocs.io) (Sean Gillies and contributors),
+  [xarray](https://xarray.dev) and [rioxarray](https://corteva.github.io/rioxarray) (Alan Snow
+  and contributors), whose APIs the Python package follows and whose code parts of it are
+  adapted from.
+- Code adapted from other projects, among them libjpeg-turbo, libdeflate, Eigen, exactextract,
+  ras-commander and the PDAL-vendored nanoflann, each attributed in [NOTICE](NOTICE).
 - The pure-Rust crates terrio reads and writes its formats with, among them `tiff`, `png`,
   `jpeg-decoder`, `openjp2`, `rusty_av1d`, `jxl-oxide`, `lerc-reader`, `flatgeobuf`, Apache Arrow and
   Parquet, `netcdf-reader`, `hdf5-reader`, `laz` and `e57`; and clap, rayon, serde, PyO3 and

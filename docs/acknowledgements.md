@@ -2,18 +2,6 @@
 
 terrio stands on the work of many projects and their authors. Thank you to all of them.
 
-The lossy WebP regression fixture adapts the seeded image reproduction supplied by
-[gmoralessanchez in issue #973](https://github.com/opengeos/terrio/issues/973), under
-Terrio's MIT license.
-
-The corrected private VP8 encoder adapts the MIT-licensed lossy encoder from
-[webp-rust 0.3.2](https://github.com/mith-mmk/webp-rust) by MITH@mmk. The existing
-dependency supplies its decoder tables; see `NOTICE` for the adapted files.
-
-The corrected private JPEG XL encoder adapts the lossless encoder of
-[zune-jpegxl 0.5.2](https://crates.io/crates/zune-jpegxl) by the zune-image developers, under
-the MIT option of its license; see `NOTICE` for the adapted files.
-
 terrio is released under the MIT License, except its point cloud eigensolver
 (`pointcloud/filters/selfadjoint.rs`), a port of Eigen under MPL-2.0, and its
 coverage-weighted median (`ops/zonal_weighted_median.rs`), adapted from exactextract
@@ -33,15 +21,16 @@ licenses.
 
 ## Whitebox
 
-terrio began on the pure-Rust format libraries of
-[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) by John Lindsay:
+terrio started from the pure-Rust format libraries of
+[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) by John Lindsay, and still
+builds on them:
 [`wbraster`](https://crates.io/crates/wbraster), [`wbvector`](https://crates.io/crates/wbvector) and
 [`wbprojection`](https://crates.io/crates/wbprojection). They made a C-free geospatial library in
 Rust a realistic goal. terrio's in-memory raster model (`crates/terrio/src/raster/`), legacy
 AIG/DTED/GRASS ASCII/PCRaster/Esri ASCII codecs and declaration preflight reader are adapted from
 `wbraster 0.2.1`, and its in-memory vector model (`crates/terrio/src/vector/`) is adapted from
-`wbvector 0.1.6`, both under the MIT license (see `NOTICE`); `wbprojection` remains a direct
-dependency.
+`wbvector 0.1.6`, both under the MIT license (see `NOTICE`). The optional `crs-fallback` feature,
+enabled by default, uses `wbprojection` for WKT, netCDF grid mappings and EPSG identification.
 
 ## GDAL
 
@@ -145,6 +134,12 @@ point/segment helpers, pinned to commit `3460207216f3091cd7f72d48d6ddd1b561b2b8f
 under the Eclipse Distribution License 1.0 (BSD-3-Clause). The file headers and
 `NOTICE` name the source files and retain their copyright notices.
 
+Polygon coverage simplification ports JTS's shared-edge topology construction,
+TPVW corner removal and ring rebuilding from commit
+`3460207216f3091cd7f72d48d6ddd1b561b2b8fd`, using the Eclipse Distribution License
+1.0 (BSD-3-Clause). Its source header, NOTICE entries and JTS provenance document
+retain exact source paths and copyright notices.
+
 ## The EPSG dataset and Esri's projection data
 
 terrio's EPSG table and datum names (`crates/terrio-crs/data/epsg.tsv.zst` and `datums.tsv.zst`) are
@@ -164,28 +159,22 @@ published [`FeatureCollection.proto`](https://github.com/Esri/arcgis-pbf), copyr
 the Apache License 2.0. It follows the message and field numbers that file defines; no code is copied
 from it.
 
-## libdeflate
+## ras-commander and ras2cng
 
-terrio's GeoTIFF and COG writers compress Deflate chunks with a Rust port of
-[libdeflate](https://github.com/ebiggers/libdeflate)'s level 6 compressor
-(`crates/terrio/src/deflate_compress.rs`, copyright 2016 Eric Biggers, MIT). The level parameters,
-parsers, block splitting and coding follow that implementation. Levels 6–9 also probe a bounded
-number of periodic-run boundaries to improve repeating categorical rasters. Compressed bytes can
-therefore differ from libdeflate's; decoded raster values and metadata are checked independently
-with GDAL 3.13.3. At every level, the searches over a GeoTIFF or COG chunk's rows also examine the
-position one row back.
-
-Deflate chunks of GeoTIFF files and Zarr arrays are decompressed with a Rust port of libdeflate
-1.27's decompressor (`crates/terrio/src/deflate_decompress.rs`, copyright 2016 Eric Biggers and 2026
-Google LLC, MIT): its decode tables, with entries of two symbols, and its main loop. Reading a stream
-in parts is Terrio's addition.
-
-## ras2cng
-
-terrio's area-matched overviews (`OVERVIEW_RESAMPLING=AREA_MATCHED`,
+Both projects are by William M. Katzenmeyer (CLB Engineering). terrio reads HEC-RAS files with
+the HDF engine of [ras-commander](https://github.com/gpt-cmdr/ras-commander),
+[`ras-commander-fast-hdf`](https://crates.io/crates/ras-commander-fast-hdf), and its HEC-RAS
+comparison script (`scripts/hecras_oracle.py`) is adapted from ras-commander. terrio's
+area-matched overviews (`OVERVIEW_RESAMPLING=AREA_MATCHED`,
 `crates/terrio/src/drivers/area_matched.rs`) are translated from
 [ras2cng](https://github.com/gpt-cmdr/ras2cng)'s `build_area_matched_overviews`
 (copyright 2024 William M. Katzenmeyer, P.E., C.F.M. / CLB Engineering, MIT).
+
+## exactextract
+
+Coverage-weighted medians adapt the interpolated weighted quantiles of
+[exactextract](https://github.com/isciences/exactextract) (ISciences, Apache-2.0).
+Polygon coverage fractions use Terrio's existing pure-Rust geo topology engine.
 
 ## fdlibm
 
@@ -199,10 +188,46 @@ them, falling back to the platform's functions wherever the two could round diff
 
 terrio's Python package borrows its shape from [rasterio](https://rasterio.readthedocs.io),
 [xarray](https://xarray.dev) and [rioxarray](https://corteva.github.io/rioxarray), so that code
-written for them carries over. `terrio.rio` follows rasterio's API and several of its algorithms
-(BSD-3-Clause, copyright Mapbox), and `terrio.xarray` is adapted from rioxarray (Apache-2.0).
+written for them carries over. `terrio.rio` follows the API Sean Gillies and the rasterio
+contributors designed, and several of its algorithms (BSD-3-Clause, copyright Mapbox);
+`terrio.xarray` is adapted from rioxarray, by Alan Snow and the rioxarray contributors
+(Apache-2.0).
+
 The cubic method of `interpolate_na` (`crates/terrio/src/ops/interpolate_na.rs`) is translated
 from [SciPy](https://scipy.org)'s Clough-Tocher interpolator (BSD-3-Clause).
+
+## Codecs ported into terrio
+
+- JPEG encoding and decoding port the colour conversion, chroma downsampling and upsampling,
+  integer FDCT and IDCT, reciprocal quantization, Huffman coding, restart marker resynchronization
+  and progressive block smoothing of [libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the
+  IJG License (this software is based in part on the work of the Independent JPEG Group).
+- The GeoTIFF and COG writers compress Deflate chunks with a Rust port of
+  [libdeflate](https://github.com/ebiggers/libdeflate)'s level 6 compressor
+  (`crates/terrio/src/deflate_compress.rs`, copyright 2016 Eric Biggers, MIT). The level
+  parameters, parsers, block splitting and coding follow that implementation. Levels 6–9 also
+  probe a bounded number of periodic-run boundaries to improve repeating categorical rasters, and
+  at every level the searches over a chunk's rows also examine the position one row back, so
+  compressed bytes can differ from libdeflate's; decoded values are checked with GDAL 3.13.3.
+- The lossy WebP (VP8) encoder adapts the MIT-licensed encoder of
+  [webp-rust 0.3.2](https://github.com/mith-mmk/webp-rust) by MITH@mmk.
+- The JPEG XL encoder adapts the lossless encoder of
+  [zune-jpegxl 0.5.2](https://crates.io/crates/zune-jpegxl) by the zune-image developers, under
+  the MIT option of its license.
+
+Deflate chunks of GeoTIFF files and Zarr arrays are decompressed with a Rust port of libdeflate
+1.27's decompressor (`crates/terrio/src/deflate_decompress.rs`, copyright 2016 Eric Biggers and 2026
+Google LLC, MIT): its decode tables, with entries of two symbols, and its main loop. Reading a stream
+in parts is Terrio's addition.
+
+Lossy WebP decoding on x86-64 adapts the frame decoder of
+[image-webp 0.2.5](https://github.com/image-rs/image-webp) (MIT) and the SSE2 prediction,
+transform, loop filter and colour conversion of
+[libwebp 1.6.0](https://chromium.googlesource.com/webm/libwebp) (BSD-3-Clause); see `NOTICE` for
+the source files.
+
+`NOTICE` lists the adapted source files. The lossy WebP regression fixture adapts the seeded image
+reproduction supplied by [gmoralessanchez in issue #973](https://github.com/opengeos/terrio/issues/973).
 
 ## Pure-Rust codecs and format crates
 
@@ -223,6 +248,8 @@ terrio reads and writes its formats with these crates, among others:
 | [`quick-xml`](https://crates.io/crates/quick-xml) | KML, GPX and other XML formats |
 | [`laz`](https://crates.io/crates/laz) | LAZ and COPC, a port of [LASzip](https://laszip.org) |
 | [`e57`](https://crates.io/crates/e57) | E57 laser scans |
+| [`acadrust`](https://github.com/hakanaktt/acadrust) (MPL-2.0), with DWG codecs ported from Albert Domenech's [ACadSharp](https://github.com/DomCR/ACadSharp) | DWG and DXF |
+| [`ras-commander-fast-hdf`](https://crates.io/crates/ras-commander-fast-hdf) | HEC-RAS geometry and plan files |
 | [`delaunator`](https://crates.io/crates/delaunator) | Delaunay triangulation |
 
 ## Tooling
@@ -238,30 +265,6 @@ The additional-CA TLS transport adapts the MIT-licensed rustls connector and
 transport adapter from [ureq 3.5.1](https://github.com/algesten/ureq) by
 Martin Algesten. Its custom verifier retains Mozilla-applied trust-anchor
 constraints while adding private roots; see `NOTICE` for the source files.
-
-JPEG encoding and decoding port the colour conversion, chroma downsampling and upsampling,
-integer FDCT and IDCT, reciprocal quantization, Huffman coding, restart marker resynchronization
-and progressive block smoothing of [libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the
-IJG License (this software is based in part on the work of the Independent JPEG Group); see
-`NOTICE` for the source files.
-
-Lossy WebP decoding on x86-64 adapts the frame decoder of
-[image-webp 0.2.5](https://github.com/image-rs/image-webp) (MIT) and the SSE2 prediction,
-transform, loop filter and colour conversion of
-[libwebp 1.6.0](https://chromium.googlesource.com/webm/libwebp) (BSD-3-Clause); see `NOTICE` for
-the source files.
-
-Polygon coverage simplification ports JTS's shared-edge topology construction,
-TPVW corner removal and ring rebuilding from commit
-`3460207216f3091cd7f72d48d6ddd1b561b2b8fd`, using the Eclipse Distribution License
-1.0 (BSD-3-Clause). Its source header, NOTICE entries and JTS provenance document
-retain exact source paths and copyright notices.
-
-## exactextract
-
-Coverage-weighted medians adapt the interpolated weighted quantiles of
-[exactextract](https://github.com/isciences/exactextract) (ISciences, Apache-2.0).
-Polygon coverage fractions use Terrio's existing pure-Rust geo topology engine.
 
 ## ili2db
 

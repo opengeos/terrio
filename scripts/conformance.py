@@ -5943,7 +5943,7 @@ def markdown(suites, ctx, vers):
         "Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.",
         "",
         "See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.",
-        "Write fresh reports under the build directory; docs/conformance.md retains a historical snapshot.",
+        "Write fresh reports under the build directory; docs/conformance.md contains a dated CI snapshot.",
         "",
         f"Generated on {datetime.date.today().isoformat()} with " + ", ".join(f"{name} {v}" for name, v in vers) + ".",
         "",
