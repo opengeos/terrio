@@ -51,6 +51,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader
 use parquet::arrow::arrow_writer::{ArrowLeafColumn, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
@@ -483,7 +484,7 @@ pub(crate) fn open_sparse_epsg_only(
     columns: Option<&[String]>,
 ) -> Result<ParquetStream> {
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(file.prefetch(ranges)?) };
-    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns)
+    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns, false)
 }
 
 /// Announces the byte ranges about to be read, to readers whose bytes the caller fetches.
@@ -579,7 +580,7 @@ pub(crate) fn open_remote(path: &str, bbox: Option<(f64, f64, f64, f64)>, batch_
         }
         Ok(())
     };
-    let stream = ParquetStream::open(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None)?;
+    let stream = ParquetStream::open_with::<true, _>(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None, true)?;
     Ok(Some(stream.with_prefetcher(remote_prefetch)))
 }
 
@@ -626,12 +627,16 @@ impl ParquetStream {
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
     ) -> Result<Self> {
-        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns)
+        // Bytes the caller fetches are announced by whole column chunks: the page index would only
+        // be one more read.
+        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns, prefetch.is_none())
     }
 
     /// As [`Self::open`], with the layer's CRS resolved by the CRS engine (`ENGINE`), or reduced
     /// to the EPSG code the file's `crs` names (see [`epsg_only_crs`]). The choice is made at
-    /// compile time, so a build that only opens files without the engine leaves it out.
+    /// compile time, so a build that only opens files without the engine leaves it out. With
+    /// `page_index`, a read with a filter loads the file's offset index, when it has a sound one, to
+    /// skip the pages without a row in the rectangle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with<const ENGINE: bool, R: parquet::file::reader::ChunkReader + 'static>(
         open: impl Fn() -> Result<R>,
@@ -641,6 +646,7 @@ impl ParquetStream {
         batch_size: usize,
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
+        page_index: bool,
     ) -> Result<Self> {
         let bbox = bbox.map(super::corners_extent);
         let err = |e: &dyn std::fmt::Display| Error::InvalidData(format!("Parquet: {e}"));
@@ -692,7 +698,7 @@ impl ParquetStream {
         // With a filter: the row groups whose statistics overlap it, then the rows that do.
         let mut row_selection = None;
         let mut fids: Option<Vec<u64>> = None;
-        let meta = builder.metadata().clone();
+        let mut meta = builder.metadata().clone();
         let mut groups: Vec<usize> = match row_groups {
             Some(g) => {
                 let mut g = g.to_vec();
@@ -709,6 +715,9 @@ impl ParquetStream {
             let (kept_groups, selected, kept) =
                 select_rows(&builder, SharedInput(Arc::new(open()?)), covering, geom_index, &encoding, rect, &groups, prefetch)?;
             groups = kept_groups;
+            if page_index && !groups.is_empty() {
+                meta = with_offset_index(meta, &input, &groups);
+            }
             row_selection = Some(selected);
             fids = Some(kept);
         } else if row_groups.is_some() {
@@ -1187,6 +1196,35 @@ pub(super) fn geometry_meets(g: &Geometry, (x0, y0, x1, y1): (f64, f64, f64, f64
     let finite = |v: f64, at: f64| if v.is_finite() { v } else { at };
     crate::ops::vector_filter::SpatialFilter::rect((finite(x0, b.min_x), finite(y0, b.min_y), finite(x1, b.max_x), finite(y1, b.max_y)))
         .intersects(g)
+}
+
+/// `meta` with the file's offset index, which tells where each page of a column chunk is: `meta` as
+/// it is when the file has none, or one that cannot be read or does not describe the chunks of
+/// `groups`. The chunks are read whole then, as the index is only there to read less.
+pub(super) fn with_offset_index<T: parquet::file::reader::ChunkReader>(
+    meta: Arc<ParquetMetaData>,
+    input: &T,
+    groups: &[usize],
+) -> Arc<ParquetMetaData> {
+    if groups.iter().all(|&g| meta.row_group(g).columns().iter().all(|c| c.offset_index_offset().is_none())) {
+        return meta;
+    }
+    let mut reader = ParquetMetaDataReader::new_with_metadata(meta.as_ref().clone()).with_offset_index_policy(PageIndexPolicy::Optional);
+    let Ok(indexed) = reader.read_page_indexes(input).and_then(|()| reader.finish()) else { return meta };
+    let sound = groups.iter().all(|&g| {
+        let index = indexed.page_index_for_row_group(g);
+        let rows = indexed.row_group(g).num_rows();
+        indexed.row_group(g).columns().iter().enumerate().all(|(leaf, chunk)| {
+            let (start, len) = chunk.byte_range();
+            index.offset_index(leaf).map(|o| o.page_locations()).is_none_or(|pages| {
+                super::geoparquet_arrow::pages_fill_chunk(pages, start, len)
+                    && pages.first().is_some_and(|p| p.first_row_index == 0)
+                    && pages.last().is_some_and(|p| p.first_row_index < rows)
+                    && pages.is_sorted_by_key(|p| p.first_row_index)
+            })
+        })
+    });
+    if sound { Arc::new(indexed) } else { meta }
 }
 
 /// The row groups and rows a bounding-box filter keeps, with the file row numbers of the kept
