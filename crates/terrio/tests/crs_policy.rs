@@ -302,3 +302,52 @@ fn reused_transformer_stays_quiet_on_error_and_warns_on_later_success() {
     assert!(t.transform_geometry(&valid).is_ok());
     assert!(terrio::warnings::take().is_empty());
 }
+
+/// A region warp tells the regions the strict options refuse from those that do not transform, never
+/// takes one for the other when several threads share it, and still warps the other regions.
+#[test]
+fn a_region_that_needs_a_missing_grid_is_refused_alone() {
+    use terrio::ops::warp::{GridSource, RegionWarp, suggested_grid_with_options};
+    terrio::crs::set_grid_search_paths(Some(vec![]));
+    terrio::crs::set_network_enabled(Some(false));
+    let (utm, gk) = (SpatialRef::from_epsg(25832).unwrap(), SpatialRef::from_epsg(31467).unwrap());
+    let gt = [350_000.0, 10_000.0, 0.0, 6_200_000.0, 0.0, -10_000.0];
+    let strict = TransformOptions { only_best: true, ..Default::default() };
+    // Eastings of Gauss-Kruger zone 3 are 3,000 km more than UTM's.
+    let dst_gt = [3_350_000.0, 10_000.0, 0.0, 6_200_000.0, 0.0, -10_000.0];
+    // Exact: a point interpolated between two others is not checked by itself.
+    let warp = |options: &TransformOptions| {
+        RegionWarp::new((100, 100), gt, &utm, &gk, dst_gt, terrio::ops::Resampling::Nearest, 0.0, terrio::DataType::U8, vec![None], None)
+            .and_then(|w| w.with_transform_options(&utm, &gk, options))
+            .unwrap()
+    };
+    // In Germany, which the grid covers, and in Belarus.
+    let (inside, outside) = ((21, 26, 4, 4), (90, 40, 4, 4));
+    let expected = warp(&TransformOptions::default()).source_window(outside);
+    assert!(expected.is_some_and(|w| w.2 > 0));
+    let warp = warp(&strict);
+    let refused = |inside| warp.source_window_checked(inside).unwrap_err().to_string().contains("ONLY_BEST=YES");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert!((0..50).all(|_| refused(inside))));
+        }
+        // Refused with the others or not, but never of another window.
+        s.spawn(|| assert!((0..50).all(|_| warp.source_window_checked(outside).map_or(true, |w| w == expected))));
+    });
+    for _ in 0..2 {
+        let window = warp.source_window_checked(outside).unwrap().unwrap();
+        assert_eq!(Some(window), expected);
+        let data = terrio::raster::RasterData::U8(vec![7; window.2 * window.3]);
+        assert_eq!(warp.warp(outside, window, &data, None, 0.0, false).unwrap().1, vec![true; 16]);
+        assert!(refused(inside));
+    }
+    // A part of the extent, or all of it.
+    for (size, gt) in
+        [(25, [350_000.0, 25_000.0, 0.0, 6_200_000.0, 0.0, -25_000.0]), (5, [565_000.0, 1000.0, 0.0, 5_935_000.0, 0.0, -1000.0])]
+    {
+        let suggest =
+            |options: &TransformOptions| suggested_grid_with_options(size, size, GridSource::GeoTransform(gt), &utm, &gk, options);
+        assert!(suggest(&TransformOptions::default()).is_ok());
+        assert!(suggest(&strict).unwrap_err().to_string().contains("ONLY_BEST=YES"));
+    }
+}
