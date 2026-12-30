@@ -40,8 +40,8 @@ pixels) or \code{8L} (also connect diagonally across corners).}
 as data (\code{NaN} is still omitted).}
 
 \item{mask}{Optional \code{terrio_rast} of the size of \code{x}, or a path, matrix, or
-other input of \code{\link[=tr_raster]{tr_raster()}}, whose band 1 is zero (\code{FALSE} in a matrix)
-at pixels to omit and nonzero at pixels to include.}
+other input of \code{\link[=tr_raster]{tr_raster()}}, whose band 1 is zero (\code{FALSE} in a matrix) or
+\code{NA}/\code{NaN} at pixels to omit and nonzero at pixels to include.}
 
 \item{format}{Output vector format short name for \code{dst} (e.g. \code{"GPKG"},
 \code{"FlatGeobuf"}, \code{"GeoJSON"}); default from the file extension.}
@@ -68,11 +68,11 @@ Converts connected regions of equal-valued pixels in one raster band into a
 \code{gdal_polygonize} and Python's \code{terrio.polygonize()}).
 }
 \details{
-\code{tr_polygonize()} reads the entire input raster into memory today (including
-when \code{dst} is given). Polygon vertices lie on pixel corners, exterior rings
-run counter-clockwise, and interior holes run clockwise. Pixels that are
-\code{NaN}, nodata (unless \code{ignore_nodata = TRUE}), or \code{0} in \code{mask} are
-omitted. Complex bands are not supported.
+\code{tr_polygonize()} reads the entire input raster (and any \code{mask} raster) into
+memory today (including when \code{dst} is given). Polygon vertices lie on pixel
+corners, exterior rings run counter-clockwise, and interior holes run
+clockwise. Pixels that are \code{NaN}, nodata (unless \code{ignore_nodata = TRUE}), or
+\code{0} or \code{NA}/\code{NaN} in \code{mask} are omitted. Complex bands are not supported.
 }
 \examples{
 m <- matrix(c(1, 1, 2, 1, 1, 2, 3, 3, 3), 3, 3, byrow = TRUE)

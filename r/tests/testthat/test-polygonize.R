@@ -68,6 +68,11 @@ test_that("tr_polygonize supports ignore_nodata, masks, and self-masking", {
   num_mask <- matrix(c(1, NA, 0, 1), 2, 2, byrow = TRUE)
   expect_identical(as.data.frame(tr_polygonize(r, mask = num_mask))$DN, c(1L, 1L))
 
+  # NA in a numeric or logical mask must omit a valid (non-nodata) source pixel.
+  r_valid <- tr_raster(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857", datatype = "int16")
+  expect_identical(sort(as.data.frame(tr_polygonize(r_valid, mask = num_mask))$DN), c(1L, 4L))
+  expect_identical(sort(as.data.frame(tr_polygonize(r_valid, mask = matrix(c(TRUE, NA, FALSE, TRUE), 2, 2, byrow = TRUE)))$DN), c(1L, 4L))
+
   # Multi-band lazy mask uses band 1 only.
   mask_tif <- tempfile(fileext = ".tif")
   on.exit(unlink(mask_tif), add = TRUE)

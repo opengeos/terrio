@@ -1138,11 +1138,11 @@ tr_contour <- function(
 #' `gdal_polygonize` and Python's `terrio.polygonize()`).
 #'
 #' @details
-#' `tr_polygonize()` reads the entire input raster into memory today (including
-#' when `dst` is given). Polygon vertices lie on pixel corners, exterior rings
-#' run counter-clockwise, and interior holes run clockwise. Pixels that are
-#' `NaN`, nodata (unless `ignore_nodata = TRUE`), or `0` in `mask` are
-#' omitted. Complex bands are not supported.
+#' `tr_polygonize()` reads the entire input raster (and any `mask` raster) into
+#' memory today (including when `dst` is given). Polygon vertices lie on pixel
+#' corners, exterior rings run counter-clockwise, and interior holes run
+#' clockwise. Pixels that are `NaN`, nodata (unless `ignore_nodata = TRUE`), or
+#' `0` or `NA`/`NaN` in `mask` are omitted. Complex bands are not supported.
 #'
 #' @param x A `terrio_rast` or raster file path / URL.
 #' @param dst Optional output vector path. When given, the polygon layer is
@@ -1157,8 +1157,8 @@ tr_contour <- function(
 #' @param ignore_nodata Logical; when `TRUE`, polygonize declared nodata pixels
 #'   as data (`NaN` is still omitted).
 #' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix, or
-#'   other input of [tr_raster()], whose band 1 is zero (`FALSE` in a matrix)
-#'   at pixels to omit and nonzero at pixels to include.
+#'   other input of [tr_raster()], whose band 1 is zero (`FALSE` in a matrix) or
+#'   `NA`/`NaN` at pixels to omit and nonzero at pixels to include.
 #' @param format Output vector format short name for `dst` (e.g. `"GPKG"`,
 #'   `"FlatGeobuf"`, `"GeoJSON"`); default from the file extension.
 #' @param options Named list, named vector, or `"KEY=VALUE"` character strings
@@ -1200,8 +1200,9 @@ tr_polygonize <- function(
   if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
     stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
   }
-  if (!is.null(dst) && (file.exists(dst) || dir.exists(dst)) && !append && !overwrite) {
-    stop(sprintf("File already exists: %s (set `overwrite = TRUE` or `append = TRUE` to update it).", dst), call. = FALSE)
+  dst_str <- if (is.null(dst)) "" else path.expand(as.character(dst)[1L])
+  if (!is.null(dst) && (file.exists(dst_str) || dir.exists(dst_str)) && !append && !overwrite) {
+    stop(sprintf("File already exists: %s (set `overwrite = TRUE` or `append = TRUE` to update it).", dst_str), call. = FALSE)
   }
   if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
       band != floor(band) || band > .Machine$integer.max) {
@@ -1230,7 +1231,6 @@ tr_polygonize <- function(
   if (!is.null(mask) && !inherits(mask, "terrio_rast")) {
     mask <- tr_raster(mask)
   }
-  dst_str <- if (is.null(dst)) "" else as.character(dst)[1L]
   run_poly <- function(mask_h) {
     .with_rast_io(x, function(rh) {
       tr_polygonize_impl(
