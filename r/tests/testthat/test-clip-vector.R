@@ -38,19 +38,41 @@ test_that("tr_clip_vector() supports geometry, raster/vector like templates, and
   tr_write(r, tf_tif)
   expect_equal(as.numeric(tr_bounds(tr_clip_vector(v, like = r))), c(2, 2, 5, 5), tolerance = 1e-9)
   expect_equal(as.numeric(tr_bounds(tr_clip_vector(v, like = tf_tif))), c(2, 2, 5, 5), tolerance = 1e-9)
+  expect_equal(
+    as.numeric(tr_bounds(tr_clip_vector(v, like = "POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1))"))),
+    c(1, 1, 5, 5),
+    tolerance = 1e-9
+  )
 
   # Cross-CRS ext: clip UTM zone 10N polygon using WGS84 bbox without reprojecting input
   utm_box <- tr_vector(
     "POLYGON ((500000 4000000, 501000 4000000, 501000 4001000, 500000 4001000, 500000 4000000))",
     crs = "EPSG:32610"
   )
-  wgs_ext <- tr_bounds(tr_to_crs(
+  wgs_poly <- tr_to_crs(
     tr_vector("POLYGON ((500200 4000200, 500800 4000200, 500800 4000800, 500200 4000800, 500200 4000200))", crs = "EPSG:32610"),
     "EPSG:4326"
-  ))
+  )
+  wgs_ext <- tr_bounds(wgs_poly)
   c_utm <- tr_clip_vector(utm_box, ext = wgs_ext, crs = "EPSG:4326")
   expect_identical(tr_crs(c_utm)$epsg, 32610L)
   expect_equal(as.numeric(tr_bounds(c_utm)), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
+
+  # CRS-bearing ext (terrio_vect, terrio_rast, sf-style bbox) preserves its CRS when crs = NULL
+  # on both in-memory and path-backed x, and rejects conflicting explicit crs
+  utm_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(utm_fgb), add = TRUE)
+  tr_write(utm_box, utm_fgb)
+  wgs_rast <- tr_raster(matrix(1:4, 2, 2), ext = wgs_ext, crs = "EPSG:4326")
+  sf_bbox <- structure(
+    c(xmin = wgs_ext[["xmin"]], ymin = wgs_ext[["ymin"]], xmax = wgs_ext[["xmax"]], ymax = wgs_ext[["ymax"]]),
+    class = "bbox",
+    crs = structure(list(input = "EPSG:4326", wkt = tr_crs("EPSG:4326")$wkt), class = "crs")
+  )
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(utm_box, ext = wgs_poly))), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(utm_fgb, ext = wgs_rast))), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(utm_fgb, ext = sf_bbox))), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
+  expect_error(tr_clip_vector(utm_box, ext = wgs_rast, crs = "EPSG:3857"), "different CRS")
 })
 
 test_that("tr_clip_vector() handles like_layer, like_where, like_sql, warnings, and spatial filter", {
@@ -100,6 +122,61 @@ test_that("tr_clip_vector() handles like_layer, like_where, like_sql, warnings, 
   c_fgb <- tr_clip_vector(fgb, ext = c(xmin = 1, ymin = 1, xmax = 3, ymax = 3))
   expect_identical(as.data.frame(c_fgb)$id, 1L)
   expect_equal(as.numeric(tr_bounds(c_fgb)), c(1, 1, 3, 3), tolerance = 1e-9)
+  # When the clip region carries a CRS, the full file is read first and the invalid polygon errors
+  expect_error(tr_clip_vector(fgb, ext = c(xmin = 1, ymin = 1, xmax = 3, ymax = 3), crs = "EPSG:4326"))
+})
+
+test_that("tr_clip_vector() preserves whitespace layer names, multi-layer geometry selection, and geometry CRS checks", {
+  gpkg <- tempfile(fileext = ".gpkg")
+  on.exit(unlink(gpkg), add = TRUE)
+  tr_write(tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:4326", layer = "mask"), gpkg)
+  tr_polygonize(
+    tr_raster(matrix(1L, 1, 1), ext = c(xmin = 3, ymin = 3, xmax = 6, ymax = 6), crs = "EPSG:4326", datatype = "int16"),
+    dst = gpkg,
+    layer_name = " mask ",
+    append = TRUE
+  )
+
+  big <- tr_vector("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", crs = "EPSG:4326")
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(big, like = gpkg, like_layer = "mask"))), c(0, 0, 2, 2), tolerance = 1e-9)
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(big, like = gpkg, like_layer = " mask "))), c(3, 3, 6, 6), tolerance = 1e-9)
+  expect_equal(
+    as.numeric(tr_bounds(tr_clip_vector(gpkg, layer = " mask ", ext = c(xmin = 4, ymin = 4, xmax = 5, ymax = 5)))),
+    c(4, 4, 5, 5),
+    tolerance = 1e-9
+  )
+
+  # Multi-layer geometry requires layer selection; once selected, active layer is validated
+  multi_v <- tr_vector(gpkg)
+  expect_error(tr_clip_vector(big, geometry = multi_v), "layers")
+  sel_mask <- tr_vector(gpkg, layer = " mask ")
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(big, geometry = sel_mask))), c(3, 3, 6, 6), tolerance = 1e-9)
+
+  # Conflicting explicit crs vs geometry's own CRS errors instead of silent reinterpretation
+  expect_error(tr_clip_vector(big, geometry = sel_mask, crs = "EPSG:3857"), "different CRS")
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(big, geometry = sel_mask, crs = "EPSG:4326"))), c(3, 3, 6, 6), tolerance = 1e-9)
+})
+
+test_that("tr_clip_vector() preserves CRS of character-backed wk::wkt() objects", {
+  skip_if_not_installed("wk")
+  utm_box <- tr_vector(
+    "POLYGON ((500000 4000000, 501000 4000000, 501000 4001000, 500000 4001000, 500000 4000000))",
+    crs = "EPSG:32610"
+  )
+  wgs_clip_v <- tr_to_crs(
+    tr_vector("POLYGON ((500200 4000200, 500800 4000200, 500800 4000800, 500200 4000800, 500200 4000200))", crs = "EPSG:32610"),
+    "EPSG:4326"
+  )
+  wgs_wkt <- wk::as_wkt(wk::as_wkb(wgs_clip_v))
+  expect_identical(tr_crs(tr_clip_vector(wgs_wkt, ext = tr_bounds(wgs_clip_v)))$epsg, 4326L)
+
+  c_geom <- tr_clip_vector(utm_box, geometry = wgs_wkt)
+  expect_identical(tr_crs(c_geom)$epsg, 32610L)
+  expect_equal(as.numeric(tr_bounds(c_geom)), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
+
+  c_like <- tr_clip_vector(utm_box, like = wgs_wkt)
+  expect_identical(tr_crs(c_like)$epsg, 32610L)
+  expect_equal(as.numeric(tr_bounds(c_like)), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
 })
 
 test_that("tr_clip_vector() validates conflicting or missing arguments", {

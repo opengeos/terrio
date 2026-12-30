@@ -84,28 +84,38 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #' `gdal vector clip` and Python's `terrio.clip_vector()`).
 #'
 #' @details
-#' Clipping never reprojects `x`. When `crs` is given, only the clip region
-#' (`ext` or `geometry`) is transformed into the input layer's CRS. Points
-#' retain their coordinates, line cuts interpolate source Z/M coordinates, and
-#' clipped polygon topology is constructed in XY. Output feature IDs are
-#' sequential starting from 1. When `x` is a local FlatGeobuf, GeoPackage, or
-#' GeoParquet file and `crs` is `NULL`, only features intersecting the clip
-#' bounds are read from disk.
+#' Clipping never reprojects `x`. When a clip region carries a CRS (via `crs`,
+#' GeoJSON, or a CRS-bearing `ext`, `geometry`, or `like`), only the clip
+#' region is transformed into the input layer's CRS. Points retain their
+#' coordinates, line cuts interpolate source Z/M coordinates, and clipped
+#' polygon topology is constructed in XY. Output feature IDs are sequential
+#' starting from 1. When `x` is a local FlatGeobuf, GeoPackage, or GeoParquet
+#' file and the clip region carries no CRS of its own (for example, a plain
+#' numeric `ext` or WKT `geometry`/`like` with `crs = NULL`), only features
+#' intersecting the clip bounds are read from disk (so features outside those
+#' bounds are not decoded or validated); when the clip region carries a CRS,
+#' the full input layer is read first so its CRS is known before transforming
+#' the region.
 #'
 #' @param x A `terrio_vect`, vector file path / URL, GeoJSON/WKT string, or any
 #'   vector object accepted by [tr_vector()].
 #' @param ext Optional extent: named numeric
-#'   `c(xmin = , ymin = , xmax = , ymax = )` or `terrio_bounds`.
+#'   `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()`,
+#'   `terrio_bounds`, `terrio_rast`, or `terrio_vect`. When `ext` carries a CRS
+#'   (`sf::st_bbox()`, `terrio_rast`, `terrio_vect`), its CRS is preserved
+#'   automatically.
 #' @param geometry Optional clipping polygon or multipolygon: WKT/GeoJSON
 #'   string, or a single-feature `terrio_vect` (or object accepted by
 #'   [tr_vector()]). GeoJSON defaults to `EPSG:4326`; WKT defaults to the
 #'   CRS of `x`.
 #' @param like Optional template: a `terrio_rast`, `terrio_vect`, raster or
-#'   vector path/URL, or GeoJSON/WKT string. Vector template polygons are
-#'   unioned (non-polygonal features are skipped with a warning); raster
-#'   templates use their bounds from metadata without reading pixels.
+#'   vector path/URL, GeoJSON/WKT string, or object accepted by [tr_vector()].
+#'   Vector template polygons are unioned (non-polygonal features are skipped
+#'   with a warning); raster templates use their bounds from metadata without
+#'   reading pixels.
 #' @param crs Optional CRS string for `ext` or `geometry`, transforming the
-#'   clip region into the CRS of `x`. Cannot be combined with `like`.
+#'   clip region into the CRS of `x`. Cannot be combined with `like`, and raises
+#'   an error if `ext` or `geometry` already carries a different CRS.
 #' @param layer Optional input layer name when `x` has multiple layers.
 #' @param like_layer Optional layer name in a vector `like` template.
 #' @param like_where Optional OGR SQL `WHERE` filter for a vector `like`
@@ -138,15 +148,58 @@ tr_clip_vector <- function(
   like_where_str <- .scalar_str(like_where, "like_where", allow_null = TRUE)
   like_sql_str <- .scalar_str(like_sql, "like_sql", allow_null = TRUE)
 
-  ext_vec <- if (is.null(ext)) numeric() else .ext_internal(ext, "ext")
+  is_plain_str <- function(v) {
+    !inherits(v, c("wk_vctr", "wk_rcrd")) &&
+      is.character(v) && length(v) == 1L && !is.na(v) && nzchar(trimws(v))
+  }
+
+  ext_vec <- numeric()
+  if (!is.null(ext)) {
+    if (inherits(ext, "terrio_vect")) {
+      ext_layers <- .vect_handle(ext)$layer_names()
+      if (!.vect_layer_selected(ext) && length(ext_layers) > 1L) {
+        stop(
+          sprintf(
+            "`ext` has %d layers (%s); select one with `tr_vector(ext, layer = ...)`.",
+            length(ext_layers),
+            paste(ext_layers, collapse = ", ")
+          ),
+          call. = FALSE
+        )
+      }
+    }
+    ext_vec <- .ext_internal(ext, "ext")
+    ext_crs <- .extent_crs_str(ext)
+    if (nzchar(ext_crs)) {
+      if (is.null(crs)) {
+        crs_str <- ext_crs
+      } else if (!.same_crs(tr_crs(ext_crs), tr_crs(crs_str))) {
+        stop(
+          "`ext` already carries a different CRS than `crs`; omit `crs` or transform `ext` first.",
+          call. = FALSE
+        )
+      }
+    }
+  }
 
   geom_text <- ""
   geom_h <- NULL
   if (!is.null(geometry)) {
-    if (is.character(geometry) && length(geometry) == 1L && !is.na(geometry) && nzchar(trimws(geometry))) {
+    if (is_plain_str(geometry)) {
       geom_text <- geometry
     } else {
       gv <- if (inherits(geometry, "terrio_vect")) geometry else tr_vector(geometry)
+      gv_layers <- .vect_handle(gv)$layer_names()
+      if (!.vect_layer_selected(gv) && length(gv_layers) > 1L) {
+        stop(
+          sprintf(
+            "`geometry` has %d layers (%s); select one with `tr_vector(geometry, layer = ...)`.",
+            length(gv_layers),
+            paste(gv_layers, collapse = ", ")
+          ),
+          call. = FALSE
+        )
+      }
       geom_h <- .vect_handle(gv)
     }
   }
@@ -158,7 +211,7 @@ tr_clip_vector <- function(
   if (!is.null(like)) {
     if (inherits(like, "terrio_rast")) {
       like_rast_h <- .rast_handle(like)
-    } else if (is.character(like) && length(like) == 1L && !is.na(like) && nzchar(trimws(like))) {
+    } else if (is_plain_str(like)) {
       like_str <- if (startsWith(like, "~")) path.expand(like) else like
     } else {
       lv <- if (inherits(like, "terrio_vect")) like else tr_vector(like)
@@ -169,7 +222,7 @@ tr_clip_vector <- function(
 
   src_str <- ""
   src_h <- NULL
-  if (is.character(x) && length(x) == 1L && !is.na(x) && nzchar(trimws(x))) {
+  if (is_plain_str(x)) {
     src_str <- if (startsWith(x, "~")) path.expand(x) else x
   } else {
     sv <- .resolve_single_vect_layer(x, layer, "x")
@@ -199,6 +252,34 @@ tr_clip_vector <- function(
     like_rast_h
   )
   .new_terrio_vect(h)
+}
+
+.extent_crs_str <- function(ext) {
+  if (inherits(ext, c("terrio_rast", "terrio_vect"))) {
+    ci <- tr_crs(ext)
+    if (isTRUE(ci$is_empty)) return("")
+    if (nzchar(ci$wkt)) return(ci$wkt)
+    if (nzchar(ci$projjson)) return(ci$projjson)
+    return(ci$proj4)
+  }
+  if (inherits(ext, "bbox")) {
+    bb_crs <- attr(ext, "crs")
+    if (is.list(bb_crs) && is.character(bb_crs$wkt) && length(bb_crs$wkt) == 1L &&
+        !is.na(bb_crs$wkt) && nzchar(trimws(bb_crs$wkt))) {
+      return(bb_crs$wkt)
+    }
+    if (requireNamespace("sf", quietly = TRUE)) {
+      w <- sf::st_crs(ext)$wkt
+      if (is.character(w) && length(w) == 1L && !is.na(w) && nzchar(trimws(w))) {
+        return(w)
+      }
+    }
+    if (is.list(bb_crs) && is.character(bb_crs$input) && length(bb_crs$input) == 1L &&
+        !is.na(bb_crs$input) && nzchar(trimws(bb_crs$input))) {
+      return(bb_crs$input)
+    }
+  }
+  ""
 }
 
 #' Reproject and Resample a Raster (`terrio::ops::warp`)

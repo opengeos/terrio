@@ -1549,8 +1549,7 @@ pub fn tr_take_warnings_impl() -> savvy::Result<Sexp> {
 }
 
 fn opt_non_empty(s: &str) -> Option<String> {
-    let t = s.trim();
-    if t.is_empty() { None } else { Some(t.to_string()) }
+    if s.trim().is_empty() { None } else { Some(s.to_string()) }
 }
 
 // Clip vector features to a bbox, polygon geometry, or vector/raster template
@@ -1609,10 +1608,10 @@ pub fn tr_clip_vector_impl(
     } else if !geometry_text.trim().is_empty() {
         ClipRegion::parse(geometry_text, crs_opt).map_err(to_err)?
     } else if let Some(gv) = geometry_vect {
-        if gv.ds.layers.len() != 1 || gv.ds.layers[0].features.len() != 1 {
+        let lyr = gv.active_layer()?;
+        if lyr.features.len() != 1 {
             return Err(savvy::Error::new("`geometry` must contain exactly one polygonal feature"));
         }
-        let lyr = &gv.ds.layers[0];
         let Some(g) = &lyr.features[0].geometry else {
             return Err(savvy::Error::new("null clip geometry"));
         };
@@ -1620,8 +1619,16 @@ pub fn tr_clip_vector_impl(
             return Err(savvy::Error::new("`geometry` must contain a polygon or multipolygon feature"));
         }
         let mut r = ClipRegion::from_layer(lyr).map_err(to_err)?;
-        if crs_opt.is_some() {
-            r.crs = crs_opt;
+        if let Some(given_crs) = crs_opt {
+            match &r.crs {
+                Some(existing_crs) if !existing_crs.same_as(&given_crs) => {
+                    return Err(savvy::Error::new(
+                        "`geometry` already carries a different CRS than `crs`; omit `crs` or transform `geometry` with `tr_to_crs()`",
+                    ));
+                }
+                None => r.crs = Some(given_crs),
+                Some(_) => {}
+            }
         }
         r
     } else if let Some(lr) = like_rast {
@@ -1636,6 +1643,9 @@ pub fn tr_clip_vector_impl(
             let ds =
                 terrio::memory::open_vector_bytes(like_str.as_bytes().to_vec(), "template.geojson", &Default::default()).map_err(to_err)?;
             ClipRegion::from_layers(&ds.layers, &template).map_err(to_err)?
+        } else if terrio::memory::is_geometry_text(like_str) && !std::path::Path::new(like_str).is_file() {
+            let lyr = terrio::memory::parse_geometry_text(like_str, "template").map_err(to_err)?;
+            ClipRegion::from_layers(std::slice::from_ref(&lyr), &template).map_err(to_err)?
         } else {
             ClipRegion::from_path(like_str, &template).map_err(to_err)?
         }

@@ -21,7 +21,10 @@ tr_clip_vector(
 any vector object accepted by \code{\link{tr_vector}}.}
 
 \item{ext}{Optional extent: named numeric
-\code{c(xmin = , ymin = , xmax = , ymax = )} or \code{terrio_bounds}.}
+\code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()},
+\code{sf::st_bbox()}, \code{terrio_bounds}, \code{terrio_rast}, or
+\code{terrio_vect}. When \code{ext} carries a CRS (\code{sf::st_bbox()},
+\code{terrio_rast}, \code{terrio_vect}), its CRS is preserved automatically.}
 
 \item{geometry}{Optional clipping polygon or multipolygon: WKT/GeoJSON string,
 or a single-feature \code{terrio_vect} (or object accepted by
@@ -29,12 +32,15 @@ or a single-feature \code{terrio_vect} (or object accepted by
 to the CRS of \code{x}.}
 
 \item{like}{Optional template: a \code{terrio_rast}, \code{terrio_vect},
-raster or vector path/URL, or GeoJSON/WKT string. Vector template polygons
-are unioned (non-polygonal features are skipped with a warning); raster
-templates use their bounds from metadata without reading pixels.}
+raster or vector path/URL, GeoJSON/WKT string, or object accepted by
+\code{\link{tr_vector}}. Vector template polygons are unioned (non-polygonal
+features are skipped with a warning); raster templates use their bounds from
+metadata without reading pixels.}
 
 \item{crs}{Optional CRS string for \code{ext} or \code{geometry}, transforming
-the clip region into the CRS of \code{x}. Cannot be combined with \code{like}.}
+the clip region into the CRS of \code{x}. Cannot be combined with \code{like},
+and raises an error if \code{ext} or \code{geometry} already carries a
+different CRS.}
 
 \item{layer}{Optional input layer name when \code{x} has multiple layers.}
 
@@ -56,13 +62,18 @@ geometry, or vector/raster template (\verb{terrio::ops::vector_clip}, matching
 \verb{gdal vector clip} and Python's \verb{terrio.clip_vector()}).
 }
 \details{
-Clipping never reprojects \code{x}. When \code{crs} is given, only the clip
-region (\code{ext} or \code{geometry}) is transformed into the input layer's
-CRS. Points retain their coordinates, line cuts interpolate source Z/M
-coordinates, and clipped polygon topology is constructed in XY. Output feature
-IDs are sequential starting from 1. When \code{x} is a local FlatGeobuf,
-GeoPackage, or GeoParquet file and \code{crs} is \code{NULL}, only features
-intersecting the clip bounds are read from disk.
+Clipping never reprojects \code{x}. When a clip region carries a CRS (via
+\code{crs}, GeoJSON, or a CRS-bearing \code{ext}, \code{geometry}, or
+\code{like}), only the clip region is transformed into the input layer's CRS.
+Points retain their coordinates, line cuts interpolate source Z/M coordinates,
+and clipped polygon topology is constructed in XY. Output feature IDs are
+sequential starting from 1. When \code{x} is a local FlatGeobuf, GeoPackage,
+or GeoParquet file and the clip region carries no CRS of its own (for example,
+a plain numeric \code{ext} or WKT \code{geometry}/\code{like} with
+\code{crs = NULL}), only features intersecting the clip bounds are read from
+disk (so features outside those bounds are not decoded or validated); when the
+clip region carries a CRS, the full input layer is read first so its CRS is
+known before transforming the region.
 }
 \examples{
 v <- tr_vector("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", crs = "EPSG:4326")
