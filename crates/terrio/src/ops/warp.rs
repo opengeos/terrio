@@ -2343,8 +2343,12 @@ impl<'a> Plan<'a> {
                     ctx.collect_chunks(x, y, w, h, &mut chunks);
                     chunks.retain_mut(|c| c.cut(reach.output));
                 } else {
-                    let (x, y, w, h) = reach.output;
-                    ctx.collect_chunks(x, y, w, h, &mut chunks);
+                    let (rx, ry, rw, rh) = reach.output;
+                    let (left, top) = (x.max(rx), y.max(ry));
+                    let (right, bottom) = ((x + w).min(rx + rw), (y + h).min(ry + rh));
+                    if left < right && top < bottom {
+                        ctx.collect_chunks(left, top, right - left, bottom - top, &mut chunks);
+                    }
                 }
                 if ctx.resident && ctx.takes_whole_source() {
                     let (sx, sy, sw, sh) = reach.source;

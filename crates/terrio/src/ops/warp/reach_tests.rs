@@ -340,3 +340,21 @@ fn mosaic_lattices_keep_explicit_datum_shifts_separate() {
     };
     assert!(same_as_over_the_whole_output(&sources, &o, "same authority with an explicit datum shift") > 0);
 }
+
+#[test]
+fn mosaic_reach_keeps_the_suggested_window_of_the_first_source() {
+    let crs = SpatialRef::from_epsg(4326).unwrap();
+    let sources = [
+        sheet(DataType::F64, (40, 10), [80.0, 1.0, 0.0, 10.0, 0.0, -1.0], &crs, |_, _| 7.0),
+        sheet(DataType::F64, (40, 10), [-120.0, 1.0, 0.0, 10.0, 0.0, -1.0], &crs, |_, _| 11.0),
+    ];
+    let o = WarpOptions {
+        extent: Some((0.0, 0.0, 2880.0, 10.0)),
+        size: Some((80, 10)),
+        output_type: Some(DataType::F64),
+        resampling: Resampling::Nearest,
+        rpc_output_window: true,
+        ..Default::default()
+    };
+    same_as_over_the_whole_output(&sources, &o, "suggested first source window");
+}
