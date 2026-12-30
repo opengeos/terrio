@@ -1790,7 +1790,8 @@ impl WarpCallbackError {
 ///     to: Transformer options, as `gdalwarp -to`: the RPC transformer's `RPC_HEIGHT`,
 ///         `RPC_HEIGHT_SCALE`, `RPC_DEM`, `RPC_DEMINTERPOLATION`, `RPC_DEM_MISSING_VALUE`,
 ///         `RPC_DEM_SRS`, `RPC_DEM_APPLY_VDATUM_SHIFT`, `RPC_PIXEL_ERROR_THRESHOLD` and
-///         `RPC_MAX_ITERATIONS`.
+///         `RPC_MAX_ITERATIONS`, and the coordinate operation's `ALLOW_BALLPARK`, `ONLY_BEST` and
+///         `PROMOTE_TO_3D` (`YES` or `NO`); others raise `InvalidArgumentError`.
 ///     geoloc: Require geolocation-array metadata on each source.
 ///     geolocation: First source coordinate rasters: `x`, `y`, optional `srs`,
 ///         `pixel_offset`, `line_offset`, `pixel_step`, `line_step`, `pixel_center`.
@@ -1904,6 +1905,7 @@ fn warp(
     if let Some(c) = &cancel {
         c.check().py()?;
     }
+    terrio::__private::check_transformer_options(to.iter().flatten().map(|(k, _)| k.as_str()), &[]).py()?;
     let callback_error = WarpCallbackError::default();
     let mut o = WarpOptions {
         progress: progress.map(|callback| callback_error.callback(callback)),

@@ -1212,3 +1212,22 @@ fn a_sort_between_geoparquet_files_keeps_the_types_of_the_columns() {
         assert_eq!(got.list_types.len(), 1, "{name}");
     }
 }
+
+/// Issue 2482: a transformer option that `warp` does not read was ignored, a misspelt safeguard too.
+#[test]
+fn warp_refuses_transformer_options_it_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("dem.asc"), "ncols 3\nnrows 3\nxllcorner 10\nyllcorner 45\ncellsize 1\n1 2 3\n4 5 6\n7 8 9\n").unwrap();
+    let warp = |to: &str| run(&["warp", "dem.asc", "out.tif", "--s-srs", "EPSG:4326", "--t-srs", "EPSG:3857", "--to", to], d);
+    for to in ["COORDINATE_OPERATION=+proj=noop", "ONLYBEST=YES", "NOT_AN_OPTION=1"] {
+        let output = warp(to);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && stderr.contains("unsupported transformer option"), "{to}: {stderr}");
+        assert!(!d.join("out.tif").exists(), "{to}");
+    }
+    for to in ["only_best=YES", "ALLOW_BALLPARK=NO", "METHOD=GCP_POLYNOMIAL", "RPC_HEIGHT=100"] {
+        let output = warp(to);
+        assert!(output.status.success(), "{to}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}

@@ -421,6 +421,24 @@ def _gcp_args(gcps: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# The RPC options terrio's warp takes. GDAL, and so rasterio, ignores the others.
+_RPC_OPTION_NAMES = frozenset(
+    "RPC_" + name
+    for name in (
+        "HEIGHT",
+        "HEIGHT_SCALE",
+        "DEM",
+        "DEMINTERPOLATION",
+        "DEM_MISSING_VALUE",
+        "DEM_SRS",
+        "DEM_APPLY_VDATUM_SHIFT",
+        "PIXEL_ERROR_THRESHOLD",
+        "MAX_ITERATIONS",
+        "FOOTPRINT",
+    )
+)
+
+
 def _rpc_args(rpcs: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     """The RPC arguments of terrio's warp: GDAL's RPC items and the RPC transformer options.
 
@@ -434,7 +452,7 @@ def _rpc_args(rpcs: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     from terrio.rio.transform import _rpc_items, _rpc_options
 
-    opts = {k: v for k, v in kwargs.items() if str(k).upper().startswith("RPC_")}
+    opts = {k: v for k, v in kwargs.items() if str(k).upper() in _RPC_OPTION_NAMES}
     return {"rpc": _rpc_items(rpcs), "to": _rpc_options(opts)}
 
 

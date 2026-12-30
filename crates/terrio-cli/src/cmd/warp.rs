@@ -113,7 +113,9 @@ pub struct Args {
     /// A transformer option, as `gdalwarp -to` takes it: `RPC_HEIGHT=`, `RPC_HEIGHT_SCALE=`,
     /// `RPC_DEM=`, `RPC_DEMINTERPOLATION=near|bilinear|cubic`, `RPC_DEM_MISSING_VALUE=`,
     /// `RPC_DEM_SRS=`, `RPC_DEM_APPLY_VDATUM_SHIFT=`, `RPC_PIXEL_ERROR_THRESHOLD=`,
-    /// `RPC_MAX_ITERATIONS=`, or `METHOD=RPC` (as `--rpc`).
+    /// `RPC_MAX_ITERATIONS=`, `METHOD=RPC` (as `--rpc`), `METHOD=GEOLOC_ARRAY` (as `--geoloc`), or a
+    /// coordinate operation option: `ALLOW_BALLPARK=YES|NO`, `ONLY_BEST=YES|NO`,
+    /// `PROMOTE_TO_3D=YES|NO`. Others are refused.
     #[arg(long = "to", value_name = "KEY=VALUE")]
     transformer_options: Vec<String>,
     /// A warp option, as `gdalwarp -wo` takes it: `SOURCE_EXTRA=n`, `SAMPLE_STEPS=ALL`,
@@ -132,6 +134,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     let pair = |v: &Option<Vec<f64>>| v.as_ref().map(|v| (v[0], v[1]));
     let to: Vec<(String, String)> =
         super::convert::key_values(&a.transformer_options)?.into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v.to_string())).collect();
+    terrio::__private::check_transformer_options(to.iter().map(|(k, _)| k.as_str()), &["METHOD", "SRC_METHOD"])?;
     let wo: Vec<(String, String)> =
         super::convert::key_values(&a.warp_options)?.into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v.to_string())).collect();
     let option = |list: &[(String, String)], k: &str| list.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v.clone());

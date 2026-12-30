@@ -1243,8 +1243,9 @@ RPC transformer when they have neither a geotransform nor GCPs, or with `--rpc` 
 -rpc`). `--to KEY=VALUE` passes its options as `gdalwarp -to` does: `RPC_HEIGHT`,
 `RPC_HEIGHT_SCALE`, `RPC_DEM` (a DEM giving the ground height, read whole), `RPC_DEMINTERPOLATION`
 (`near`, `bilinear`, `cubic`), `RPC_DEM_MISSING_VALUE`, `RPC_DEM_SRS`,
-`RPC_DEM_APPLY_VDATUM_SHIFT`, `RPC_PIXEL_ERROR_THRESHOLD` and `RPC_MAX_ITERATIONS`. As `gdalwarp`
-for a source with RPCs, 5 more source pixels are read around each chunk, an RPC DEM makes the
+`RPC_DEM_APPLY_VDATUM_SHIFT`, `RPC_PIXEL_ERROR_THRESHOLD` and `RPC_MAX_ITERATIONS`. An option that
+`warp` does not read is refused, such as `COORDINATE_OPERATION` (`gdalwarp -ct`), which terrio has
+no equivalent of. As `gdalwarp` for a source with RPCs, 5 more source pixels are read around each chunk, an RPC DEM makes the
 transformations exact (`--et 0`) and samples every edge point, and a GeoTIFF output is warped only
 where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=ALL` and
 `--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps
@@ -4951,7 +4952,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.64"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.65"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

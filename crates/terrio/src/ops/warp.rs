@@ -274,6 +274,24 @@ pub(crate) fn grid_invariant_configured() -> bool {
     })
 }
 
+/// The coordinate operation options a warp's transformer options may hold.
+const COORDINATE_OPERATION_OPTIONS: [&str; 3] = ["ALLOW_BALLPARK", "ONLY_BEST", "PROMOTE_TO_3D"];
+
+/// Refuses the transformer options (`gdalwarp -to`) that a warp does not read, so that a misspelt
+/// `ONLY_BEST`, or an option of GDAL's that terrio lacks (`COORDINATE_OPERATION`), is not lost.
+/// `others` are the ones the caller reads itself.
+pub(crate) fn check_transformer_options<'a>(names: impl IntoIterator<Item = &'a str>, others: &[&str]) -> Result<()> {
+    let supported = || others.iter().chain(&COORDINATE_OPERATION_OPTIONS).chain(&super::rpc::RpcOptions::NAMES).copied();
+    for name in names {
+        // `RpcOptions::from_options` refuses `RPC_FOOTPRINT` itself.
+        if !supported().chain(["RPC_FOOTPRINT"]).any(|s| s.eq_ignore_ascii_case(name)) {
+            let supported = supported().collect::<Vec<_>>().join(", ");
+            return Err(Error::InvalidArgument(format!("unsupported transformer option '{name}' (supported: {supported})")));
+        }
+    }
+    Ok(())
+}
+
 /// Options for [`warp`], named after `gdalwarp`'s.
 #[derive(Debug, Clone)]
 pub struct WarpOptions {

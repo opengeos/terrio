@@ -6931,3 +6931,20 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
     assert!(split.band_metadata.is_empty() || split.band_metadata[0].description.is_none());
     assert_eq!(scales(&split), vec![(None, None); 2]);
 }
+
+#[test]
+fn transformer_options_nothing_reads_are_refused() {
+    let check = |name: &str| super::check_transformer_options([name], &["METHOD"]);
+    for name in ["ONLY_BEST", "allow_ballpark", "PROMOTE_TO_3D", "RPC_HEIGHT", "rpc_dem", "METHOD"] {
+        assert!(check(name).is_ok(), "{name}");
+    }
+    for name in super::COORDINATE_OPERATION_OPTIONS {
+        assert!(crate::crs::TransformOptions::from_strict_options(&[(name, "YES")]).is_ok(), "{name}");
+    }
+    for name in ["COORDINATE_OPERATION", "ONLYBEST", "RPC_HIEGHT", ""] {
+        let error = check(name).unwrap_err().to_string();
+        assert!(error.contains(&format!("unsupported transformer option '{name}' (supported: METHOD, ALLOW_BALLPARK")), "{error}");
+    }
+    assert!(super::check_transformer_options(["METHOD"], &[]).is_err());
+    assert!(super::check_transformer_options([], &[]).is_ok());
+}
