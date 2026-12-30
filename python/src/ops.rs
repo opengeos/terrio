@@ -1790,7 +1790,8 @@ impl WarpCallbackError {
 ///     to: Transformer options, as `gdalwarp -to`: the RPC transformer's `RPC_HEIGHT`,
 ///         `RPC_HEIGHT_SCALE`, `RPC_DEM`, `RPC_DEMINTERPOLATION`, `RPC_DEM_MISSING_VALUE`,
 ///         `RPC_DEM_SRS`, `RPC_DEM_APPLY_VDATUM_SHIFT`, `RPC_PIXEL_ERROR_THRESHOLD` and
-///         `RPC_MAX_ITERATIONS`.
+///         `RPC_MAX_ITERATIONS`, and the coordinate operation's `ALLOW_BALLPARK`, `ONLY_BEST` and
+///         `PROMOTE_TO_3D` (`YES` or `NO`); others raise `InvalidArgumentError`.
 ///     geoloc: Require geolocation-array metadata on each source.
 ///     geolocation: First source coordinate rasters: `x`, `y`, optional `srs`,
 ///         `pixel_offset`, `line_offset`, `pixel_step`, `line_step`, `pixel_center`.
@@ -1904,6 +1905,7 @@ fn warp(
     if let Some(c) = &cancel {
         c.check().py()?;
     }
+    terrio::__private::check_transformer_options(to.iter().flatten().map(|(k, _)| k.as_str()), &[]).py()?;
     let callback_error = WarpCallbackError::default();
     let mut o = WarpOptions {
         progress: progress.map(|callback| callback_error.callback(callback)),
@@ -2418,7 +2420,7 @@ pub struct PyRegionWarp {
 #[pymethods]
 impl PyRegionWarp {
     #[new]
-    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false))]
+    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false, transform_options=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2444,6 +2446,7 @@ impl PyRegionWarp {
         source_extra: Option<usize>,
         sample_steps_all: bool,
         resolve_working_type: bool,
+        transform_options: Option<std::collections::HashMap<String, String>>,
     ) -> PyResult<Self> {
         if !(sum_scale.is_finite() && sum_scale > 0.0) {
             return Err(invalid(format!("sum_scale must be a positive number, not {sum_scale}")));
@@ -2454,6 +2457,11 @@ impl PyRegionWarp {
         let periodic_longitude = periodic_longitude.unwrap_or_else(|| WarpOptions::default().periodic_longitude);
         let (src_srs, dst_srs) = (SpatialRef::parse_literal(src_crs).py()?, SpatialRef::parse_literal(dst_crs).py()?);
         let (resampling, dtype) = (Resampling::parse(resampling).py()?, terrio::ops::parse_data_type(dtype).py()?);
+        let transform_options = transform_options.map(|o| crate::rio::parse_transform_options(Some(o))).transpose()?;
+        let operation = |warp: RegionWarp| match &transform_options {
+            Some(o) => warp.with_transform_options(&src_srs, &dst_srs, o),
+            None => Ok(warp),
+        };
         if let (None, Some(rpc)) = (&gcps, rpc) {
             // RPCs georeference the source instead of `src_transform` (a DEM is read here).
             let rpc = crate::rio::parse_rpc(rpc)?;
@@ -2471,6 +2479,7 @@ impl PyRegionWarp {
                 src_nodata,
                 dst_nodata,
             )
+            .and_then(operation)
             .py()?;
             return Ok(Self {
                 bands,
@@ -2516,6 +2525,7 @@ impl PyRegionWarp {
                 dst_nodata,
             ),
         }
+        .and_then(operation)
         .py()?;
         Ok(Self {
             bands,
@@ -2542,7 +2552,7 @@ impl PyRegionWarp {
             c.check().py()?;
         }
         let inner = &self.inner;
-        let out = py.detach_value(|| inner.source_window(region))?;
+        let out = py.detach_result(|| inner.source_window_checked(region)).py()?;
         if let Some(c) = &cancel {
             c.check().py()?;
         }

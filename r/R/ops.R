@@ -139,7 +139,9 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   independent of tiling/windows, `FALSE` selects GDAL's chunk-dependent
 #'   sampling, and `NULL` (default) follows `TERRIO_WARP_GRID` / core default.
 #' @param transformer_options Optional named list, named vector, or `"KEY=VALUE"`
-#'   character strings of transformer options (matching `gdalwarp -to`).
+#'   character strings of transformer options (matching `gdalwarp -to`): the
+#'   `RPC_*` ones, `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
+#'   Unsupported keys error.
 #' @param warp_options Optional named list, named vector, or `"KEY=VALUE"`
 #'   character strings of warp options (matching `gdalwarp -wo`):
 #'   `SOURCE_EXTRA` (integer) and `SAMPLE_STEPS` (only `"ALL"` is accepted).

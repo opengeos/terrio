@@ -122,6 +122,7 @@ fn build_warp_options(
     }
     let nodata = |s: &str| if s.is_empty() { Ok(Nodata::Auto) } else { Nodata::parse(s).map_err(to_err) };
     let to_pairs = zip_pairs(to_keys, to_vals, "transformer_options")?;
+    terrio::__private::check_transformer_options(to_pairs.iter().map(|(k, _)| k.as_str()), &[]).map_err(to_err)?;
     let wo_pairs = zip_pairs(wo_keys, wo_vals, "warp_options")?;
     let mut opts = WarpOptions {
         src_srs: parse_srs_opt(src_crs)?,

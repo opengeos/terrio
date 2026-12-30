@@ -547,6 +547,18 @@ pub mod __private {
         crate::par::scoped_thread_limit()
     }
 
+    /// Refuses the transformer options of a warp (`gdalwarp -to`) that neither terrio nor the
+    /// binding or command, which reads `others` itself, knows.
+    pub fn check_transformer_options<'a>(names: impl IntoIterator<Item = &'a str>, others: &[&str]) -> crate::Result<()> {
+        crate::ops::warp::check_transformer_options(names, others)
+    }
+
+    /// Applies a transformer method (`gdalwarp -to METHOD=`) that reads the sources' own
+    /// georeferencing to a warp's options. Another method changes nothing.
+    pub fn apply_source_method(o: &mut crate::ops::warp::WarpOptions, paths: &[String], method: &str) -> crate::Result<()> {
+        crate::ops::warp::apply_source_method(o, paths, method)
+    }
+
     /// Refuses an output that is not a local file, for a binding or command that writes a VRT file
     /// itself or checks a VRT destination before opening its sources.
     pub fn ensure_local_output(path: &str) -> crate::Result<()> {

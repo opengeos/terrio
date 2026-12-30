@@ -115,7 +115,9 @@ independent of tiling/windows, \code{FALSE} selects GDAL's chunk-dependent
 sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core default.}
 
 \item{transformer_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
-character strings of transformer options (matching \code{gdalwarp -to}).}
+character strings of transformer options (matching \code{gdalwarp -to}): the
+\verb{RPC_*} ones, \code{ALLOW_BALLPARK}, \code{ONLY_BEST} and \code{PROMOTE_TO_3D}.
+Unsupported keys error.}
 
 \item{warp_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
 character strings of warp options (matching \code{gdalwarp -wo}):
