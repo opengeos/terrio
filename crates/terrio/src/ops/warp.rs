@@ -3450,8 +3450,8 @@ fn warp_paths_with_alpha_bits(paths: &[String], o: &WarpOptions, dst_alpha_bits:
 /// Warps rasters as [`warp`] does and writes the output to `path`. A single source without a
 /// cutline is read a chunk at a time (the source window each chunk of the output needs), and a
 /// GeoTIFF output written as its rows are done: neither is held whole. Otherwise (and when
-/// `path` is the source) the output is held whole, and the sources are read as by [`warp_sources`]. Without `o.gcps` and `o.rpc`, a first source
-/// with no geotransform is georeferenced by its GCPs (else its RPCs), as `gdalwarp` does.
+/// `path` is the source) the output is held whole, and the sources are read as by [`warp_sources`].
+/// Without `o.gcps` and `o.rpc`, a first source with no geotransform is georeferenced by its GCPs (else its RPCs), as `gdalwarp` does.
 ///
 /// ```no_run
 /// use terrio::ops::warp::{WarpOptions, warp_to_path};
@@ -4256,7 +4256,7 @@ struct Chunk {
     /// The unpadded size of the source window (GDAL's `dfSrcXSizeRaw`, `dfSrcYSizeRaw`).
     raw_w: f64,
     raw_h: f64,
-    /// The part of the output, `(x, y, width, height)`, that GDAL warps at once, when the chunk is
+    /// The part of the output, `(x, y, width, height)`, that GDAL 3.13.3 warps at once, when the chunk is
     /// only what a source reaches of it ([`Chunk::cut`]).
     frame: Option<(usize, usize, usize, usize)>,
 }

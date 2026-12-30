@@ -100,7 +100,7 @@ fn a_mosaic_warped_where_each_sheet_lies_is_the_one_warped_over_the_whole_output
         ("degrees, the same CRS", sheets((3, 3), 25, (7.0, 48.0), 0.01, &geographic), geographic.clone()),
         ("the Earth to Mercator", sheets((4, 2), 30, (-180.0, 90.0), 3.0, &geographic), mercator.clone()),
         ("Mercator to degrees", sheets((3, 3), 25, (-20037508.34, 20037508.34), 534333.55, &mercator), geographic.clone()),
-        ("beyond 180 degrees", sheets((3, 3), 30, (170.0, 10.0), 0.25, &geographic), mercator.clone()),
+        ("beyond 180 degrees", sheets((3, 3), 15, (170.0, 10.0), 0.5, &geographic), mercator.clone()),
         ("degrees around the pole", sheets((4, 1), 30, (-180.0, 90.0), 3.0, &geographic), polar.clone()),
         ("the pole to degrees", sheets((3, 3), 25, (-3_000_000.0, 3_000_000.0), 80_000.0, &polar), geographic.clone()),
     ];
