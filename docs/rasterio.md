@@ -20,9 +20,8 @@ with rasterio.open("dem_x2.tif", "w", **profile) as dst:
 for missing APIs and [Agreement with rasterio](#agreement-with-rasterio) for differences in
 results, including resampling near nodata pixels.
 
-Band indexes start at 1, transforms
-are `affine.Affine` objects, windows are rasterio's (fractional
-offsets and sizes included), reads of datasets with nodata (or an alpha band) give masked arrays,
+Band indexes start at 1 and transforms are `affine.Affine` objects. Windows support fractional
+offsets and sizes. Reads of datasets with nodata (or an alpha band) give masked arrays,
 and errors are rasterio's (`RasterioIOError`, `CRSError`, `WindowError`...), raised for the same
 misuse.
 

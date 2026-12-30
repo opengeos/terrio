@@ -34,7 +34,7 @@ to open formats terrio doesn't read directly.
 | **GeoArrow / `geoparquet`** | Columnar geometry in Arrow memory | GeoParquet, Arrow IPC, and others through GDAL or adapters | Yes | Not its job |
 | **whitebox_next_gen** (`wbraster`, `wbvector`, `wbprojection`) | Whitebox's pure-Rust format and projection crates | Many rasters and vectors | Yes | `wbprojection` |
 | **OxiGeo** (formerly OxiGDAL) | Another pure-Rust GDAL alternative | See its documentation | Yes | Its own |
-| **terrio** | Pure-Rust I/O with GDAL as the reference | The common raster, vector and tile formats, point clouds and STAC ([Formats](formats.md)); the rest through optional GDAL | Yes | PROJ's projections; 7,917 EPSG CRSs tested against GDAL |
+| **terrio** | Pure-Rust I/O with GDAL as the reference | The common raster, vector and tile formats, point clouds and STAC ([Formats](formats.md)); the rest through optional GDAL | Yes | PROJ's projections; 7,917 of 7,931 EPSG CRSs have reference points for tests against GDAL |
 
 ### GDAL and the `gdal` crate
 

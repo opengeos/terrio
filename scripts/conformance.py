@@ -5954,7 +5954,7 @@ def markdown(suites, ctx, vers):
     ]
     totals = [0, 0, 0, 0, 0, 0]
     for s in suites:
-        link = f"[{s.title}](#{re.sub(r'[^a-z0-9 -]', '', s.title.lower()).replace(' ', '-')})"
+        link = f"[{s.title}](#{re.sub(r'[^a-z0-9_ -]', '', s.title.lower()).replace(' ', '-')})"
         if s.skipped or s.error:
             note = f"skipped: {s.skipped}" if s.skipped else "could not run"
             lines.append(f"| {link} | {s.reference} | {note} | | | | | |")

@@ -250,7 +250,7 @@ terrio reads and writes its formats with these crates, among others:
 | [`quick-xml`](https://crates.io/crates/quick-xml) | KML, GPX and other XML formats |
 | [`laz`](https://crates.io/crates/laz) | LAZ and COPC, a port of [LASzip](https://laszip.org) |
 | [`e57`](https://crates.io/crates/e57) | E57 laser scans |
-| [`acadrust`](https://github.com/hakanaktt/acadrust) (MPL-2.0) supplies the codecs. Its DWG implementation includes ports from Albert Domenech's [ACadSharp](https://github.com/DomCR/ACadSharp) | DWG and DXF |
+| [`acadrust`](https://github.com/hakanaktt/acadrust) (MPL-2.0) | DWG and DXF codecs, including DWG ports from Albert Domenech's [ACadSharp](https://github.com/DomCR/ACadSharp) |
 | [`ras-commander-fast-hdf`](https://crates.io/crates/ras-commander-fast-hdf) | HEC-RAS geometry and plan files |
 | [`delaunator`](https://crates.io/crates/delaunator) | Delaunay triangulation |
 

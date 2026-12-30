@@ -7,7 +7,8 @@ terrio = "0.16"
 
 The API reference, with an example on each entry point, is on [docs.rs](https://docs.rs/terrio);
 `cargo doc -p terrio --open` builds it locally. The crate
-documentation opens with a tour of the API.
+documentation opens with a tour of the API. Run snippets that use `?` inside a function
+returning `Result<(), terrio::Error>` and finish it with `Ok(())`.
 
 ## Opening datasets
 

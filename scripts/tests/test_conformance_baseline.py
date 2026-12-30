@@ -11,6 +11,13 @@ import conformance
 import select_conformance_suites as selector
 
 
+class ConformanceReportTests(unittest.TestCase):
+    def test_summary_preserves_underscores_in_heading_links(self):
+        suite = conformance.Suite("iau", "IAU_2015 planetary CRSs", "GDAL/PROJ", "")
+        report = conformance.markdown([suite], None, [])
+        self.assertIn("[IAU_2015 planetary CRSs](#iau_2015-planetary-crss)", report)
+
+
 class ConformanceBaselineTests(unittest.TestCase):
     def sample_baseline(self):
         return {

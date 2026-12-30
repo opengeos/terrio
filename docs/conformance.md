@@ -2,7 +2,8 @@
 
 On 30 December 2026, the suites classified **63,351 of 65,371 cases** as identical
 under their own criteria. For example, the EPSG accuracy tests count differences of up
-to 1 mm as identical. Another 1,668 cases fell in the “within tolerance” category. The suites recorded 197 differences,
+to 1 mm as identical. Another 1,668 cases fell in the “within tolerance” category.
+The suites recorded 197 differences,
 64 expected rejections and 91 cases without a comparison.
 
 This [daily run on `main`](https://github.com/opengeos/terrio/actions/runs/52684276595)
@@ -10,6 +11,10 @@ tested terrio 0.16.1 (`cf073c1`). The [CI workflow](https://github.com/opengeos/
 publishes each run's Markdown and JSON results in the `conformance-report` artifact.
 [Testing Against GDAL](testing.md#the-conformance-suite) explains how to reproduce the run
 and how CI checks for new differences.
+
+The [benchmark compatibility suite](#benchmark-compatibility-and-codec-roundtrips) records
+a known difference in the USGS COG. Band 1 has a different number of overviews than GDAL
+reports, as recorded in the conformance baseline.
 
 HEC-RAS runs in a separate job. This run skipped CityJSON, CityGML and CADRG because
 their fixtures were unavailable.
@@ -19,6 +24,9 @@ their fixtures were unavailable.
 terrio's results compared with GDAL's (and laspy's and PDAL's for point clouds) on real-world files: the files of `scripts/fetch_test_data.sh` (Natural Earth, USGS 3DEP, Sentinel-2, NASA ECOSTRESS and OPERA, OpenStreetMap and more, with copies GDAL derives in other formats), and synthetic rasters for the driver round trips. Each case is **identical** to the reference, **within tolerance** (the suite says which), an **expected rejection**, **not compared**, or **differs**.
 
 Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.
+
+See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.
+Write fresh reports under the build directory; docs/conformance.md contains a dated CI snapshot.
 
 Generated on 2026-12-30 with terrio 0.16.1 (cf073c1), GDAL 3.13.3, PROJ 9.9.1, PDAL 2.10.2, laspy 2.7.0.
 
@@ -780,7 +788,7 @@ GCP-only COGs retain 1,599 points and their CRS without an invented affine. Real
 
 ## Benchmark compatibility and codec roundtrips
 
-On glibc Linux the suite checks for exact agreement with GDAL 3.13 on recursive COG pyramids, versioned slope and hillshade, the bilinear NAD83 to UTM warp and counties to Conus Albers. In this run, the USGS COG had a different overview count for band 1, as recorded in the conformance baseline. WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a uniform run roundtrip exactly; lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.
+On glibc Linux the suite checks for exact agreement with GDAL 3.13 on recursive COG pyramids, versioned slope and hillshade, the bilinear NAD83 to UTM warp and counties to Conus Albers. WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a uniform run roundtrip exactly; lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.
 
 | Format or operation | Cases | Identical | Within tolerance | Expected rejection | Not compared | Differs |
 |---|---:|---:|---:|---:|---:|---:|

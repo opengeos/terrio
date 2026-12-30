@@ -89,7 +89,9 @@ Summary cases check the captured JSON against the source. Statistics from **both
 checked against an independent NumPy reduction of valid source pixels, using relative tolerance
 `1e-6` and absolute tolerance `1e-8`. This matters for GDAL 3.13.3: the SRTM case returned incorrect
 statistics in our check at eight threads (it matched NumPy with one), even though `gdalinfo`
-exited successfully, so that row has no speed ratio.
+exited successfully, so that row has no speed ratio. The
+[original measurements](https://github.com/opengeos/terrio/blob/66cd00e8b2ff9b8c68decbc2f07ca5af072e2d09/docs/benchmark-parity.md#gdal-multithreaded-statistics)
+include the thread counts and GDAL versions tested.
 
 ## Rerun on 24 October 2026
 
@@ -203,8 +205,9 @@ faster rows barely show.
 
 The 24 October rows that failed the exact output checks were investigated in
 [#253](https://github.com/opengeos/terrio/issues/253); [Benchmark Parity](benchmark-parity.md)
-records what differed and how it was fixed. The [2 November recheck](benchmark-253-current.md) at `328c3cc2` passes the established
-output validation on all eight original public-fixture cases against GDAL 3.13.3.
+records what differed and how it was fixed. The issue closed on 2 November 2026.
+The [recheck that day](benchmark-253-current.md) at `328c3cc2` passed output validation
+on all eight original public-fixture cases against GDAL 3.13.3.
 It includes fresh timing samples and independent tuning at CPU budgets one and
 two; all eight rows pass the unchanged background-load gate. Separate checks at
 one, two, four and twelve CPUs match both GDAL and each tool's single-thread
