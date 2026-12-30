@@ -12,9 +12,10 @@ only when the run passes the [output checks](#correctness-gates) and the backgro
 
 ## Timings on real data
 
-CPU choice can change which tool finishes first. On a 14,412 × 14,412 mosaic,
-terrio ran hillshade 4.77× and slope 3.31× as fast as `gdaldem` at each tool's best tested setting
-(32 logical CPUs for terrio and 16 for GDAL).
+On a 14,412 × 14,412 mosaic, we tested both tools at 1, 2, 4, 8, 16 and 32 logical CPUs.
+GDAL was fastest at 16 and terrio at 32, so the comparison uses each tool's fastest
+measured configuration. At those settings, terrio ran hillshade 4.77× and slope 3.31×
+as fast as `gdaldem`.
 On one CPU, `gdaldem` ran those tasks 1.56× and 1.68× as fast as terrio
 ([5 November](#terrain-rows-5-november-2026)).
 

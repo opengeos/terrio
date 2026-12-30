@@ -7,7 +7,7 @@ terrio adds, and when one of the others is the better choice.
 ## The short answer
 
 terrio is for reading, writing, converting and reprojecting the common raster and vector formats
-**in pure Rust, with GDAL's results**:
+**in pure Rust, tested against GDAL**.
 
 - **No C library to install.** It builds anywhere Rust does, `wasm32-unknown-unknown` included,
   and ships as a single binary, a Python wheel and an npm package.
@@ -17,12 +17,12 @@ terrio is for reading, writing, converting and reprojecting the common raster an
   day, and differences are fixed or documented ([Testing Against GDAL](testing.md)). Coordinate
   transformations use PROJ's projection formulas, ported to Rust, and the operations GDAL picks
   for each EPSG CRS.
-- **GDAL's command line, reimplemented.** `info`, `convert`, `translate`, `warp`, `mosaic`,
-  `rasterize` and `polygonize` take GDAL's options, so existing scripts translate directly.
+- **Familiar command-line options.** Commands such as `info`, `convert`, `translate`, `warp`,
+  `mosaic`, `rasterize` and `polygonize` share many option names with GDAL's utilities, so
+  [many existing scripts need only small changes](gdal.md).
 
-It does not try to replace all of GDAL. If you need a format terrio doesn't have, an optional
-[GDAL backend](gdal.md) reads it through an installed GDAL; if you need the fastest processing
-for every operation, GDAL is still the answer.
+The optional [GDAL backend](gdal.md#the-optional-gdal-backend) uses an installed GDAL
+to open formats terrio doesn't read directly.
 
 ## Compared with the alternatives
 
@@ -38,9 +38,8 @@ for every operation, GDAL is still the answer.
 
 ### GDAL and the `gdal` crate
 
-GDAL reads more formats than anything else, is fast and mature, and is what most of the
-geospatial world is built on. The [`gdal`](https://crates.io/crates/gdal) crate gives Rust safe
-access to it, and is the right choice when GDAL can be installed where your code runs.
+GDAL supports over 200 drivers. The [`gdal`](https://crates.io/crates/gdal) crate gives Rust
+programs safe access to an installed GDAL and its drivers.
 
 The cost is the C and C++ dependency tree: GDAL, PROJ, GEOS, SQLite, libtiff, curl and more, matched
 to the version the bindings were generated for. That makes cross-compiling, static binaries,
@@ -96,8 +95,8 @@ another library and not in terrio, use it.
 
 - **You need many formats terrio doesn't have** (File Geodatabase, MrSID, NITF, databases):
   use GDAL, directly, through the `gdal` crate, or through terrio's `gdal` feature.
-- **You need the fastest conversion or warping today:** GDAL. terrio is faster for some tasks and
-  slower for others; see [Benchmarks](benchmarks.md).
+- **Conversion or warping speed matters.** Compare [benchmarks](benchmarks.md) for your
+  operation and CPU budget, then time both tools on your own data.
 - **You need geometry algorithms terrio's commands don't have:** `geo`, with terrio reading and
   writing the data. terrio has planar buffers, overlays, dissolves, hulls, simplification and
   validity repair.

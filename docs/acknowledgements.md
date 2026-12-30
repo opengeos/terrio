@@ -34,12 +34,13 @@ enabled by default, uses `wbprojection` for WKT, netCDF grid mappings and EPSG i
 
 ## GDAL
 
-terrio owes its design to [GDAL](https://gdal.org): to Frank Warmerdam, who started it in 1998, to
-Even Rouault, its long-time lead maintainer, and to the hundreds of developers who have built it
-since, with the organizations that fund their work. terrio's command names and options, the meaning
-of those options, the behavior of its drivers and many of its algorithms come from more than
-twenty-five years of their work. GDAL is also the reference terrio
-is tested against, and an optional backend for the formats terrio cannot read itself.
+[GDAL](https://gdal.org) has been a major influence on terrio. We thank Frank Warmerdam,
+who started GDAL in 1998, Even Rouault, its long-time lead maintainer, the hundreds of
+developers who have built it, and the organizations that fund their work.
+
+terrio draws on more than twenty-five years of that work for its command names and options,
+the meaning of those options, driver behavior and many of its algorithms. We also test
+terrio against GDAL and offer it as an optional backend for formats terrio cannot read directly.
 
 Several parts of terrio are ports of GDAL code, under GDAL's MIT licence except where the code GDAL
 includes has other terms (the public-domain degrib and g2clib of the GRIB driver), each attributed
