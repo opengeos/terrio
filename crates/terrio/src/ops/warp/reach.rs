@@ -4,7 +4,7 @@
 //! of each only the pixels the output takes. Both parts are found from a lattice of output points,
 //! transformed to the source's CRS once for all the sources that share it.
 
-use super::{CornerBatch, CornerRow, GenImgProj, Resampling, WarpContext, apply_gt};
+use super::{Chunk, CornerBatch, CornerRow, GenImgProj, Resampling, WarpContext, apply_gt};
 
 /// The least number of cells along each side of a [`Lattice`]: enough for the bends of the
 /// transformation to show between its nodes, also in an output of few pixels.
@@ -137,8 +137,10 @@ impl WarpContext<'_> {
     /// warp samples are looked at, in an output of `size` pixels. They are found once for all the
     /// sources of the same CRS and pixel size, and only when that costs no more than it spares
     /// these sources, half of the `later` ones being taken to be like this one: `None` until then.
-    /// The window of the source is the lattice's, which can miss some pixels.
-    pub(super) fn checked_reach(&self, lattice: &mut Lattice, size: (usize, usize), later: usize) -> Option<Option<Reach>> {
+    /// A source that is still to be `read` is always looked at: its pixels can cost far more than
+    /// the points. The window of the source is the lattice's, which can miss pixels: empty when it
+    /// finds nothing.
+    pub(super) fn checked_reach(&self, lattice: &mut Lattice, size: (usize, usize), later: usize, read: bool) -> Option<Option<Reach>> {
         let found = self.reach(lattice)?;
         let (nx, ny) = (size.0.div_ceil(BLOCK), size.1.div_ceil(BLOCK));
         // The blocks that the lattice finds the source in: they are warped whole, whatever they hold.
@@ -173,11 +175,11 @@ impl WarpContext<'_> {
             })
             .collect();
         let cost: usize = runs.iter().flatten().map(|r| row_spans(&(r.start * BLOCK..(r.end * BLOCK).min(size.0)), BLOCK)).sum();
-        let (warped, read) =
+        let (warped, held) =
             found.map_or((0, 0), |r| (row_spans(&(r.output.0..r.output.0 + r.output.2), r.output.3), r.source.2 * r.source.3));
-        let spares = row_spans(&(0..size.0), size.1) - warped + (self.src_w * self.src_h).saturating_sub(read) / READ_PER_SPAN;
+        let spares = row_spans(&(0..size.0), size.1) - warped + (self.src_w * self.src_h).saturating_sub(held) / READ_PER_SPAN;
         checked.spared += spares;
-        if cost > checked.spared + spares * later / 2 {
+        if !read && cost > checked.spared + spares * later / 2 {
             return None;
         }
         let new = crate::par::map_range(ny, |j| {
@@ -190,31 +192,81 @@ impl WarpContext<'_> {
         let turn = self.source_longitude_turn().filter(|turn| turn.is_finite() && *turn > 0.0);
         let margin = 2.0 + 2.0 * self.approx.max_error;
         let mut output = found.map_or(Bounds::EMPTY, |_| placed(columns.clone(), rows.clone()));
-        let mut missed = false;
+        let poles = self.pole_vertices();
         for (at, b) in checked.blocks.iter().enumerate() {
             let (i, j) = (at % nx, at / nx);
-            let Some(b) = b.filter(|b| b.0 <= b.2 && outside(i, j)) else { continue };
+            let Some(mut b) = b.filter(|b| b.0 <= b.2 && outside(i, j)) else { continue };
+            let block = Bounds((i * BLOCK) as f64, (j * BLOCK) as f64, ((i + 1) * BLOCK) as f64, ((j + 1) * BLOCK) as f64);
+            for &(.., vertices) in poles.iter().filter(|p| block.holds(Bounds(p.0, p.1, p.0, p.1))) {
+                b.add(Bounds(vertices.0 + left, vertices.1 + top, vertices.2 + left, vertices.3 + top));
+            }
             let b = Bounds(b.0 - left - margin, b.1 - top - margin, b.2 - left + margin, b.3 - top + margin);
             // Points on both sides of a longitude cut do not bound the pixels across it.
             let cut = turn.is_some_and(|turn| b.2 - b.0 > turn / 2.0) || self.world_turn(b.2 - b.0).is_some();
             if cut || self.on_source(b, turn).is_some() {
                 output.add(placed(i..i + 1, j..j + 1));
-                missed = true;
             }
         }
         if output.0 >= output.2 {
             return Some(None);
         }
-        let source = found.filter(|_| !missed).map_or((0, 0, self.src_w, self.src_h), |r| r.source);
+        let source = found.map_or((0, 0, 0, 0), |r| r.source);
         let (x, y) = (output.0 as usize, output.1 as usize);
         Some(Some(Reach { output: (x, y, output.2 as usize - x, output.3 as usize - y), source }))
     }
 
-    /// Whether reading the window of `reach` instead of the whole source pays for finding the exact
-    /// one from every output pixel ([`Self::source_window`]).
-    pub(super) fn pays_for_its_window(&self, reach: &Reach) -> bool {
-        let ((x, _, w, h), (_, _, sw, sh)) = (reach.output, reach.source);
-        (self.src_w * self.src_h).saturating_sub(sw * sh) / READ_PER_SPAN >= row_spans(&(x..x + w), h)
+    /// Gives every chunk the same window of the source, to be read once for all of them.
+    pub(super) fn share_window(&mut self, chunks: &mut [Chunk], window: (usize, usize, usize, usize)) {
+        let (sx, sy, sw, sh) = window;
+        chunks.iter_mut().for_each(|c| (c.sx, c.sy, c.sw, c.sh) = (sx, sy, sw, sh));
+        self.shared_window = Some(window);
+    }
+
+    /// [`Self::share_window`] with the window that holds every source pixel the chunks take, found
+    /// from every output pixel ([`Self::source_window`]). Chunks that take none are left out.
+    pub(super) fn share_exact_window(&mut self, chunks: &mut Vec<Chunk>) {
+        let mut all = Bounds::EMPTY;
+        chunks.retain(|c| {
+            let parts = crate::par::map_range(c.dh.div_ceil(BLOCK), |j| {
+                let top = j * BLOCK;
+                self.source_window(c.dx, c.dy + top, c.dw, BLOCK.min(c.dh - top))
+            });
+            let mut taken = false;
+            for (x, y, w, h, ..) in parts.into_iter().flatten().filter(|p| p.2 > 0 && p.3 > 0) {
+                all.add(Bounds(x as f64, y as f64, (x + w) as f64, (y + h) as f64));
+                taken = true;
+            }
+            taken
+        });
+        if !chunks.is_empty() {
+            let (x, y) = (all.0 as usize, all.1 as usize);
+            self.share_window(chunks, (x, y, all.2 as usize - x, all.3 as usize - y));
+        }
+    }
+
+    /// The output corners that are a pole of an angular source, `(x, y, bounds)`, with the bounds in
+    /// the source's pixels of the vertices that the footprints around it have on the pole's
+    /// parallel, on the meridians of their sides' middles ([`Self::angular_area_footprint`]).
+    fn pole_vertices(&self) -> Vec<(f64, f64, Bounds)> {
+        if !self.uses_angular_area() {
+            return Vec::new();
+        }
+        let corners = self.poles().iter().filter_map(|pole| pole.first()).map(|p| (p[2].round(), p[3].round()));
+        corners
+            .filter_map(|(x, y)| {
+                let pole = self.point_pole_corner((x, y))?;
+                let latitude = self.t.src_to_geo(pole[0], pole[1])?.1;
+                let mut bounds = Bounds::EMPTY;
+                for (dx, dy) in [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5)] {
+                    let middle = self.t.point(true, x + dx, y + dy).and_then(|(sx, sy)| self.t.src_to_geo(sx, sy));
+                    let vertex = middle.and_then(|(longitude, _)| self.t.geo_to_src(longitude, latitude));
+                    if let Some((sx, sy)) = vertex.filter(|v| v.0.is_finite() && v.1.is_finite()) {
+                        bounds.add(Bounds(sx, sy, sx, sy));
+                    }
+                }
+                (bounds.0 <= bounds.2).then_some((x, y, bounds))
+            })
+            .collect()
     }
 
     /// The bounds, in the source's pixels, of the points that the warp samples in each of the blocks

@@ -4946,7 +4946,7 @@ fn nodata_case(value: f64, r: Resampling) -> (RasterDataset, WarpOptions, Vec<Ch
     };
     let p = Plan::new(&[&ds], &o).unwrap();
     let t = p.transformer(0).unwrap();
-    let (_, chunks, _) = p.context(0, &t, &o, Held::Whole { read: None }, &mut Vec::new());
+    let (_, chunks, _) = p.context(0, &t, &o, Held::Whole { read: false }, &mut Vec::new());
     assert!(chunks.len() > 1, "{} chunks", chunks.len());
     (ds, o, chunks)
 }

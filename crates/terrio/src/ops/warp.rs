@@ -1946,9 +1946,9 @@ fn combine_masks(a: Option<Vec<bool>>, b: Option<Vec<bool>>) -> Option<Vec<bool>
 /// What a warp holds of a source ([`Plan::context`]).
 #[derive(Clone, Copy)]
 enum Held {
-    /// All of it, unless it is `read` by window, with these bytes per pixel, and the output takes a
-    /// part of it that pays for finding its exact window.
-    Whole { read: Option<usize> },
+    /// The window that all the chunks take: the whole source, or a part of it that is known to hold
+    /// it when the source is still to be `read`.
+    Whole { read: bool },
     /// The window that the chunks take, with these bytes per pixel.
     Window(usize),
 }
@@ -2346,7 +2346,9 @@ impl<'a> Plan<'a> {
             avoid_all_nodata: unified_multiband,
         };
         let mut chunks = Vec::new();
-        match (self.rpc_window(k, t, o), self.reach(k, &ctx, lattices)) {
+        let read = matches!(held, Held::Whole { read: true });
+        let reach = self.reach(k, &ctx, read, lattices);
+        match (self.rpc_window(k, t, o), reach) {
             (None, _) | (_, Some(None)) => {}
             (Some((x, y, w, h)), None) => ctx.collect_chunks(x, y, w, h, &mut chunks),
             (Some((x, y, w, h)), Some(Some(reach))) => {
@@ -2355,18 +2357,6 @@ impl<'a> Plan<'a> {
                 // the source's part of it is warped.
                 let framed =
                     self.bands == 1 && !masked && storage.first_nodata().is_some() && has_no_mask_kernel(storage.work_type, o.resampling);
-                let source = if t.position_dependent() {
-                    // The lattice's window can miss pixels.
-                    if let Held::Whole { read: Some(bytes) } = held
-                        && !framed
-                        && ctx.pays_for_its_window(&reach)
-                    {
-                        (ctx.resident, ctx.source_bits) = (false, bytes * 8);
-                    }
-                    (0, 0, ctx.src_w, ctx.src_h)
-                } else {
-                    reach.source
-                };
                 if framed {
                     ctx.collect_chunks(x, y, w, h, &mut chunks);
                     chunks.retain_mut(|c| c.cut(reach.output));
@@ -2378,12 +2368,17 @@ impl<'a> Plan<'a> {
                         ctx.collect_chunks(left, top, right - left, bottom - top, &mut chunks);
                     }
                 }
-                if ctx.resident && ctx.takes_whole_source() {
-                    let (sx, sy, sw, sh) = source;
-                    chunks.iter_mut().for_each(|c| (c.sx, c.sy, c.sw, c.sh) = (sx, sy, sw, sh));
-                    ctx.shared_window = Some(source);
+                if ctx.resident && ctx.takes_whole_source() && !t.position_dependent() {
+                    ctx.share_window(&mut chunks, reach.source);
                 }
             }
+        }
+        // The lattice's window can miss pixels where the datum operation changes: a source that is
+        // still to be read takes its window from the points that the warp samples, unless the
+        // lattice's is the whole source already.
+        let whole = reach.flatten().is_some_and(|r| r.source == (0, 0, ctx.src_w, ctx.src_h));
+        if read && t.position_dependent() && ctx.takes_whole_source() && !whole {
+            ctx.share_exact_window(&mut chunks);
         }
         chunks.sort_by_key(|c| (c.dy, c.dx));
         // A chunk given the whole of a source in memory looks at all of it for invalid pixels (see
@@ -2399,8 +2394,9 @@ impl<'a> Plan<'a> {
     /// mosaic, and for one source in a large output. `None` when it is not known, when a missing
     /// grid anywhere in the output refuses the warp ([`crate::crs::TransformOptions::only_best`]),
     /// and when one source reaches most of the output. `lattices` holds those of other sources of
-    /// this plan, with the source each was made for: sources in the same CRS share one.
-    fn reach(&self, k: usize, ctx: &WarpContext, lattices: &mut Vec<(usize, reach::Lattice)>) -> Option<Option<reach::Reach>> {
+    /// this plan, with the source each was made for: sources in the same CRS share one. A source
+    /// that is still to be `read` is looked at more closely ([`WarpContext::checked_reach`]).
+    fn reach(&self, k: usize, ctx: &WarpContext, read: bool, lattices: &mut Vec<(usize, reach::Lattice)>) -> Option<Option<reach::Reach>> {
         #[cfg(test)]
         if WHOLE_OUTPUT.with(std::cell::Cell::get) {
             return None;
@@ -2433,7 +2429,7 @@ impl<'a> Plan<'a> {
         } else if alone {
             return None;
         } else {
-            ctx.checked_reach(lattice, (self.grid.width, self.grid.height), self.srcs.len() - 1 - k)?
+            ctx.checked_reach(lattice, (self.grid.width, self.grid.height), self.srcs.len() - 1 - k, read)?
         };
         (!alone || reach.is_none_or(|r| r.output.2 * r.output.3 < pixels / 4 * 3)).then_some(reach)
     }
@@ -2622,8 +2618,7 @@ fn warp_data_masked(
         if let Some(c) = cancel {
             c.check()?;
         }
-        let raster = &p.srcs[k].ds.raster;
-        let read = matches!(sources, Pixels::Readers(..)).then_some(raster.data_type.size_bytes() * raster.bands);
+        let read = matches!(sources, Pixels::Readers(..));
         let (ctx, chunks, storage) = p.context(k, t, o, Held::Whole { read }, &mut lattices);
         t.check_policy()?;
         if o.resampling == Resampling::Sum && !chunks.is_empty() && matches!(sources, Pixels::Readers(..)) {
