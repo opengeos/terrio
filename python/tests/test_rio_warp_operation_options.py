@@ -3,7 +3,9 @@
 import numpy as np
 import pytest
 
+import terrio
 import terrio.rio as rio
+from terrio._terrio import RegionWarp
 from terrio.rio.control import GroundControlPoint
 from terrio.rio.transform import Affine
 from terrio.rio.vrt import WarpedVRT
@@ -85,3 +87,80 @@ def test_warped_vrt_takes_the_operation_options(tmp_path):
                 with pytest.raises(Exception, match="ALLOW_BALLPARK"):
                     with WarpedVRT(src, crs="EPSG:4326", **size, **options) as vrt:
                         vrt.read(1)
+
+
+def test_only_best_refuses_a_missing_grid_for_band_and_suggested_grid(tmp_path):
+    """Report missing best-operation grids for band reprojection and grid suggestion.
+
+    Args:
+        tmp_path: Temporary directory for the source raster.
+    """
+    src_crs, dst_crs = "EPSG:25832", "EPSG:31467"
+    src_gt = Affine(50, 0, 565000, 0, -50, 5935000)
+    dst_gt = Affine(50, 0, 3565096.2072319915, 0, -50, 5936935.463791836)
+    path = tmp_path / "source.tif"
+    with rio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=4,
+        height=4,
+        count=1,
+        dtype="float32",
+        crs=src_crs,
+        transform=src_gt,
+    ) as ds:
+        ds.write(SRC, 1)
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        with rio.open(path) as ds, pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*BETA2007"):
+            reproject(
+                rio.band(ds, 1),
+                np.zeros_like(SRC),
+                dst_crs=dst_crs,
+                dst_transform=dst_gt,
+                ONLY_BEST="YES",
+            )
+
+        # Only part of this extent requires the missing grid.
+        with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*BETA2007"):
+            calculate_default_transform(
+                src_crs,
+                dst_crs,
+                25,
+                25,
+                350000,
+                5575000,
+                975000,
+                6200000,
+                ONLY_BEST="YES",
+            )
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
+def test_strict_warp_keeps_projection_domain_misses():
+    """Keep ordinary out-of-domain points invalid under strict operation selection."""
+    geographic = "EPSG:4326"
+    orthographic = "+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84 +units=m"
+    partial_extent = (orthographic, geographic, 25, 25, 3000000, -2000000, 8000000, 2000000)
+    assert calculate_default_transform(*partial_extent, ONLY_BEST="YES") == (
+        calculate_default_transform(*partial_extent)
+    )
+
+    warp = RegionWarp(
+        (36, 18),
+        Affine(10, 0, -180, 0, -10, 90).to_gdal(),
+        geographic,
+        orthographic,
+        Affine(10000, 0, 10000000, 0, -10000, 0).to_gdal(),
+        "nearest",
+        0.0,
+        "Float32",
+        [None],
+        transform_options={"ONLY_BEST": "YES"},
+    )
+    assert warp.source_window((0, 0, 5, 5)) is None

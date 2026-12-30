@@ -2552,7 +2552,7 @@ impl PyRegionWarp {
             c.check().py()?;
         }
         let inner = &self.inner;
-        let out = py.detach_value(|| inner.source_window(region))?;
+        let out = py.detach_result(|| inner.source_window_checked(region)).py()?;
         if let Some(c) = &cancel {
             c.check().py()?;
         }

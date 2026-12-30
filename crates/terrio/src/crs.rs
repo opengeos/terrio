@@ -902,6 +902,15 @@ impl Transformer {
     pub fn transform_bounds_densified(&self, bounds: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
         self.inner.transform_bounds_densified(bounds, densify).map_err(Into::into)
     }
+    /// Transform a bounding box while propagating strict operation errors at its edge samples.
+    pub(crate) fn transform_bounds_domain(&self, bounds: (f64, f64, f64, f64), densify: usize) -> Result<Option<(f64, f64, f64, f64)>> {
+        match self.inner.transform_bounds_densified_checked(bounds, densify) {
+            Ok(bounds) => Ok(Some(bounds)),
+            Err(terrio_crs::Error::Crs(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Emit new diagnostics on this thread through Terrio's warning sink.
     pub fn flush_warnings(&self) {
         self.inner.flush_warnings();

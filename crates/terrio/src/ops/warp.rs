@@ -50,8 +50,8 @@ use crate::crs::{SpatialRef, TransformOptions};
 use crate::raster::DataType;
 use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 mod lookup;
 pub mod window;
@@ -647,6 +647,7 @@ enum Georef {
 /// Where the poles of a source's CRS lie in its coordinates. A pole inside a destination window
 /// is on none of its edges, and the source pixels around it are read only if the source window
 /// is extended to it ([`WarpContext::source_window`]).
+#[derive(Clone)]
 enum SourcePoles {
     /// None looked for: a source georeferenced by GCPs, RPCs or geolocation arrays, or one
     /// whose geographic CRS is not known.
@@ -696,7 +697,9 @@ struct GenImgProj {
     dst_gt: [f64; 6],
     dst_inv: [f64; 6],
     /// Source CRS to destination CRS, and back; `None` when both are the same.
-    ct: Option<(Transformer, Transformer)>,
+    ct: Option<Arc<(Transformer, Transformer)>>,
+    /// First strict error in this operation, independent of other reads using the transformers.
+    policy_error: Option<Mutex<Option<Error>>>,
     /// The CRS whose poles a window may need ([`GenImgProj::src_poles`]): the source's, when it
     /// differs from the destination's and the source is georeferenced by its geotransform.
     src_poles_srs: Option<SpatialRef>,
@@ -736,6 +739,7 @@ impl GenImgProj {
             src_poles: std::sync::OnceLock::new(),
             src_world_width: std::sync::OnceLock::new(),
             ct,
+            policy_error: None,
             sum_batches: Default::default(),
         })
     }
@@ -745,14 +749,40 @@ impl GenImgProj {
         src_srs: &SpatialRef,
         dst_srs: &SpatialRef,
         options: &TransformOptions,
-    ) -> Result<Option<(Transformer, Transformer)>> {
+    ) -> Result<Option<Arc<(Transformer, Transformer)>>> {
         if same_crs(src_srs, dst_srs) {
             return Ok(None);
         }
-        Ok(Some((
+        Ok(Some(Arc::new((
             Transformer::with_options(src_srs, dst_srs, options)?,
             Transformer::with_options(dst_srs, src_srs, options)?.with_reverse_degree_division(),
-        )))
+        ))))
+    }
+
+    /// Shares the projection and source geometry, with fresh error and corner caches for this read.
+    fn with_policy_capture(&self) -> Self {
+        Self {
+            src_longitude_period: self.src_longitude_period,
+            src_gt: self.src_gt,
+            src_inv: self.src_inv,
+            src_gcp: self.src_gcp.clone(),
+            src_scale: self.src_scale,
+            dst_gt: self.dst_gt,
+            dst_inv: self.dst_inv,
+            ct: self.ct.clone(),
+            policy_error: Some(Mutex::default()),
+            src_poles_srs: self.src_poles_srs.clone(),
+            src_poles: self.src_poles.clone(),
+            src_world_width: self.src_world_width.clone(),
+            sum_batches: Default::default(),
+        }
+    }
+
+    fn take_policy_error(&self) -> Result<()> {
+        if let Some(error) = self.policy_error.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// A transformer whose source is georeferenced by GCPs or RPCs.
@@ -827,7 +857,7 @@ impl GenImgProj {
     }
 
     fn check_policy(&self) -> Result<()> {
-        if let Some((fwd, inv)) = &self.ct {
+        if let Some((fwd, inv)) = self.ct.as_deref() {
             fwd.check_policy()?;
             inv.check_policy()?;
         }
@@ -835,9 +865,22 @@ impl GenImgProj {
     }
 
     fn reproject(&self, dst_to_src: bool, x: f64, y: f64) -> Option<(f64, f64)> {
-        let r = match &self.ct {
+        let r = match self.ct.as_deref() {
             None => Some((x, y)),
-            Some((fwd, inv)) => (if dst_to_src { inv } else { fwd }).transform(x, y).ok(),
+            Some((fwd, inv)) => {
+                let transform = if dst_to_src { inv } else { fwd };
+                if let Some(error) = &self.policy_error {
+                    match transform.transform_domain(x, y) {
+                        Ok(point) => point,
+                        Err(err) => {
+                            error.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(err);
+                            None
+                        }
+                    }
+                } else {
+                    transform.transform(x, y).ok()
+                }
+            }
         };
         r.filter(|(a, b)| a.is_finite() && b.is_finite())
     }
@@ -1109,7 +1152,7 @@ pub fn suggested_grid_with_options(
     if width == 0 || height == 0 {
         return Err(Error::InvalidArgument("the source raster is empty".into()));
     }
-    let t = match source {
+    let mut t = match source {
         GridSource::GeoTransform(gt) => GenImgProj::with_options(gt, src, dst, options)?,
         GridSource::Gcps(gcps, method, order) => {
             let g = super::gcp::GcpTransformer::new(gcps, method, order)?;
@@ -1120,7 +1163,12 @@ pub fn suggested_grid_with_options(
             GenImgProj::with_georef(src, dst, Georef::Rpc(std::sync::Arc::new(r)), options)?
         }
     };
-    let (gt, w, h, _) = suggested_warp_output(&t, width, height, src, dst, false)?;
+    if options.only_best || options.allow_ballpark == Some(false) {
+        t.policy_error = Some(Mutex::default());
+    }
+    let grid = suggested_warp_output(&t, width, height, src, dst, false);
+    t.take_policy_error()?;
+    let (gt, w, h, _) = grid?;
     Ok((gt, w, h))
 }
 
@@ -1295,11 +1343,13 @@ fn suggested_warp_output(
     // Geographic output: the poles, and GDAL's TransformBounds() of the source extent.
     let dst_geographic = dst_srs.is_geographic() && t.dst_gt == IDENTITY;
     let mut geographic_deg = false;
-    if let Some((fwd, inv)) = &t.ct {
+    if let Some((fwd, inv)) = t.ct.as_deref() {
         if dst_geographic && !src_srs.is_geographic() {
             geographic_deg = true;
             for sign in [-1.0f64, 1.0] {
                 let lat = 90.0 * sign;
+                // This probe may be outside the source footprint. Apply strict policy to its
+                // forward transform only after establishing that it falls within the source.
                 if let Ok((px, py)) = inv.transform(0.0, lat)
                     && px.is_finite()
                     && py.is_finite()
@@ -1307,7 +1357,7 @@ fn suggested_warp_output(
                     let (c, r) = t.geo_to_src(px, py).unwrap_or((f64::NAN, f64::NAN));
                     if (-1e-5..=wf + 1e-5).contains(&c)
                         && (-1e-5..=hf + 1e-5).contains(&r)
-                        && let Ok((_, y2)) = fwd.transform(px, py)
+                        && let Some((_, y2)) = t.reproject(false, px, py)
                         && (y2 - lat).abs() <= 1e-6
                     {
                         minx = -180.0;
@@ -1324,7 +1374,13 @@ fn suggested_warp_output(
         let gt = &t.src_gt;
         if gt[2] == 0.0 && gt[4] == 0.0 && t.src_gcp.is_none() {
             let (x1, y1) = (gt[0] + gt[1] * wf, gt[3] + gt[5] * hf);
-            if let Ok(b) = super::transform_bounds(fwd, (gt[0].min(x1), gt[3].min(y1), gt[0].max(x1), gt[3].max(y1)), 2) {
+            let source_bounds = (gt[0].min(x1), gt[3].min(y1), gt[0].max(x1), gt[3].max(y1));
+            let bounds = if t.policy_error.is_some() {
+                fwd.transform_bounds_domain(source_bounds, 2)?
+            } else {
+                super::transform_bounds(fwd, source_bounds, 2).ok()
+            };
+            if let Some(b) = bounds {
                 minx = minx.min(b.0);
                 miny = miny.min(b.1);
                 maxx = maxx.max(b.2);
@@ -9951,6 +10007,7 @@ impl RasterDataRef<'_> {
 /// source's per-dataset mask, when one is given.
 pub struct RegionWarp {
     t: GenImgProj,
+    strict_coordinates: bool,
     src_w: usize,
     src_h: usize,
     resampling: Resampling,
@@ -10048,6 +10105,7 @@ impl RegionWarp {
         self.clear_window_cache();
         self.t.sum_batches.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.t.ct = GenImgProj::coordinate_transformers(src_srs, dst_srs, options)?;
+        self.strict_coordinates = self.t.ct.is_some() && (options.only_best || options.allow_ballpark == Some(false));
         Ok(self)
     }
 
@@ -10107,6 +10165,7 @@ impl RegionWarp {
         let translation = t.ct.is_none() && is_pixel_translation(&src_gt, &dst_gt);
         Ok(Self {
             t,
+            strict_coordinates: false,
             src_w: src_size.0,
             src_h: src_size.1,
             resampling,
@@ -10148,6 +10207,7 @@ impl RegionWarp {
         t.set_dst_gt(dst_gt);
         Ok(Self {
             t,
+            strict_coordinates: false,
             src_w: src_size.0,
             src_h: src_size.1,
             resampling,
@@ -10196,6 +10256,7 @@ impl RegionWarp {
         t.set_dst_gt(dst_gt);
         Ok(Self {
             t,
+            strict_coordinates: false,
             src_w: src_size.0,
             src_h: src_size.1,
             resampling,
@@ -10215,14 +10276,15 @@ impl RegionWarp {
         })
     }
 
+    #[cfg(test)]
     fn context(&self) -> WarpContext<'_> {
-        self.context_for(&self.src_nodata)
+        self.context_for(&self.t, &self.src_nodata)
     }
 
-    fn context_for(&self, src_nodata: &[Option<f64>]) -> WarpContext<'_> {
+    fn context_for<'a>(&self, t: &'a GenImgProj, src_nodata: &'a [Option<f64>]) -> WarpContext<'a> {
         WarpContext {
-            t: &self.t,
-            approx: Approx { base: &self.t, max_error: self.error_threshold, check_aliasing: self.grid_invariant },
+            t,
+            approx: Approx { base: t, max_error: self.error_threshold, check_aliasing: self.grid_invariant },
             src_w: self.src_w,
             src_h: self.src_h,
             resampling: self.resampling,
@@ -10264,23 +10326,30 @@ impl RegionWarp {
     /// window may hold a margin around what its kernels read: usually a few pixels, more where the
     /// output is much coarser or the transformation stretches it.
     pub fn source_window(&self, region: (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
+        self.source_window_checked(region).ok().flatten()
+    }
+
+    /// Like [`Self::source_window`], returning strict coordinate-operation failures as errors.
+    pub fn source_window_checked(&self, region: (usize, usize, usize, usize)) -> Result<Option<(usize, usize, usize, usize)>> {
         // An unusable source scale (see [`Self::with_src_scale`]) transforms nothing.
         if !self.t.src_scale_valid() {
-            return None;
+            return Ok(None);
         }
-        let full = self.source_window_full(&self.context(), region);
-        full.map(|((sx, sy, sw, sh, ..), _)| (sx, sy, sw, sh))
+        let strict = self.strict_coordinates.then(|| self.t.with_policy_capture());
+        let context = self.context_for(strict.as_ref().unwrap_or(&self.t), &self.src_nodata);
+        let full = self.source_window_full(&context, region)?;
+        Ok(full.map(|((sx, sy, sw, sh, ..), _)| (sx, sy, sw, sh)))
     }
 
     /// The full source window `(x, y, width, height, _, raw_w, raw_h)` of `region`, from the
     /// cache of the last [`RegionWarp::source_window`] call when it was for this region under the
     /// current destination grid, else computed now (and cached). The flag tells whether it is a
     /// [`WarpContext::sampled_source_window`].
-    fn source_window_full(&self, ctx: &WarpContext<'_>, region: (usize, usize, usize, usize)) -> Option<(SourceWindow, bool)> {
+    fn source_window_full(&self, ctx: &WarpContext<'_>, region: (usize, usize, usize, usize)) -> Result<Option<(SourceWindow, bool)>> {
         let (dx, dy, dw, dh) = region;
         if dw == 0 || dh == 0 {
             // Public source_window accepts empty regions; warp returns before using their raw sizes.
-            return Some(((0, 0, 0, 0, 0.0, 0.0, 0.0), false));
+            return Ok(Some(((0, 0, 0, 0, 0.0, 0.0, 0.0), false)));
         }
         {
             let cache = self.window_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -10288,13 +10357,18 @@ impl RegionWarp {
                 && c.region == region
                 && c.dst_gt == self.t.dst_gt
             {
-                return Some((c.full, c.sampled));
+                return Ok(Some((c.full, c.sampled)));
             }
         }
         let sampled = ctx.sampled_source_window(dx, dy, dw, dh);
-        let (full, sampled) = (sampled.or_else(|| ctx.source_window(dx, dy, dw, dh))?, sampled.is_some());
-        *self.window_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowCache { region, dst_gt: self.t.dst_gt, full, sampled });
-        Some((full, sampled))
+        let full = sampled.or_else(|| ctx.source_window(dx, dy, dw, dh));
+        ctx.t.take_policy_error()?;
+        let sampled = sampled.is_some();
+        if let Some(full) = full {
+            *self.window_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(WindowCache { region, dst_gt: self.t.dst_gt, full, sampled });
+        }
+        Ok(full.map(|full| (full, sampled)))
     }
 
     /// Warps a region of the grid. `data` holds the bands of the source window
@@ -10423,10 +10497,11 @@ impl RegionWarp {
         } else {
             src_nodata
         };
-        let mut ctx = self.context_for(src_nodata);
+        let strict = self.strict_coordinates.then(|| self.t.with_policy_capture());
+        let mut ctx = self.context_for(strict.as_ref().unwrap_or(&self.t), src_nodata);
         let prog = progress.map(|cb| Progress::new(cb.clone()));
         let chunk_progress = prog.as_ref().map(|p| ChunkProgress { progress: p, base: 0.0, span: 1.0 });
-        if let Some(((sx, sy, sw, sh, _, raw_w, raw_h), sampled)) = self.source_window_full(&ctx, region)
+        if let Some(((sx, sy, sw, sh, _, raw_w, raw_h), sampled)) = self.source_window_full(&ctx, region)?
             && sw > 0
             && sh > 0
         {
@@ -10569,6 +10644,7 @@ impl RegionWarp {
                     }
                 });
             }
+            ctx.t.take_policy_error()?;
             if ctx.missed.load(Ordering::Relaxed) {
                 return Err(Error::Unsupported(format!(
                     "the source window {window:?} of the region {region:?} misses source pixels it reads: \
