@@ -626,8 +626,8 @@ impl SpatialRef {
     /// registry identifies ESRI's 54008, 54009 and 54030 as EPSG codes), or identified from the
     /// WKT when there is no EPSG code: the ESRI code it declares, or that of the ESRI CRS of the
     /// same name whose definition converts coordinates as the WKT does, as GDAL identifies them.
-    /// An operation has neither code, not even one stored beside its PROJ string or WKT, and a PROJ
-    /// string that is one no WKT, which describes something else.
+    /// An operation has neither code, not even one stored beside it: only the PROJ string or the WKT
+    /// that gives it is kept, as the other describes something else.
     #[doc(hidden)]
     pub fn with_esri(mut self) -> Self {
         if self.is_operation() {
@@ -635,6 +635,8 @@ impl SpatialRef {
             self.esri = None;
             if self.proj4.as_deref().is_some_and(is_proj_operation) {
                 self.wkt = None;
+            } else {
+                self.proj4 = None;
             }
             return self;
         }

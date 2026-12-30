@@ -646,9 +646,9 @@ shift. This differs from PROJ, which can interpret unreadable elements as zero.
 
 A PROJ string that is a coordinate operation is refused as a CRS, as PROJ 9.9.1 refuses it: a
 `+proj=pipeline` of several steps or with an inverted one, and any definition with a bare `+inv`. A
-pipeline whose only step defines a CRS is that CRS; `terrio-crs` reads one only with its
-`wbprojection-fallback` feature (which `terrio` enables by default), unless the step is
-`+init=epsg:`: without it, give the step's definition alone. A WKT whose `PROJ4` extension is an
+pipeline whose only step defines a CRS is that CRS. `terrio-crs` built without its
+`wbprojection-fallback` feature (which `terrio` enables by default) reads such a pipeline only when
+its step is `+init=epsg:`; give the step's definition alone there. A WKT whose `PROJ4` extension is an
 operation still opens, as the CRS of a raster or a layer too, with no EPSG or ESRI code even when it
 declares one, and is refused when transforming.
 

@@ -573,7 +573,9 @@ impl SpatialRef {
         let wkt = raster_crs_wkt(c).as_deref().and_then(file_wkt);
         let mut s = Self { epsg: c.epsg, wkt, proj4: c.proj4.clone(), esri: None };
         // An operation is no CRS, whatever is stored beside it.
-        if s.proj4.as_deref().is_some_and(terrio_crs::is_proj_operation) {
+        if s.proj4.as_deref().is_some_and(terrio_crs::is_proj_operation)
+            || s.wkt.as_deref().is_some_and(terrio_crs::has_operation_extension)
+        {
             return s.with_esri();
         }
         // A WKT with a PROJ4 extension is identified only as a code it converts as (the extension

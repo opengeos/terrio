@@ -121,7 +121,9 @@ fn an_operation_is_not_written_as_a_crs() {
     let stored = |epsg, wkt| CrsInfo { epsg, wkt, proj4: Some(inverse.clone()) };
     let utm = CrsInfo::from_epsg(32632).wkt;
     let stored = [stored(Some(32632), None), stored(None, utm.clone()), stored(Some(32632), utm)];
-    let extended = wkts(&format!("{UTM} +inv")).map(CrsInfo::from_wkt);
+    let [plain, coded, compound] = wkts(&format!("{UTM} +inv"));
+    let beside = CrsInfo { epsg: Some(25832), wkt: Some(plain.clone()), proj4: Some(UTM.into()) };
+    let extended = [plain, coded, compound].map(CrsInfo::from_wkt).into_iter().chain([beside]);
     let infos = [CrsInfo::from_proj4(&inverse), CrsInfo::from_proj4(&pipeline)].into_iter().chain(stored).chain(extended);
     for (i, info) in infos.enumerate() {
         let crs = raster(info.clone()).crs();
