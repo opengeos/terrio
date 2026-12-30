@@ -760,6 +760,11 @@ impl GenImgProj {
         ))))
     }
 
+    /// Whether an inverse datum operation can change between samples of the output lattice.
+    fn requires_pointwise_source_bounds(&self) -> bool {
+        self.ct.as_deref().is_some_and(|(_, inv)| inv.position_dependent_datum_operation())
+    }
+
     /// Shares the projection and source geometry, with fresh error and corner caches for this read.
     fn with_policy_capture(&self) -> Self {
         Self {
@@ -2300,6 +2305,7 @@ impl<'a> Plan<'a> {
             area_tolerance: std::sync::OnceLock::new(),
         };
         ctx.guessed = !ctx.resident
+            && (self.srcs.len() == 1 || !t.requires_pointwise_source_bounds())
             && ctx.grid_invariant
             && ctx.resampling != Resampling::Sum
             && !ctx.resampling.is_area_based()
@@ -2344,8 +2350,8 @@ impl<'a> Plan<'a> {
                     chunks.retain_mut(|c| c.cut(reach.output));
                 } else {
                     let (rx, ry, rw, rh) = reach.output;
-                    let (left, top) = (rx.max(x), ry.max(y));
-                    let (right, bottom) = ((rx + rw).min(x + w), (ry + rh).min(y + h));
+                    let (left, top) = (x.max(rx), y.max(ry));
+                    let (right, bottom) = ((x + w).min(rx + rw), (y + h).min(ry + rh));
                     if left < right && top < bottom {
                         ctx.collect_chunks(left, top, right - left, bottom - top, &mut chunks);
                     }
@@ -2375,6 +2381,10 @@ impl<'a> Plan<'a> {
     fn reach(&self, k: usize, ctx: &WarpContext, lattices: &mut Vec<(usize, reach::Lattice)>) -> Option<Option<reach::Reach>> {
         #[cfg(test)]
         if WHOLE_OUTPUT.with(std::cell::Cell::get) {
+            return None;
+        }
+        // An inverse datum operation can cross a grid or operation boundary between lattice nodes.
+        if ctx.t.requires_pointwise_source_bounds() {
             return None;
         }
         /// The pixels of an output in which finding the part of its only source costs nothing beside
@@ -2587,7 +2597,11 @@ fn warp_data_masked(
         if let Some(c) = cancel {
             c.check()?;
         }
-        let (ctx, chunks, storage) = p.context(k, t, o, None, &mut lattices);
+        // A lazy source with a position-dependent datum operation still needs only the source
+        // windows found from the actual samples in each output chunk.
+        let source_bytes = (o.grid_invariant && matches!(sources, Pixels::Readers(..)) && t.requires_pointwise_source_bounds())
+            .then_some(p.out_type.size_bytes() * p.bands);
+        let (ctx, chunks, storage) = p.context(k, t, o, source_bytes, &mut lattices);
         t.check_policy()?;
         if o.resampling == Resampling::Sum && !chunks.is_empty() && matches!(sources, Pixels::Readers(..)) {
             let (window, raster) = (window_of(&chunks), &p.srcs[k].ds.raster);

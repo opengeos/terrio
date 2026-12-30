@@ -372,3 +372,97 @@ fn mosaic_lattices_keep_explicit_datum_shifts_separate() {
     };
     assert!(same_as_over_the_whole_output(&sources, &o, "same authority with an explicit datum shift") > 0);
 }
+
+#[test]
+fn mosaic_reach_keeps_the_suggested_window_of_the_first_source() {
+    let crs = SpatialRef::from_epsg(4326).unwrap();
+    let sources = [
+        sheet(DataType::F64, (40, 10), [80.0, 1.0, 0.0, 10.0, 0.0, -1.0], &crs, |_, _| 7.0),
+        sheet(DataType::F64, (40, 10), [-120.0, 1.0, 0.0, 10.0, 0.0, -1.0], &crs, |_, _| 11.0),
+    ];
+    let o = WarpOptions {
+        extent: Some((0.0, 0.0, 2880.0, 10.0)),
+        size: Some((80, 10)),
+        output_type: Some(DataType::F64),
+        resampling: Resampling::Nearest,
+        rpc_output_window: true,
+        ..Default::default()
+    };
+    same_as_over_the_whole_output(&sources, &o, "suggested first source window");
+}
+
+/// An NTv2 grid of four nodes with a constant 180-arcsecond eastward shift.
+fn narrow_datum_grid() -> Vec<u8> {
+    fn record(bytes: &mut Vec<u8>, name: &str, value: &[u8]) {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.resize(bytes.len() + 8 - name.len(), b' ');
+        bytes.extend_from_slice(value);
+        bytes.resize(bytes.len() + 8 - value.len(), b' ');
+    }
+
+    let mut bytes = Vec::new();
+    for (name, value) in [("NUM_OREC", 11_i64), ("NUM_SREC", 11), ("NUM_FILE", 1)] {
+        record(&mut bytes, name, &value.to_le_bytes());
+    }
+    for (name, value) in [("GS_TYPE", "SECONDS"), ("VERSION", "NTv2.0"), ("SYSTEM_F", "TEST"), ("SYSTEM_T", "WGS84")] {
+        record(&mut bytes, name, value.as_bytes());
+    }
+    for name in ["MAJOR_F", "MINOR_F", "MAJOR_T", "MINOR_T"] {
+        record(&mut bytes, name, &6378137.0_f64.to_le_bytes());
+    }
+    for (name, value) in [("SUB_NAME", "TEST"), ("PARENT", "NONE"), ("CREATED", ""), ("UPDATED", "")] {
+        record(&mut bytes, name, value.as_bytes());
+    }
+    for (name, degrees) in
+        [("S_LAT", 0.42_f64), ("N_LAT", 0.46), ("E_LONG", -0.47), ("W_LONG", -0.38), ("LAT_INC", 0.46 - 0.42), ("LONG_INC", 0.47 - 0.38)]
+    {
+        record(&mut bytes, name, &(degrees * 3600.0_f64).to_le_bytes());
+    }
+    record(&mut bytes, "GS_COUNT", &4_i64.to_le_bytes());
+    for _ in 0..4 {
+        for value in [0.0_f32, -180.0, 0.0, 0.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn narrow_grid_shifts_away_from_every_lattice_node() {
+    let grid = "terrio_test_mosaic_narrow.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let wgs = SpatialRef::from_epsg(4326).unwrap();
+    let probe = crate::crs::Transformer::new(&wgs, &shifted).unwrap().transform(0.44140625, 0.44140625).unwrap();
+    assert!((probe.0 - 0.39140625).abs() < 1e-6, "grid did not apply: {probe:?}");
+    let mut sources = [
+        sheet(DataType::F64, (4, 4), [0.388, 0.003, 0.0, 0.448, 0.0, -0.003], &shifted, |_, _| 7.0),
+        sheet(DataType::F64, (4, 4), [0.8, 0.01, 0.0, 0.8, 0.0, -0.01], &wgs, |_, _| 11.0),
+    ];
+    sources[0].raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj) };
+    let o = WarpOptions {
+        extent: Some((0.0, 0.0, 1.0, 1.0)),
+        size: Some((128, 128)),
+        dst_srs: Some(wgs),
+        output_type: Some(DataType::F64),
+        dst_nodata: Nodata::Values(vec![f64::NAN]),
+        resampling: Resampling::Nearest,
+        error_threshold: 0.0,
+        ..Default::default()
+    };
+    same_as_over_the_whole_output(&sources, &o, "grid narrower than the lattice");
+
+    // A crop still reads only the part needed from a lazy source using the grid.
+    let mut larger = sheet(DataType::F64, (200, 200), [0.2, 0.003, 0.0, 0.7, 0.0, -0.003], &shifted, |y, x| (x + 200 * y) as f64);
+    larger.raster.crs = sources[0].raster.crs.clone();
+    let crop = WarpOptions { extent: Some((0.438, 0.438, 0.450, 0.450)), size: Some((16, 16)), ..o };
+    let expected = whole_output(|| warp(&[&larger, &sources[1]], &crop)).unwrap();
+    let mut readers = [watched(&larger), watched(&sources[1])];
+    let actual = warp_sources(&mut readers.iter_mut().map(|r| r as &mut dyn WarpSource).collect::<Vec<_>>(), &crop).unwrap();
+    assert_eq!(bits(&actual), bits(&expected));
+    assert_eq!(readers[0].read.len(), 1);
+    let window = readers[0].read[0];
+    assert!(window.width * window.height < 100, "{window:?}");
+    assert!(readers[1].read.is_empty());
+}

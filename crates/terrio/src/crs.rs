@@ -933,6 +933,11 @@ impl Transformer {
     pub(crate) fn suppress_warnings_on_drop(&self) {
         self.inner.suppress_warnings_on_drop();
     }
+    /// Whether the datum transformation may change between samples of a sparse lattice.
+    pub(crate) fn position_dependent_datum_operation(&self) -> bool {
+        self.inner.position_dependent_datum_operation()
+    }
+
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {
         self.inner.check_policy().map_err(Into::into)
