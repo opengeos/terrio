@@ -1213,9 +1213,15 @@ pub(super) fn with_offset_index<T: parquet::file::reader::ChunkReader>(
     let Ok(indexed) = reader.read_page_indexes(input).and_then(|()| reader.finish()) else { return meta };
     let sound = groups.iter().all(|&g| {
         let index = indexed.page_index_for_row_group(g);
+        let rows = indexed.row_group(g).num_rows();
         indexed.row_group(g).columns().iter().enumerate().all(|(leaf, chunk)| {
             let (start, len) = chunk.byte_range();
-            index.offset_index(leaf).is_none_or(|o| super::geoparquet_arrow::pages_fill_chunk(o.page_locations(), start, len))
+            index.offset_index(leaf).map(|o| o.page_locations()).is_none_or(|pages| {
+                super::geoparquet_arrow::pages_fill_chunk(pages, start, len)
+                    && pages.first().is_some_and(|p| p.first_row_index == 0)
+                    && pages.last().is_some_and(|p| p.first_row_index < rows)
+                    && pages.is_sorted_by_key(|p| p.first_row_index)
+            })
         })
     });
     if sound { Arc::new(indexed) } else { meta }
