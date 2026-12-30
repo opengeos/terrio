@@ -7,7 +7,7 @@ Builds with the optional `gdal` feature also open every format GDAL reads, and w
 GDAL's drivers (the formats marked * are written that way): see
 [the GDAL backend](gdal.md#the-optional-gdal-backend).
 
-### ECW and MrSID
+## ECW and MrSID
 
 terrio does not read ECW (`.ecw`) or MrSID (`.sid`) rasters. Both are proprietary formats that
 need their vendor's SDK, which terrio does not include. Convert them to GeoTIFF first, with

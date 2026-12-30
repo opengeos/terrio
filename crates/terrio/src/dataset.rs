@@ -2317,6 +2317,10 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
     if RasterDriver::for_extension(path) == Some(RasterDriver::GTiff) {
         return crate::geotiff::read_geotiff(Path::new(path));
     }
+    let unrecognized = || {
+        let (shown, note) = (vfs::shown_local_path(path), crate::formats::vendor_sdk_note(path));
+        Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers{note}"))
+    };
     let ((raster, declared), driver) = match RasterDriver::for_extension(path) {
         Some(driver)
             if matches!(
@@ -2333,18 +2337,17 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
         }
         None if wbraster_fallback_allowed() => {
             let driver = crate::drivers::declared_header::detect_legacy(path)?.ok_or_else(|| {
-                crate::raster::RasterError::UnknownFormat(format!(".{}", crate::formats::extension(path).unwrap_or_default()))
+                if !crate::formats::vendor_sdk_note(path).is_empty() {
+                    return unrecognized();
+                }
+                crate::raster::RasterError::UnknownFormat(format!(".{}", crate::formats::extension(path).unwrap_or_default())).into()
             })?;
             // Found by its content or the files beside it: read only if its driver is allowed.
             crate::drivers::check_recognised(driver, path)?;
             crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
             (read_legacy_raster(path, driver, true)?, driver)
         }
-        None => {
-            let shown = vfs::shown_local_path(path);
-            let note = crate::formats::vendor_sdk_note(path);
-            return Err(Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers{note}")));
-        }
+        None => return Err(unrecognized()),
     };
     let mut ds = crate::drivers::nodata::finish(path, driver, raster, declared);
     crate::drivers::nodata::apply_pam(path, &mut ds);
@@ -4824,6 +4827,16 @@ mod tests {
                 assert_eq!(shown.matches("not recognized").count(), 1, "{shown}");
             }
             assert!(!message("a.unknown", any).contains("proprietary"));
+            // The fallbacks that detect a format by its content do not find one either.
+            for option in ["TERRIO_WBRASTER_FALLBACK", "TERRIO_WBVECTOR_FALLBACK"] {
+                for name in ["a.ecw", "a.sid"] {
+                    let expected = message(name, any);
+                    crate::config::push_scope([(option.to_string(), Some("YES".to_string()))].into());
+                    let shown = message(name, any);
+                    crate::config::pop_scope();
+                    assert_eq!(shown, expected, "{option}");
+                }
+            }
         }
         assert!(message("a.unknown", true).contains("TERRIO_WBVECTOR_FALLBACK"));
     }
