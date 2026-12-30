@@ -1512,6 +1512,11 @@ The shared warper also uses this default for reprojection inside tiles, retile,
 mosaic, catalogs and update operations. Those paths use `TERRIO_WARP_GRID=GDAL`
 to select the historical sampling policy.
 
+Mosaic sources whose inverse datum transformation can use grids or switch operations by location
+are planned over the full output in chunks so a sparse lattice cannot miss a local change. Lazy
+sources in these mosaics still read the source windows needed by the output. Area-based reads can
+round slightly differently when a window changes where accumulation starts.
+
 Stable sampling spends additional CPU on local source-support planning. It recomputes
 bounded row scratch rather than retaining a scale matrix for a whole working chunk.
 For a 3612×3612 USGS DEM reprojected to 3121×4044 Float64 Web Mercator pixels,

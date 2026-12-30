@@ -730,6 +730,19 @@ impl Route {
         matches!(self.kind, Kind::Same)
     }
 
+    /// Whether small changes in position can select a different datum operation or grid sample.
+    pub(crate) fn position_dependent(&self) -> bool {
+        match &self.kind {
+            Kind::Same => false,
+            Kind::List(legs) => legs.len() > 1 || legs.iter().any(|leg| leg.op.needs_grids()),
+            Kind::Chains { chains, ballpark } => {
+                chains.len() + usize::from(ballpark.is_some()) > 1
+                    || chains.iter().flat_map(|chain| &chain.legs).any(|leg| leg.op.needs_grids())
+            }
+            Kind::Hub => true,
+        }
+    }
+
     /// The candidates of a list, or the chains then their ballpark, with their areas in source
     /// coordinates; `ballpark_holds`: whether a ballpark holds every point. `None` for the other
     /// kinds.
