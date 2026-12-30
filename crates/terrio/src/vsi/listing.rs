@@ -73,17 +73,32 @@ pub(crate) fn names_a_container(path: &str) -> bool {
     if path[end..].starts_with('/') { !name.contains(NOT_IN_STORE_NAMES) } else { password_end(name).is_none() }
 }
 
+/// The prefixes of Azure Blob Storage names, whose first component can be a blob of the root container.
+const AZURE_BLOB_PREFIXES: [&str; 4] = ["az://", "azure://", "/vsiaz/", "/vsiaz_streaming/"];
+
 /// Whether the name that starts at `authority` in `text` is a blob of Azure's root container that
 /// holds an `@` (`/vsiaz/logo@2x.png`), as [`names_a_container`] reads it: its first component,
-/// which ends at `end`, is also its last and holds no `user:password@`. The name can stand in a
-/// message, so a `/` after a character that ends a name there does not continue it.
+/// which ends at `end`, is also its last and holds no `user:password@`.
+///
+/// The name can stand in a message or a subdataset name, where a `/` after its end does not continue
+/// it: it ends at the quote or brace that closes the one before it, at a `: `, or at a `:` before the
+/// `/` (`HDF5:/vsiaz/logo@2x.h5://group`), which no container name holds.
 fn names_a_root_blob(text: &str, authority: usize, end: usize) -> bool {
-    let (before, component) = (&text[..authority], &text[authority..end]);
-    let azure = before.ends_with("/vsiaz/")
-        || before.ends_with("/vsiaz_streaming/")
-        || before.strip_suffix("az://").is_some_and(|b| !b.ends_with(|c: char| c.is_ascii_alphanumeric() || "+-.".contains(c)));
-    let Some(after) = userinfo_end(component).filter(|_| azure && password_end(component).is_none()) else { return false };
-    !text[end..].starts_with('/') || component[after..].contains(|c: char| c.is_whitespace() || "\"'`}".contains(c))
+    let component = &text[authority..end];
+    let Some(before) = AZURE_BLOB_PREFIXES.iter().find_map(|prefix| text[..authority].strip_suffix(prefix)) else { return false };
+    let previous = before.chars().next_back();
+    // `baz://` is another scheme.
+    if text[..authority].ends_with("://") && previous.is_some_and(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return false;
+    }
+    let Some(after) = userinfo_end(component).filter(|_| password_end(component).is_none()) else { return false };
+    let rest = &component[after..];
+    let closed = match previous {
+        Some(quote @ ('"' | '\'' | '`')) => rest.contains(quote),
+        Some('{') => rest.contains('}'),
+        _ => false,
+    };
+    !text[end..].starts_with('/') || closed || rest.contains(": ") || rest.ends_with(':')
 }
 
 /// The offset after the `user:password@` that starts `component`, if one does.
@@ -133,8 +148,8 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
         }
         // The first component of an Azure name can be the account, and the next one the container.
         // It can be a directory of a blob too, whose `@` is kept unless a `user:password@` is written.
-        let azure = ["az://", "azure://", "/vsiaz/", "/vsiaz_streaming/", "/vsiadls/", "/vsiadls_streaming/"];
-        if url[end..].starts_with('/') && azure.iter().any(|prefix| url[..authority].ends_with(prefix)) {
+        let mut azure = AZURE_BLOB_PREFIXES.iter().chain(&["/vsiadls/", "/vsiadls_streaming/"]);
+        if url[end..].starts_with('/') && azure.any(|prefix| url[..authority].ends_with(prefix)) {
             let next = end + 1;
             let end = url[next..].find(['/', '?', '#', '\'', '"', '`']).map_or(url.len(), |end| next + end);
             if let Some(after) = password_end(&url[next..end]) {
@@ -1075,7 +1090,7 @@ mod tests {
 
     #[test]
     fn a_root_container_blob_is_named_with_its_at_sign() {
-        for prefix in ["/vsiaz/", "/vsiaz_streaming/", "az://"] {
+        for prefix in super::AZURE_BLOB_PREFIXES {
             for name in [
                 format!("{prefix}logo@2x.png"),
                 format!("{prefix}logo%402x.png"),
@@ -1084,6 +1099,8 @@ mod tests {
                 format!("{prefix}logo@2x.png: HTTP: http://h/account/logo@2x.png: status 404"),
                 format!("'{prefix}logo@2x.png': HTTP: http://h/account/logo@2x.png: status 404"),
                 format!("NETCDF:\"{prefix}a@2x.nc\":/group/v"),
+                format!("HDF5:{prefix}a@2x.h5://group/ds"),
+                format!("NETCDF:{prefix}a@2x.nc:/group/v"),
                 format!("/vsizip/{{{prefix}a@2x.zip}}/a.tif"),
             ] {
                 assert_eq!(super::redact_url(&name), name);
@@ -1096,6 +1113,9 @@ mod tests {
                 ("user:FA KE@c", "c"),
                 ("user:FA'KE@c/a.tif", "c/a.tif"),
                 ("FAKE@c/a.tif", "c/a.tif"),
+                ("FAKE@c d/a.tif", "c d/a.tif"),
+                ("FAKE@c'd/a.tif", "c'd/a.tif"),
+                ("FAKE@c:443/a.tif", "c:443/a.tif"),
                 ("FAKE%40c/a@b.tif", "c/a@b.tif"),
             ] {
                 assert_eq!(super::redact_url(&format!("{prefix}{name}")), format!("{prefix}{shown}"));
