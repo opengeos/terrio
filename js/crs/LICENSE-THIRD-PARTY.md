@@ -467,7 +467,7 @@ Used by:
 
 Used by:
 
-- [zune-core 0.5.5](https://github.com/etemesi254/zune-image)
+- [zune-core 0.5.6](https://github.com/etemesi254/zune-image)
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 
 ```text
@@ -1626,9 +1626,9 @@ Used by:
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.10](https://github.com/dtolnay/syn)
 - [thiserror-impl 1.0.69](https://github.com/dtolnay/thiserror)
-- [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
+- [thiserror-impl 2.0.27](https://github.com/dtolnay/thiserror)
 - [thiserror 1.0.69](https://github.com/dtolnay/thiserror)
-- [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
+- [thiserror 2.0.27](https://github.com/dtolnay/thiserror)
 - [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 - [wbprojection 0.3.3](https://github.com/jblindsay/whitebox_next_gen)
 
@@ -1827,10 +1827,10 @@ SOFTWARE.
 
 Used by:
 
-- [zrip-core 0.14.7](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.27](https://github.com/paddor/zrip)
-- [zrip-encode 0.10.11](https://github.com/paddor/zrip)
-- [zrip 0.8.37](https://github.com/paddor/zrip)
+- [zrip-core 0.14.8](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.28](https://github.com/paddor/zrip)
+- [zrip-encode 0.10.12](https://github.com/paddor/zrip)
+- [zrip 0.8.38](https://github.com/paddor/zrip)
 
 ```text
 MIT License
