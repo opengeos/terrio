@@ -1477,8 +1477,8 @@ def suite_benchmark_compat(ctx):
     return suite_json_ops(
         ctx, "benchmark-compat", "compare_benchmark_compat_with_gdal.py",
         "Benchmark compatibility and codec roundtrips", "Installed GDAL independent decoder",
-        "GDAL 3.13 recursive COG pyramids, versioned slope/hillshade, the bilinear NAD83 to UTM warp "
-        "and counties to Conus Albers match exactly on glibc Linux. "
+        "On glibc Linux the suite checks for exact agreement with GDAL 3.13 on recursive COG pyramids, "
+        "versioned slope and hillshade, the bilinear NAD83 to UTM warp and counties to Conus Albers. "
         "WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a "
         "uniform run roundtrip exactly; "
         "lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.", 1,
@@ -5943,7 +5943,7 @@ def markdown(suites, ctx, vers):
         "Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.",
         "",
         "See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.",
-        "Write fresh reports under the build directory; docs/conformance.md retains a historical snapshot.",
+        "Write fresh reports under the build directory; docs/conformance.md contains a dated CI snapshot.",
         "",
         f"Generated on {datetime.date.today().isoformat()} with " + ", ".join(f"{name} {v}" for name, v in vers) + ".",
         "",
@@ -5954,7 +5954,7 @@ def markdown(suites, ctx, vers):
     ]
     totals = [0, 0, 0, 0, 0, 0]
     for s in suites:
-        link = f"[{s.title}](#{re.sub(r'[^a-z0-9 -]', '', s.title.lower()).replace(' ', '-')})"
+        link = f"[{s.title}](#{re.sub(r'[^a-z0-9_ -]', '', s.title.lower()).replace(' ', '-')})"
         if s.skipped or s.error:
             note = f"skipped: {s.skipped}" if s.skipped else "could not run"
             lines.append(f"| {link} | {s.reference} | {note} | | | | | |")

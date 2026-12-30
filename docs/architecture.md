@@ -58,15 +58,19 @@ locking/recovery policy or crash rollback. New outputs stage privately until suc
 
 ## Building on whitebox_next_gen
 
-The `wbprojection` crate supplies a fallback for WKT and netCDF grid mappings terrio does not
-write itself (the `crs-fallback` cargo feature, on by default); the raster data model and legacy AIG, DTED,
-GRASS ASCII and PCRaster codecs were adapted from `wbraster`, and the vector data model (`Layer`, `Feature`, `Geometry`, `Schema`) was adapted from
-`wbvector` into `crates/terrio/src/` (MIT, see `NOTICE`). Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost
-georeferencing, so terrio has its own drivers for GeoTIFF, JPEG 2000, GRIB, Zarr, netCDF, HDF5, HFA,
-GeoPackage (on its own SQLite file reader and writer), PMTiles/MBTiles/MVT, the Esri formats, FlatGeobuf, CSV, XLSX,
-GeoJSON, GeoParquet, GML, GPX, KML, CityJSON, CityGML, DWG/DXF, TopoJSON, MapInfo, OSM, WFS,
-OGC API Features (`OAPIF`), HEC-RAS and shapefile writing. Upstream bugs
-are listed in the pull requests that replaced them.
+terrio started from John Lindsay's whitebox_next_gen crates. The raster data model and the legacy
+AIG, DTED, GRASS ASCII and PCRaster codecs were adapted from `wbraster`, and the vector data model
+(`Layer`, `Feature`, `Geometry`, `Schema`) from `wbvector`, into `crates/terrio/src/` (MIT, see
+`NOTICE`). The optional `crs-fallback` feature, enabled by default, uses `wbprojection` to write
+WKT and netCDF grid mappings from CRS parameters and to identify EPSG codes from WKT and PROJ
+strings.
+
+terrio's own drivers cover the other formats: GeoTIFF, JPEG 2000, GRIB, Zarr, netCDF, HDF5, HFA,
+GeoPackage (on its own SQLite file reader and writer), PMTiles/MBTiles/MVT, the Esri formats,
+FlatGeobuf, CSV, XLSX, GeoJSON, GeoParquet, GML, GPX, KML, CityJSON, CityGML, DWG/DXF, TopoJSON,
+MapInfo, OSM, WFS, OGC API Features (`OAPIF`), HEC-RAS and shapefile writing. Some replaced
+Whitebox codecs where terrio needs GDAL's exact metadata, nodata and georeferencing or lazy window
+reads; the pull requests that replaced them record the differences found.
 
 ## Parallelism
 

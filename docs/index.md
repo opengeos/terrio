@@ -6,9 +6,10 @@
 
 ![terrio: geospatial data I/O in pure Rust. Rasters, vectors and point clouds, from the command line, Python, JavaScript and Rust, with an MCP server for AI agents](assets/terrio-banner.webp)
 
-terrio reads, writes, converts and reprojects the geospatial formats most workflows use, without
-C dependencies. It builds anywhere Rust does, WebAssembly included, and it is tested file by file
-against [GDAL](https://gdal.org) on real-world data.
+terrio reads, writes, converts and reprojects the geospatial formats most workflows use, from
+one Rust codebase with no C dependencies: a single binary, a Python wheel, an npm package and a
+WebAssembly build that runs in your browser. Its commands take the options
+[GDAL](https://gdal.org) users know, and its results are tested against GDAL's on real data.
 
 ```sh
 terrio info s3://sentinel-cogs/sentinel-s2-l2a-cogs/10/S/EG/2026/10/S2C_10SEG_20261010_0_L2A/B04.tif
@@ -43,8 +44,10 @@ terrio rasterize counties.gpkg counties.tif -a FIPS --tr 0.01 0.01
   `rasterize`, `polygonize`, `dem`, `calc`, `contour`, `viewshed`, `preview`, overviews, and `convert` with OGR SQL filters. See [Command Line](cli.md).
 - **Vector operations**: buffers, overlays, dissolves, hulls, simplification, validity repair,
   polygon coverages, zonal statistics and [OGR SQL](sql.md). See [Command Line](cli.md).
-- **Coordinate reference systems**: EPSG codes, WKT, PROJ strings and `.prj` files, identified and
-  transformed the way GDAL does. See [Coordinate Systems](crs.md).
+- **Coordinate reference systems**: EPSG codes, WKT, PROJ strings, PROJJSON and `.prj` files,
+  identified as GDAL identifies them and transformed with PROJ's projection formulas, ported to
+  Rust. terrio uses PROJ's [datum shift grids](crs.md#datum-shift-grids) when available.
+  See [Coordinate Systems](crs.md).
 - **Every interface**: the [command line](cli.md), a [Rust library](rust.md), a
   [Python package](python.md) with NumPy arrays, an [npm package](javascript.md) compiled to
   WebAssembly, an [MCP server](mcp.md) for AI agents, and a [browser UI](#browser-ui) and
@@ -81,19 +84,17 @@ dataset in a pan-and-zoom map in a new tab (or run [`terrio view`](cli.md#view) 
 
 ## How terrio relates to GDAL
 
-terrio covers the formats and operations that most geospatial workflows need, with selected
-algorithms and data adapted from GDAL and other projects, as credited in
-[NOTICE](https://github.com/opengeos/terrio/blob/main/NOTICE). GDAL's behaviour is the reference:
-every driver and operation is compared with GDAL on real files, and differences are treated as
-bugs. See [Testing Against GDAL](testing.md) and
-[Coming from GDAL](gdal.md). For how terrio compares with the `gdal` crate, the GeoRust crates
-and other Rust options, see [Why terrio?](why-terrio.md).
+terrio is an independent project, not affiliated with GDAL. It uses GDAL as its compatibility
+target. Many [commands](gdal.md) share GDAL's option names and driver names, making scripts
+easier to adapt. The [test suite](testing.md) compares results on real files. Several of its
+algorithms are ports of GDAL, PROJ, PDAL and JTS code, and its data models started from John
+Lindsay's [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen).
+[Acknowledgements](acknowledgements.md) credits each project, and
+[NOTICE](https://github.com/opengeos/terrio/blob/main/NOTICE) carries their licenses.
 
-The format codecs and projections build on the pure-Rust crates of
-[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbprojection`,
-plus the raster model and legacy codecs adapted from `wbraster` and the vector model adapted from
-`wbvector`); terrio adds its own drivers where
-those are wrong or missing.
+For a format terrio doesn't read, its optional [GDAL backend](gdal.md#the-optional-gdal-backend)
+opens it through an installed GDAL. [Why terrio?](why-terrio.md) compares terrio with GDAL and the
+Rust alternatives.
 
 ## Status
 
