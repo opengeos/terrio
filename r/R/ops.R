@@ -147,8 +147,33 @@ tr_clip_vector <- function(
     stop("`layer` must be `NULL` or a single non-empty character layer name.", call. = FALSE)
   }
   like_layer_str <- .scalar_str(like_layer, "like_layer", allow_null = TRUE)
+  if (!is.null(like_layer) && !nzchar(trimws(like_layer_str))) {
+    stop("`like_layer` must be `NULL` or a single non-empty character layer name.", call. = FALSE)
+  }
   like_where_str <- .scalar_str(like_where, "like_where", allow_null = TRUE)
   like_sql_str <- .scalar_str(like_sql, "like_sql", allow_null = TRUE)
+
+  if (((!is.null(ext)) + (!is.null(geometry)) + (!is.null(like))) != 1L) {
+    stop("Provide exactly one of `ext`, `geometry`, or `like`.", call. = FALSE)
+  }
+  has_like_opts <- nzchar(trimws(like_layer_str)) || nzchar(trimws(like_where_str)) || nzchar(trimws(like_sql_str))
+  if (is.null(like) && has_like_opts) {
+    stop("`like_layer`, `like_where`, and `like_sql` require `like`.", call. = FALSE)
+  }
+  if (!is.null(like) && inherits(like, c("terrio_rast", "SpatRaster")) && has_like_opts) {
+    stop("`like_layer`, `like_where`, and `like_sql` require a vector template.", call. = FALSE)
+  }
+  if (nzchar(trimws(like_where_str)) && nzchar(trimws(like_sql_str))) {
+    stop("`like_where` and `like_sql` are mutually exclusive.", call. = FALSE)
+  }
+  if (!is.null(crs)) {
+    if (!nzchar(trimws(crs_str))) {
+      stop("`crs` must be `NULL` or a single non-empty CRS string.", call. = FALSE)
+    }
+    if (!is.null(like)) {
+      stop("`crs` applies only to `ext` or `geometry`.", call. = FALSE)
+    }
+  }
 
   is_plain_str <- function(v) {
     !inherits(v, c("wk_vctr", "wk_rcrd")) &&

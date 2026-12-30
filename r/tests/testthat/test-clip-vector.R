@@ -206,4 +206,25 @@ test_that("tr_clip_vector() validates conflicting or missing arguments", {
     tr_clip_vector(v, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), like_layer = "a"),
     "require"
   )
+
+  # Preflight option checks reject conflicting options before opening malformed dataset paths
+  bad_json <- tempfile(fileext = ".geojson")
+  on.exit(unlink(bad_json), add = TRUE)
+  writeLines("{not valid geojson", bad_json)
+  expect_error(
+    tr_clip_vector(v, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), geometry = bad_json),
+    "exactly one"
+  )
+  expect_error(
+    tr_clip_vector(v, like = bad_json, like_where = "1 = 1", like_sql = "SELECT * FROM layer"),
+    "mutually exclusive"
+  )
+  expect_error(
+    tr_clip_vector(bad_json, like = bad_json, crs = "EPSG:4326"),
+    "applies only"
+  )
+  expect_error(
+    tr_clip_vector(bad_json, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), like_where = "1 = 1"),
+    "require"
+  )
 })
