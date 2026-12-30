@@ -745,6 +745,36 @@ def test_geoparquet_use_parquet_geo_types(tmp_path):
             layer.write(str(tmp_path / "bad.parquet"), options=bad)
 
 
+def test_geoparquet_2_is_read_by_pyarrow_and_geopandas(tmp_path):
+    pytest.importorskip("pyarrow", minversion="21.0.0")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    point = {"type": "Point", "coordinates": [2600000.0, 1200000.0]}
+    feature = {"type": "Feature", "properties": {"id": 1}, "geometry": point}
+    layer = terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": [feature]}, crs="EPSG:2056"
+    )
+    path = str(tmp_path / "v2.parquet")
+    layer.write(path, options={"GEOPARQUET_VERSION": "2.0"})
+    file = pq.ParquetFile(path)
+    geo = json.loads(file.metadata.metadata[b"geo"])
+    assert geo["version"] == "2.0.0"
+    assert geo["columns"]["geometry"]["crs"]["id"] == {"authority": "EPSG", "code": 2056}
+    assert file.schema_arrow.names == ["id", "geometry"]
+    assert "Geometry(" in str(file.metadata.schema.column(1).logical_type)
+    assert file.metadata.row_group(0).column(1).geo_statistics.xmin == 2600000.0
+    back = terrio.open_vector(path)[0]
+    assert (back.crs, back.to_wkb()) == ("EPSG:2056", layer.to_wkb())
+    for bad in ({"USE_PARQUET_GEO_TYPES": "NO"}, {"GEOMETRY_ENCODING": "GEOARROW"}):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.parquet"), options={"GEOPARQUET_VERSION": "2.0", **bad})
+    geopandas = pytest.importorskip("geopandas", minversion="1.2")
+    frame = geopandas.read_parquet(path)
+    assert frame.crs.to_epsg() == 2056
+    assert (frame.geometry[0].x, frame.geometry[0].y) == (2600000.0, 1200000.0)
+
+
 def _fgb_header(path):
     """index node size, title and description of a FlatGeobuf header (a flatbuffer table)."""
     import struct

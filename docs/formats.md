@@ -1944,7 +1944,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   FeatureCollection records and other JSON values rather than converting them to empty
   features. This is a subset of RFC 8142's permitted GeoJSON text types. An empty sequence
   remains valid and contains zero features.
-- **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
+- **GeoParquet** is read in versions 1.0, 1.1 and 2.0, and written as GeoParquet 1.1 (2.0 with
+  `GEOPARQUET_VERSION=2.0`, below): the CRS as PROJJSON (none for EPSG:4326, which
   the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
   writes it, rounded outward so each box contains its geometry; a bounding-box read still
   tests the geometry, so its rows are exact), and row groups of 65536 rows with statistics,
@@ -2001,7 +2002,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   the interleaved files of GDAL and of other GeoArrow writers.
   `GEOMETRY_NAME` names the geometry column (`geometry` by default, and the `geo` metadata's
   `primary_column`), `WRITE_COVERING_BBOX=YES|NO|AUTO` controls the covering column and its
-  metadata (`AUTO` by default: written unless `USE_PARQUET_GEO_TYPES=ONLY`), and
+  metadata (`AUTO` by default: written unless `USE_PARQUET_GEO_TYPES=ONLY` or `GEOPARQUET_VERSION=2.0`), and
   `COVERING_BBOX_NAME` names it (`<geometry name>_bbox` by default), as GDAL 3.13.3's do. A name
   that another column has (a field, or the geometry or covering column) is refused before the
   output is created, where GDAL writes two columns of one name. Without a source option GDAL keeps
@@ -2012,11 +2013,18 @@ geometry-column options to distinguish it from coordinate-like attributes.
   that column's members as attributes. A file with neither covering column nor native
   geospatial statistics is read with a bounding box by testing each geometry, and no row group is
   skipped.
-  `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` (`NO` by default, as GDAL 3.13.3) controls whether WKB
+  `GEOPARQUET_VERSION=2.0` writes [GeoParquet 2.0.0](https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md)
+  (`1.1` by default): the geometries are WKB in a column of the Parquet `Geometry` logical type, whose
+  bounds in each row group take the place of the covering column, which is written only with
+  `WRITE_COVERING_BBOX=YES`. The option, its values and these defaults are those the documentation of
+  GDAL 3.14 (in development) gives. `USE_PARQUET_GEO_TYPES=NO` and the GeoArrow encodings, which the 2.0
+  specification does not allow, are refused with it, as is a CRS that has no PROJJSON form. Edges are
+  written as planar and polygons in the order they have (no `orientation`), whatever the source declares.
+  `USE_PARQUET_GEO_TYPES=AUTO|NO|YES|ONLY` (`AUTO` by default: `YES` for GeoParquet 2.0, else `NO`, as GDAL 3.13.3) controls whether WKB
   geometries are annotated with the Parquet `Geometry` logical type (carrying the CRS when not
   WGS 84 / OGC:CRS84) and per-row-group `geospatial_statistics` (bounding box, including Z and M
   ranges when present, and sorted ISO WKB geometry type codes). `YES` writes both the Parquet
-  `Geometry` logical type/statistics and GeoParquet 1.1 `geo` metadata. `ONLY` writes the Parquet
+  `Geometry` logical type/statistics and `geo` metadata of the version chosen. `ONLY` writes the Parquet
   `Geometry` logical type/statistics without `geo` metadata, and omits the covering bounding-box
   column when `WRITE_COVERING_BBOX` is `AUTO` (default), so readers can prune row groups from the
   native Parquet statistics without the extra column. `USE_PARQUET_GEO_TYPES=YES|ONLY` requires

@@ -3330,8 +3330,8 @@ impl VectorWriteOptions {
     /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
     /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`YES`, `NO` or
-    /// `AUTO`; `AUTO` omits the covering column when `USE_PARQUET_GEO_TYPES=ONLY`), `COVERING_BBOX_NAME` and
-    /// `USE_PARQUET_GEO_TYPES` (`NO`, `YES` or `ONLY`) (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// `AUTO`; `AUTO` omits the covering column when `USE_PARQUET_GEO_TYPES=ONLY` or `GEOPARQUET_VERSION=2.0`), `COVERING_BBOX_NAME` and
+    /// `USE_PARQUET_GEO_TYPES` (`AUTO`, `NO`, `YES` or `ONLY`) and `GEOPARQUET_VERSION` (`1.1` or `2.0`) (`ParquetOptions`), and, like other formats, accepts and ignores
     /// CSV's and GeoJSON's names. FlatGeobuf takes `SPATIAL_INDEX` (`NO` leaves out the index and
     /// keeps the input order), `TITLE` and `DESCRIPTION` (`FlatGeobufOptions`), and accepts and ignores CSV's and
     /// GeoJSON's names. Returns `false` for other names.

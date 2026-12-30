@@ -42,12 +42,28 @@ pub enum ParquetGeometryEncoding {
     GeoArrowInterleaved,
 }
 
+/// The version of the GeoParquet specification a file is written to (`GEOPARQUET_VERSION`, as GDAL
+/// 3.14 names it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GeoParquetVersion {
+    /// `1.1` (default, and `AUTO`).
+    #[default]
+    V1_1,
+    /// `2.0`: WKB geometries in a column of the Parquet `Geometry` logical type, whose per-row-group
+    /// geospatial statistics take the place of the covering bounding-box column, which is written
+    /// only when `WRITE_COVERING_BBOX=YES`.
+    V2_0,
+}
+
 /// Whether the geometry column uses the Parquet `Geometry` logical type and per-row-group
 /// geospatial statistics (GDAL's `USE_PARQUET_GEO_TYPES`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ParquetGeoTypes {
-    /// `NO`: plain `BYTE_ARRAY` geometry column with GeoParquet 1.1 `geo` metadata (default).
+    /// `AUTO`: as `YES` for GeoParquet 2.0, as `NO` for 1.1 (default).
     #[default]
+    Auto,
+    /// `NO`: plain `BYTE_ARRAY` geometry column with GeoParquet `geo` metadata, which GeoParquet 2.0
+    /// does not allow.
     No,
     /// `YES`: Parquet `Geometry` logical type with per-row-group geospatial statistics, alongside
     /// the GeoParquet `geo` metadata.
@@ -90,9 +106,11 @@ pub struct ParquetOptions {
     /// as GDAL. Ignored when [`writes_covering_bbox`](Self::writes_covering_bbox) is `false`.
     pub covering_bbox_name: Option<String>,
     /// Whether the geometry column is annotated with the Parquet `Geometry` logical type and
-    /// per-row-group geospatial statistics (`USE_PARQUET_GEO_TYPES`): [`ParquetGeoTypes::No`] by
+    /// per-row-group geospatial statistics (`USE_PARQUET_GEO_TYPES`): [`ParquetGeoTypes::Auto`] by
     /// default, as GDAL 3.13.3.
     pub use_parquet_geo_types: ParquetGeoTypes,
+    /// The version of the GeoParquet specification (`GEOPARQUET_VERSION`): 1.1 by default.
+    pub geoparquet_version: GeoParquetVersion,
     /// The fields of JSON text written as Parquet list columns, by name, with their list type: as
     /// [`crate::VectorDataset::list_types`] gives them for a layer read from a file. Their values
     /// must be null or JSON arrays of that type. [`crate::stream::convert`] fills an empty map from
@@ -112,6 +130,7 @@ impl Default for ParquetOptions {
             write_covering_bbox: None,
             covering_bbox_name: None,
             use_parquet_geo_types: ParquetGeoTypes::default(),
+            geoparquet_version: GeoParquetVersion::default(),
             list_types: BTreeMap::new(),
         }
     }
@@ -197,14 +216,25 @@ impl ParquetOptions {
             "USE_PARQUET_GEO_TYPES" => {
                 self.use_parquet_geo_types = if value.eq_ignore_ascii_case("ONLY") {
                     ParquetGeoTypes::Only
+                } else if value.eq_ignore_ascii_case("AUTO") {
+                    ParquetGeoTypes::Auto
                 } else {
                     match crate::config::parse_bool(value) {
                         Some(true) => ParquetGeoTypes::Yes,
                         Some(false) => ParquetGeoTypes::No,
                         None => {
-                            return Err(Error::InvalidArgument(format!("unknown Parquet USE_PARQUET_GEO_TYPES '{value}' (YES, NO, ONLY)")));
+                            return Err(Error::InvalidArgument(format!(
+                                "unknown Parquet USE_PARQUET_GEO_TYPES '{value}' (AUTO, YES, NO, ONLY)"
+                            )));
                         }
                     }
+                }
+            }
+            "GEOPARQUET_VERSION" => {
+                self.geoparquet_version = match value.to_ascii_uppercase().as_str() {
+                    "1.1" | "AUTO" => GeoParquetVersion::V1_1,
+                    "2.0" => GeoParquetVersion::V2_0,
+                    _ => return Err(Error::InvalidArgument(format!("unknown Parquet GEOPARQUET_VERSION '{value}' (1.1, 2.0)"))),
                 }
             }
             _ => return Ok(false),
@@ -212,9 +242,20 @@ impl ParquetOptions {
         Ok(true)
     }
 
+    /// How the geometry column uses the Parquet `Geometry` logical type: `use_parquet_geo_types`, with
+    /// `Auto` resolved by the GeoParquet version.
+    pub fn geo_types(&self) -> ParquetGeoTypes {
+        match (self.use_parquet_geo_types, self.geoparquet_version) {
+            (ParquetGeoTypes::Auto, GeoParquetVersion::V1_1) => ParquetGeoTypes::No,
+            (ParquetGeoTypes::Auto, GeoParquetVersion::V2_0) => ParquetGeoTypes::Yes,
+            (chosen, _) => chosen,
+        }
+    }
+
     /// Whether the covering bounding-box column is written for these options.
     pub fn writes_covering_bbox(&self) -> bool {
-        self.write_covering_bbox.unwrap_or(self.use_parquet_geo_types != ParquetGeoTypes::Only)
+        let native = self.geoparquet_version == GeoParquetVersion::V2_0 || self.geo_types() == ParquetGeoTypes::Only;
+        self.write_covering_bbox.unwrap_or(!native)
     }
 
     /// The name of the covering column, or `None` when it is not written.
@@ -242,7 +283,15 @@ impl ParquetOptions {
         if self.row_group_size == 0 {
             return Err(Error::InvalidArgument("Parquet ROW_GROUP_SIZE must be a positive integer".into()));
         }
-        if self.use_parquet_geo_types != ParquetGeoTypes::No && self.geometry_encoding != ParquetGeometryEncoding::Wkb {
+        if self.geoparquet_version == GeoParquetVersion::V2_0 {
+            if self.geo_types() == ParquetGeoTypes::No {
+                return Err(Error::InvalidArgument("Parquet GEOPARQUET_VERSION=2.0 does not go with USE_PARQUET_GEO_TYPES=NO".into()));
+            }
+            if self.geometry_encoding != ParquetGeometryEncoding::Wkb {
+                return Err(Error::InvalidArgument("Parquet GEOPARQUET_VERSION=2.0 requires GEOMETRY_ENCODING=WKB".into()));
+            }
+        }
+        if self.geo_types() != ParquetGeoTypes::No && self.geometry_encoding != ParquetGeometryEncoding::Wkb {
             return Err(Error::InvalidArgument("Parquet USE_PARQUET_GEO_TYPES requires GEOMETRY_ENCODING=WKB".into()));
         }
         let Some(level) = self.compression_level else { return Ok(()) };
@@ -309,7 +358,7 @@ mod tests {
             assert!(o.set(k, v).is_err(), "{k}={v}");
         }
         let mut o = ParquetOptions::default();
-        assert_eq!(o.use_parquet_geo_types, ParquetGeoTypes::No);
+        assert_eq!((o.use_parquet_geo_types, o.geo_types()), (ParquetGeoTypes::Auto, ParquetGeoTypes::No));
         assert!(o.writes_covering_bbox());
         assert!(o.set("use_parquet_geo_types", "yes").unwrap());
         assert_eq!(o.use_parquet_geo_types, ParquetGeoTypes::Yes);
@@ -330,6 +379,40 @@ mod tests {
         bad.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
         bad.set("USE_PARQUET_GEO_TYPES", "YES").unwrap();
         assert!(bad.check().is_err());
+    }
+
+    /// GeoParquet 2.0 writes the native type and no covering column unless asked, as GDAL 3.14
+    /// documents, and refuses the options its specification does not allow.
+    #[test]
+    fn geoparquet_2_takes_the_native_type_and_wkb_only() {
+        let options = |pairs: &[(&str, &str)]| {
+            let mut o = ParquetOptions::default();
+            for (k, v) in pairs {
+                assert!(o.set(k, v).unwrap());
+            }
+            o
+        };
+        for version in ["1.1", "AUTO", "auto"] {
+            assert_eq!(options(&[("GEOPARQUET_VERSION", version)]), ParquetOptions::default());
+        }
+        let v2 = ("GEOPARQUET_VERSION", "2.0");
+        for (more, types, covering) in [
+            (None, ParquetGeoTypes::Yes, false),
+            (Some(("USE_PARQUET_GEO_TYPES", "AUTO")), ParquetGeoTypes::Yes, false),
+            (Some(("USE_PARQUET_GEO_TYPES", "YES")), ParquetGeoTypes::Yes, false),
+            (Some(("USE_PARQUET_GEO_TYPES", "ONLY")), ParquetGeoTypes::Only, false),
+            (Some(("WRITE_COVERING_BBOX", "YES")), ParquetGeoTypes::Yes, true),
+        ] {
+            let o = options(&std::iter::once(v2).chain(more).collect::<Vec<_>>());
+            o.check().unwrap();
+            assert_eq!((o.geo_types(), o.writes_covering_bbox()), (types, covering), "{more:?}");
+        }
+        for refused in [("USE_PARQUET_GEO_TYPES", "NO"), ("GEOMETRY_ENCODING", "GEOARROW"), ("GEOMETRY_ENCODING", "GEOARROW_INTERLEAVED")] {
+            assert!(options(&[v2, refused]).check().is_err(), "{refused:?}");
+        }
+        for version in ["1.0", "2", "3.0", ""] {
+            assert!(ParquetOptions::default().set("GEOPARQUET_VERSION", version).is_err(), "{version}");
+        }
     }
 
     #[test]
