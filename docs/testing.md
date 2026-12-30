@@ -1328,7 +1328,7 @@ packages used by [extended CI](https://github.com/opengeos/terrio/blob/main/.git
 That workflow lists the micromamba environment, reference packages and data-fetch steps.
 Install those prerequisites first, then build and install this checkout's Python bindings in
 the same environment. New reports go under `CARGO_TARGET_DIR` (or ignored `target/`), leaving
-the historical snapshot unchanged.
+the published CI report unchanged.
 
 ```sh
 cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
@@ -1403,7 +1403,7 @@ threshold in the test suite.
 ## Results
 
 The [30 December 2026 conformance report](conformance.md) covers 65,371 cases.
-Of these, 63,351 matched exactly and 1,668 fell within the stated tolerances. The report
+The suites classified 63,351 as identical and 1,668 as within tolerance using their own criteria. The report
 also lists 197 differences, 64 expected rejections and 91 cases without a comparison.
 Later reports are attached to each
 [CI run](https://github.com/opengeos/terrio/actions/workflows/ci-extended.yml).

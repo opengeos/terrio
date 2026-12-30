@@ -1,7 +1,8 @@
 # Conformance
 
-On 30 December 2026, terrio matched the reference exactly in **63,351 of 65,371 cases**.
-Another 1,668 were within the tolerances listed below. The suites recorded 197 differences,
+On 30 December 2026, the suites classified **63,351 of 65,371 cases** as identical
+under their own criteria. For example, the EPSG accuracy tests count differences of up
+to 1 mm as identical. Another 1,668 cases fell in the “within tolerance” category. The suites recorded 197 differences,
 64 expected rejections and 91 cases without a comparison.
 
 This [daily run on `main`](https://github.com/opengeos/terrio/actions/runs/52684276595)
@@ -779,7 +780,7 @@ GCP-only COGs retain 1,599 points and their CRS without an invented affine. Real
 
 ## Benchmark compatibility and codec roundtrips
 
-GDAL 3.13 recursive COG pyramids, versioned slope/hillshade, the bilinear NAD83 to UTM warp and counties to Conus Albers match exactly on glibc Linux. WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a uniform run roundtrip exactly; lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.
+On glibc Linux the suite checks for exact agreement with GDAL 3.13 on recursive COG pyramids, versioned slope and hillshade, the bilinear NAD83 to UTM warp and counties to Conus Albers. In this run, the USGS COG had a different overview count for band 1, as recorded in the conformance baseline. WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a uniform run roundtrip exactly; lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.
 
 | Format or operation | Cases | Identical | Within tolerance | Expected rejection | Not compared | Differs |
 |---|---:|---:|---:|---:|---:|---:|

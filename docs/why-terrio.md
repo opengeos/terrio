@@ -79,8 +79,9 @@ terrio uses [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen)'
 It adapted its raster data model and legacy AIG, DTED,
 GRASS ASCII and PCRaster codecs from `wbraster` and its vector data model from `wbvector` under the
 MIT license. The other formats it reads, such as GeoTIFF, JPEG 2000, Zarr, netCDF, GeoParquet,
-FlatGeobuf, KML and OSM, have terrio's own drivers, built for GDAL's exact metadata and lazy
-window reads (see [Architecture](architecture.md)); the CRS engine has its own EPSG table and
+FlatGeobuf, KML and OSM, have terrio's own drivers. Raster drivers can read windows lazily
+for [supported formats and layouts](formats.md). Some netCDF layouts require decoding the
+whole variable. The CRS engine has its own EPSG table and
 PROJ's projection formulas. On top it adds format detection, remote and archived inputs, GDAL-style
 operations and the command line.
 

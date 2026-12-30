@@ -46,7 +46,8 @@ terrio rasterize counties.gpkg counties.tif -a FIPS --tr 0.01 0.01
   polygon coverages, zonal statistics and [OGR SQL](sql.md). See [Command Line](cli.md).
 - **Coordinate reference systems**: EPSG codes, WKT, PROJ strings, PROJJSON and `.prj` files,
   identified as GDAL identifies them and transformed with PROJ's projection formulas, ported to
-  Rust, with the datum grids PROJ distributes. See [Coordinate Systems](crs.md).
+  Rust. terrio uses PROJ's [datum shift grids](crs.md#datum-shift-grids) when available.
+  See [Coordinate Systems](crs.md).
 - **Every interface**: the [command line](cli.md), a [Rust library](rust.md), a
   [Python package](python.md) with NumPy arrays, an [npm package](javascript.md) compiled to
   WebAssembly, an [MCP server](mcp.md) for AI agents, and a [browser UI](#browser-ui) and

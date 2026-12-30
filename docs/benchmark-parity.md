@@ -16,10 +16,13 @@ including each tool against its own single-thread output. The
 [raw evidence](benchmark-253-current.json) records these checks separately from
 historical measurements and retains their commands and scope.
 
-All 26 `benchmark-metadata` / `benchmark-compat` conformance cases passed.
+All 26 `benchmark-metadata` and `benchmark-compat` cases passed on 2 November (terrio 0.6.1).
 The macOS and Windows CI jobs also passed the native GCP, WebP and eight-layout
 JPEG XL regressions. These public fixtures do not reproduce the five unavailable
 vendor cases.
+
+In the [30 December run](conformance.md#benchmark-compatibility-and-codec-roundtrips)
+(terrio 0.16.1), the USGS COG differed from GDAL in the number of overviews for band 1.
 
 ## Corrections
 

@@ -228,7 +228,8 @@ transform, loop filter and colour conversion of
 the source files.
 
 `NOTICE` lists the adapted source files. The lossy WebP regression fixture adapts the seeded image
-reproduction supplied by [gmoralessanchez in issue #973](https://github.com/opengeos/terrio/issues/973).
+reproduction supplied by [gmoralessanchez in issue #973](https://github.com/opengeos/terrio/issues/973)
+under terrio's MIT license.
 
 ## Pure-Rust codecs and format crates
 
@@ -249,7 +250,7 @@ terrio reads and writes its formats with these crates, among others:
 | [`quick-xml`](https://crates.io/crates/quick-xml) | KML, GPX and other XML formats |
 | [`laz`](https://crates.io/crates/laz) | LAZ and COPC, a port of [LASzip](https://laszip.org) |
 | [`e57`](https://crates.io/crates/e57) | E57 laser scans |
-| [`acadrust`](https://github.com/hakanaktt/acadrust) (MPL-2.0), with DWG codecs ported from Albert Domenech's [ACadSharp](https://github.com/DomCR/ACadSharp) | DWG and DXF |
+| [`acadrust`](https://github.com/hakanaktt/acadrust) (MPL-2.0) supplies the codecs. Its DWG implementation includes ports from Albert Domenech's [ACadSharp](https://github.com/DomCR/ACadSharp) | DWG and DXF |
 | [`ras-commander-fast-hdf`](https://crates.io/crates/ras-commander-fast-hdf) | HEC-RAS geometry and plan files |
 | [`delaunator`](https://crates.io/crates/delaunator) | Delaunay triangulation |
 
