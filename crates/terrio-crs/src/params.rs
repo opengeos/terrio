@@ -101,6 +101,34 @@ impl Params {
         Ok(())
     }
 
+    /// Refuses a coordinate operation, which PROJ 9.9.1 does not take for a CRS either: a pipeline,
+    /// unless its only step is a CRS's definition, and an inverted operation. `+inv` with a value
+    /// (`+inv=T`) inverts nothing.
+    pub fn validate_not_operation(&self, definition: &str) -> crate::Result<()> {
+        let is_pipeline =
+            |(k, v): &(String, Option<String>)| k == "proj" && v.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("pipeline"));
+        let is_step = |(k, v): &(String, Option<String>)| k == "step" && v.is_none();
+        let what = if self.items.iter().any(is_pipeline) {
+            // In order: the pipeline, then its step, with no operation before nor another inside.
+            let mut order = self.items.iter().filter(|item| item.0 == "proj" || is_step(item));
+            let one_step = order.next().is_some_and(is_pipeline)
+                && order.next().is_some_and(is_step)
+                && !order.any(|item| is_step(item) || is_pipeline(item));
+            (!one_step || self.is_inverted()).then_some("a PROJ pipeline")
+        } else {
+            self.is_inverted().then_some("an inverse operation (+inv)")
+        };
+        match what {
+            Some(what) => Err(crate::Error::Crs(format!("{what} is a coordinate operation, not a CRS: '{definition}'"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether an operation, or a step of one, is inverted.
+    fn is_inverted(&self) -> bool {
+        self.items.iter().any(|(k, v)| k == "inv" && v.is_none())
+    }
+
     /// Refuses non-boolean values on recognized switches rather than treating them as enabled.
     pub fn validate_flags(&self) -> crate::Result<()> {
         for (key, value) in &self.items {

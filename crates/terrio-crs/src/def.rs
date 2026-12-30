@@ -848,6 +848,7 @@ impl Def {
     /// [`Self::from_proj`] of parsed parameters.
     fn from_params(s: &str, p: &Params, extension: bool) -> Result<Self> {
         p.validate_quoting()?;
+        p.validate_not_operation(s)?;
         p.validate_flags()?;
         if let Some(init) = p.str("init") {
             let code = init.to_ascii_lowercase().strip_prefix("epsg:").and_then(|c| c.parse().ok());
