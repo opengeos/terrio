@@ -4989,6 +4989,25 @@ mod tests {
         }
     }
 
+    /// A CRS that has no PROJJSON form is written as WKT in a GeoParquet 1.1 file, and refused in a
+    /// 2.0 file, which takes PROJJSON only.
+    #[test]
+    fn geoparquet_2_refuses_a_crs_without_projjson() {
+        let mut layer = Layer::new("t");
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::Point(Coord::xy(7.0, 46.0))), attributes: vec![] });
+        let geographic = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        layer.set_crs_wkt(Some(format!(r#"PROJCS["custom",{geographic},PROJECTION["Not_A_Projection"],UNIT["metre",1]]"#)));
+        let write = |version: &str| {
+            let mut o = ParquetOptions::default();
+            o.set("GEOPARQUET_VERSION", version).unwrap();
+            to_bytes_with(&layer, &o)
+        };
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(write("1.1").unwrap())).unwrap().metadata().clone();
+        assert!(file_geo(&meta)["columns"]["geometry"]["crs"].is_string());
+        let refused = write("2.0").unwrap_err();
+        assert!(matches!(&refused, Error::Unsupported(m) if m.contains("PROJJSON")), "{refused}");
+    }
+
     /// `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` writes Parquet `Geometry` logical types and per-row-group
     /// geospatial statistics matching GDAL 3.13.3, omits `geo` metadata and the default covering
     /// bbox under `ONLY`, and preserves statistics across ZSTD compression and row-group boundaries.

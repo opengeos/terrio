@@ -234,7 +234,7 @@ impl ParquetOptions {
                 self.geoparquet_version = match value.to_ascii_uppercase().as_str() {
                     "1.1" | "AUTO" => GeoParquetVersion::V1_1,
                     "2.0" => GeoParquetVersion::V2_0,
-                    _ => return Err(Error::InvalidArgument(format!("unknown Parquet GEOPARQUET_VERSION '{value}' (1.1, 2.0)"))),
+                    _ => return Err(Error::InvalidArgument(format!("unknown Parquet GEOPARQUET_VERSION '{value}' (AUTO, 1.1, 2.0)"))),
                 }
             }
             _ => return Ok(false),
@@ -284,8 +284,11 @@ impl ParquetOptions {
             return Err(Error::InvalidArgument("Parquet ROW_GROUP_SIZE must be a positive integer".into()));
         }
         if self.geoparquet_version == GeoParquetVersion::V2_0 {
-            if self.geo_types() == ParquetGeoTypes::No {
-                return Err(Error::InvalidArgument("Parquet GEOPARQUET_VERSION=2.0 does not go with USE_PARQUET_GEO_TYPES=NO".into()));
+            // The specification asks for both the logical type and the `geo` metadata.
+            if self.geo_types() != ParquetGeoTypes::Yes {
+                return Err(Error::InvalidArgument(
+                    "Parquet GEOPARQUET_VERSION=2.0 goes with USE_PARQUET_GEO_TYPES=AUTO or YES only".into(),
+                ));
             }
             if self.geometry_encoding != ParquetGeometryEncoding::Wkb {
                 return Err(Error::InvalidArgument("Parquet GEOPARQUET_VERSION=2.0 requires GEOMETRY_ENCODING=WKB".into()));
@@ -400,14 +403,18 @@ mod tests {
             (None, ParquetGeoTypes::Yes, false),
             (Some(("USE_PARQUET_GEO_TYPES", "AUTO")), ParquetGeoTypes::Yes, false),
             (Some(("USE_PARQUET_GEO_TYPES", "YES")), ParquetGeoTypes::Yes, false),
-            (Some(("USE_PARQUET_GEO_TYPES", "ONLY")), ParquetGeoTypes::Only, false),
             (Some(("WRITE_COVERING_BBOX", "YES")), ParquetGeoTypes::Yes, true),
         ] {
             let o = options(&std::iter::once(v2).chain(more).collect::<Vec<_>>());
             o.check().unwrap();
             assert_eq!((o.geo_types(), o.writes_covering_bbox()), (types, covering), "{more:?}");
         }
-        for refused in [("USE_PARQUET_GEO_TYPES", "NO"), ("GEOMETRY_ENCODING", "GEOARROW"), ("GEOMETRY_ENCODING", "GEOARROW_INTERLEAVED")] {
+        for refused in [
+            ("USE_PARQUET_GEO_TYPES", "NO"),
+            ("USE_PARQUET_GEO_TYPES", "ONLY"),
+            ("GEOMETRY_ENCODING", "GEOARROW"),
+            ("GEOMETRY_ENCODING", "GEOARROW_INTERLEAVED"),
+        ] {
             assert!(options(&[v2, refused]).check().is_err(), "{refused:?}");
         }
         for version in ["1.0", "2", "3.0", ""] {

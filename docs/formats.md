@@ -2014,10 +2014,10 @@ geometry-column options to distinguish it from coordinate-like attributes.
   geospatial statistics is read with a bounding box by testing each geometry, and no row group is
   skipped.
   `GEOPARQUET_VERSION=2.0` writes [GeoParquet 2.0.0](https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md)
-  (`1.1` by default): the geometries are WKB in a column of the Parquet `Geometry` logical type, whose
+  (`AUTO` by default, which is `1.1`): the geometries are WKB in a column of the Parquet `Geometry` logical type, whose
   bounds in each row group take the place of the covering column, which is written only with
   `WRITE_COVERING_BBOX=YES`. The option, its values and these defaults are those the documentation of
-  GDAL 3.14 (in development) gives. `USE_PARQUET_GEO_TYPES=NO` and the GeoArrow encodings, which the 2.0
+  GDAL 3.14 (in development) gives. `USE_PARQUET_GEO_TYPES=NO` or `ONLY` and the GeoArrow encodings, which the 2.0
   specification does not allow, are refused with it, as is a CRS that has no PROJJSON form. Edges are
   written as planar and polygons in the order they have (no `orientation`), whatever the source declares.
   `USE_PARQUET_GEO_TYPES=AUTO|NO|YES|ONLY` (`AUTO` by default: `YES` for GeoParquet 2.0, else `NO`, as GDAL 3.13.3) controls whether WKB
