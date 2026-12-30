@@ -82,6 +82,18 @@ mod tests {
         assert!(crs.wkt.as_deref().is_some_and(|w| !w.is_empty()));
     }
 
+    /// A PROJ operation is no CRS, though wbprojection reads one step of it as one.
+    #[cfg(feature = "crs-fallback")]
+    #[test]
+    fn from_proj4_gives_an_operation_no_code() {
+        let utm = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs";
+        assert_eq!(CrsInfo::from_proj4(utm).epsg, Some(32632));
+        for operation in [format!("+proj=pipeline +step {utm} +step +proj=axisswap +order=2,1"), format!("{utm} +inv")] {
+            let crs = CrsInfo::from_proj4(operation.as_str());
+            assert_eq!((crs.epsg, crs.wkt), (None, None), "{operation}");
+        }
+    }
+
     /// wbprojection reads the code of a WKT whose content terrio-crs cannot read (no datum).
     #[cfg(feature = "crs-fallback")]
     #[test]

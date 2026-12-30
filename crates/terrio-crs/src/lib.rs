@@ -106,6 +106,13 @@ pub(crate) mod wkt1;
 mod wkt1_write;
 mod wkt2;
 
+/// Whether a PROJ string is a coordinate operation (a pipeline of several steps, or an inverted
+/// operation), which [`SpatialRef::parse`] refuses.
+#[doc(hidden)]
+pub fn is_proj_operation(definition: &str) -> bool {
+    params::Params::parse(definition).validate_not_operation(definition).is_err()
+}
+
 /// Recognized boolean PROJ parameters with their normalized values, in definition order.
 /// Numeric and other non-boolean parameters are omitted. Invalid quoting and unknown
 /// values on recognized switches are refused, using the same rules as the CRS parser.

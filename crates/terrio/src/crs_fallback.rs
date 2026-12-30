@@ -83,8 +83,12 @@ pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
     None
 }
 
-/// The EPSG code of a PROJ string.
+/// The EPSG code of a PROJ string; none for a coordinate operation, of which wbprojection would read
+/// one step as a CRS.
 pub(crate) fn proj4_epsg(proj4: &str) -> Option<u32> {
+    if terrio_crs::is_proj_operation(proj4) {
+        return None;
+    }
     #[cfg(feature = "crs-fallback")]
     return wbprojection::from_proj_string(proj4).ok().and_then(|crs| wbprojection::identify_epsg_from_crs(&crs));
     #[cfg(not(feature = "crs-fallback"))]

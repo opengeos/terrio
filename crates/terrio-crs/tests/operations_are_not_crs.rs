@@ -41,8 +41,8 @@ fn an_inverse_operation_is_not_a_crs() {
     }
 }
 
-/// PROJ keeps the definition of a WKT whose `PROJ4` extension is an operation, but refuses to
-/// transform with it.
+/// PROJ 9.9.1 keeps the definition of a WKT whose `PROJ4` extension is an operation, but refuses to
+/// transform with it. Its code, declared or not, is not taken: it would transform as the nodes do.
 #[test]
 fn an_operation_in_a_wkt_extension_transforms_nothing() {
     let wkt = |proj4: &str| {
@@ -53,13 +53,18 @@ fn an_operation_in_a_wkt_extension_transforms_nothing() {
              PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],EXTENSION[\"PROJ4\",\"{proj4}\"]]"
         )
     };
-    let transform = |wkt: String| {
-        let crs = SpatialRef::parse(&wkt)?;
-        Transformer::new(&SpatialRef::from_epsg(4326)?, &crs)?.transform(10.0, 45.0)
-    };
-    assert!(transform(wkt(UTM)).is_ok());
-    assert!(transform(wkt(&format!("{UTM} +inv"))).is_err());
-    assert!(transform(wkt(&format!("+proj=pipeline +step +inv {UTM} +step +proj=merc"))).is_err());
+    let coded = |wkt: String| wkt.replace(",EXTENSION[", ",AUTHORITY[\"EPSG\",\"25832\"],EXTENSION[");
+    let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+    let transform = |crs: &SpatialRef| Transformer::new(&wgs84, crs)?.transform(10.0, 45.0);
+    assert!(transform(&SpatialRef::parse(&wkt(UTM)).unwrap()).is_ok());
+    for operation in [format!("{UTM} +inv"), format!("+proj=pipeline +step +inv {UTM} +step +proj=merc")] {
+        for text in [wkt(&operation), coded(wkt(&operation))] {
+            let crs = SpatialRef::parse(&text).unwrap();
+            assert_eq!((crs.epsg, crs.wkt.as_deref()), (None, Some(text.as_str())));
+            let error = transform(&crs).unwrap_err().to_string();
+            assert!(error.contains("is a coordinate operation, not a CRS"), "{error}");
+        }
+    }
 }
 
 /// These are still CRSs: `+step` outside a pipeline and `+inv` with a value change nothing.
