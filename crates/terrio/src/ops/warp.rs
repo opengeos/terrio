@@ -880,8 +880,8 @@ impl GenImgProj {
         r.filter(|(a, b)| a.is_finite() && b.is_finite())
     }
 
-    /// A point transformed under strict options, its refusal recorded in `error`. Apart from
-    /// [`GenImgProj::reproject`], which every point goes through, so that it stays inlined.
+    /// A point transformed under strict options, its refusal recorded in `error`. It is a function
+    /// of its own to keep [`GenImgProj::reproject`], which every point goes through, inlined.
     #[cold]
     #[inline(never)]
     fn reproject_recording(transform: &Transformer, error: &Mutex<Option<Error>>, x: f64, y: f64) -> Option<(f64, f64)> {
@@ -2343,8 +2343,12 @@ impl<'a> Plan<'a> {
                     ctx.collect_chunks(x, y, w, h, &mut chunks);
                     chunks.retain_mut(|c| c.cut(reach.output));
                 } else {
-                    let (x, y, w, h) = reach.output;
-                    ctx.collect_chunks(x, y, w, h, &mut chunks);
+                    let (rx, ry, rw, rh) = reach.output;
+                    let (left, top) = (rx.max(x), ry.max(y));
+                    let (right, bottom) = ((rx + rw).min(x + w), (ry + rh).min(y + h));
+                    if left < right && top < bottom {
+                        ctx.collect_chunks(left, top, right - left, bottom - top, &mut chunks);
+                    }
                 }
                 if ctx.resident && ctx.takes_whole_source() {
                     let (sx, sy, sw, sh) = reach.source;
@@ -2384,7 +2388,8 @@ impl<'a> Plan<'a> {
         }
         let shares = |j: usize| {
             let other = &self.srcs[j];
-            // Sources in the output's CRS all take its coordinates.
+            // Sources in the output's CRS all take its coordinates. Others are compared whole: one
+            // with the code of another can declare its own datum shift.
             match (same_crs(&s.srs, &self.dst_srs), same_crs(&other.srs, &self.dst_srs)) {
                 (false, false) => s.srs == other.srs && s.transform_options == other.transform_options,
                 (a, b) => a == b,

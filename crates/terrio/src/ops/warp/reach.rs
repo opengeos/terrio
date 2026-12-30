@@ -15,6 +15,9 @@ const MAX_CELLS: usize = 256;
 const CELL_PIXELS: usize = 64;
 /// The parts of a cell's side that are told apart in finding the output's part.
 const CELL_PARTS: usize = 8;
+/// Where in a cell its [`Lattice::probes`] point is: at no simple fraction of its sides, so that
+/// steps of a few turns of longitude along them, which look like none, show there.
+const PROBE: (f64, f64) = (std::f64::consts::SQRT_2 - 1.0, 0.267_949_192_431_122_7);
 
 /// Nodes regularly spaced over the output, in the coordinates of a source's CRS.
 pub(super) struct Lattice {
@@ -24,6 +27,9 @@ pub(super) struct Lattice {
     step: (f64, f64),
     /// Each node's coordinates, row after row; NaN where the output point has none.
     points: Vec<(f64, f64)>,
+    /// The coordinates of a point in each cell ([`PROBE`]), row after row: none where no
+    /// transformation gives longitudes.
+    probes: Vec<(f64, f64)>,
 }
 
 impl Lattice {
@@ -31,14 +37,23 @@ impl Lattice {
         let cells = |size: usize| size.div_ceil(CELL_PIXELS).clamp(MIN_CELLS, MAX_CELLS);
         let cells = (cells(width), cells(height));
         let step = (width as f64 / cells.0 as f64, height as f64 / cells.1 as f64);
-        let points = (0..=cells.1)
-            .flat_map(|j| (0..=cells.0).map(move |i| (i, j)))
-            .map(|(i, j)| {
-                let (x, y) = apply_gt(&t.dst_gt, i as f64 * step.0, j as f64 * step.1);
-                t.reproject(true, x, y).unwrap_or((f64::NAN, f64::NAN))
-            })
-            .collect();
-        Self { cells, step, points }
+        let points = |(columns, rows): (usize, usize), (u, v): (f64, f64)| -> Vec<(f64, f64)> {
+            (0..rows)
+                .flat_map(|j| (0..columns).map(move |i| (i as f64 + u, j as f64 + v)))
+                .map(|(i, j)| {
+                    let (x, y) = apply_gt(&t.dst_gt, i * step.0, j * step.1);
+                    t.reproject(true, x, y).unwrap_or((f64::NAN, f64::NAN))
+                })
+                .collect()
+        };
+        // Without a transformation, longitudes are continuous (see `WarpContext::reach`).
+        let turns = t.src_longitude_period.is_some() && t.ct.is_some();
+        Self {
+            cells,
+            step,
+            points: points((cells.0 + 1, cells.1 + 1), (0.0, 0.0)),
+            probes: if turns { points(cells, PROBE) } else { Vec::new() },
+        }
     }
 }
 
@@ -75,7 +90,8 @@ impl WarpContext<'_> {
     /// an eighth of the second differences of a smooth transformation: they are given all of them
     /// and two pixels. A cell where the differences are not small beside the cell, as around a
     /// pole, at a longitude cut that is not a whole turn, or beside a point without coordinates,
-    /// counts as reaching the whole source.
+    /// counts as reaching the whole source, and so does one whose sides go over half a turn of
+    /// transformed longitude or more, which its nodes do not tell from the short way around.
     pub(super) fn reach(&self, lattice: &Lattice) -> Option<Option<Reach>> {
         if !self.grid_invariant || self.t.src_gcp.is_some() {
             return None;
@@ -102,7 +118,8 @@ impl WarpContext<'_> {
             let (r, d) = (second(node(ci - 1, j), node(ci, j), node(ci + 1, j)), second(node(i, cj - 1), node(i, cj), node(i, cj + 1)));
             (r.0 + d.0, r.1 + d.1)
         };
-        // Not `f64::max`, which drops the NaN of a node without coordinates.
+        // Not `f64::max`, which drops the NaN of a node without coordinates: here, that of either
+        // one stays.
         let most = |a: f64, b: f64| if a >= b { a } else { b + 0.0 * a };
         let margin = 2.0 + 2.0 * self.approx.max_error;
         // The part of a source window that lies on the source, over the turns of longitude that
@@ -140,7 +157,18 @@ impl WarpContext<'_> {
                 let size = [top, left, bottom, right].iter().fold(0.0, |m, s| most(m, most(s.0.abs(), s.1.abs())));
                 // Around a pole, the steps along the sides do not come back to where they started.
                 let closes = (top.0 + right.0 - left.0 - bottom.0).abs() <= 1.0 + 1e-6 * size;
-                let smooth = closes && most(bx, by) <= (0.5 * size).max(1.0) && corners[0].0.is_finite();
+                let at = |u: f64, v: f64| {
+                    let x = top.0 * u + left.0 * v + (right.0 - left.0) * u * v;
+                    let y = top.1 * u + left.1 * v + (right.1 - left.1) * u * v;
+                    (corners[0].0 + x, corners[0].1 + y)
+                };
+                let probed = phase.is_none_or(|turn| {
+                    lattice.probes.get(j * nx + i).is_some_and(|&(x, y)| {
+                        let off = along(at(PROBE.0, PROBE.1).0, apply_gt(&self.t.src_inv, x, y).0).abs();
+                        off <= bx + (turn / 64.0).min(2.0)
+                    })
+                });
+                let smooth = closes && probed && most(bx, by) <= (0.5 * size).max(1.0) && corners[0].0.is_finite();
                 if !smooth {
                     output.add(cell);
                     source = whole;
@@ -154,11 +182,6 @@ impl WarpContext<'_> {
                 // holds points beside it, up to a pixel away.
                 let beside = if self.resampling.is_area_based() { (row.0 + column.0, row.1 + column.1) } else { (0.0, 0.0) };
                 let (mx, my) = (bx + margin + beside.0, by + margin + beside.1);
-                let at = |u: f64, v: f64| {
-                    let x = top.0 * u + left.0 * v + (right.0 - left.0) * u * v;
-                    let y = top.1 * u + left.1 * v + (right.1 - left.1) * u * v;
-                    (corners[0].0 + x, corners[0].1 + y)
-                };
                 let part = |b: Bounds| {
                     let mut bounds = Bounds::EMPTY;
                     for (u, v) in [(b.0, b.1), (b.2, b.1), (b.0, b.3), (b.2, b.3)] {

@@ -299,6 +299,38 @@ fn cutlines_alpha_and_nodata_hold_where_each_sheet_lies() {
     }
 }
 
+/// The columns of a coarse output can be whole turns of longitude apart: their nodes then have the
+/// same coordinates, but the pixels between them reach the sheets.
+#[test]
+fn an_output_over_many_turns_reaches_the_sheets_of_each() {
+    let geographic = SpatialRef::from_epsg(4326).unwrap();
+    let gt = [80.0, 1.0, 0.0, 10.0, 0.0, -1.0];
+    let sources = [0, 1].map(|k| sheet(DataType::F32, (40, 10), gt, &geographic, |r, c| (r * 40 + c + 1000 * k) as f64));
+    let mercator = SpatialRef::from_epsg(3857).unwrap();
+    let turn = 2.0 * 20_037_508.342_789_244;
+    for resampling in METHODS {
+        for turns in [1.0, 3.0, 4.0, 5.0, 7.0, 8.0, 9.0, 16.0, 24.0] {
+            for (crs, extent) in [
+                (&geographic, (0.0, 0.0, 360.0 * turns, 10.0)),
+                (&geographic, (-180.0 * turns, 0.0, 180.0 * turns, 10.0)),
+                (&mercator, (0.0, 0.0, turn * turns, 1.1e6)),
+            ] {
+                let o = WarpOptions {
+                    dst_srs: Some(crs.clone()),
+                    extent: Some(extent),
+                    size: Some((10 * turns as usize, 10)),
+                    dst_nodata: Nodata::Values(vec![f64::NAN]),
+                    output_type: Some(DataType::F64),
+                    resampling,
+                    ..Default::default()
+                };
+                let valid = same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}, {turns} turns, {extent:?}"));
+                assert!(valid > 0 || resampling != Resampling::Nearest, "{turns} turns, {extent:?}: empty");
+            }
+        }
+    }
+}
+
 #[test]
 fn longitude_cells_spanning_one_turn_keep_regional_pixels() {
     let crs = SpatialRef::from_epsg(4326).unwrap();
