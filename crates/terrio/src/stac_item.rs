@@ -119,7 +119,8 @@ pub struct StacItemOptions {
     /// The statistics of each band, or with `pointcloud` of each dimension.
     pub statistics: ItemStatistics,
     /// Points added along each edge of the footprint, which follow edges that are curved in
-    /// longitude and latitude; 10,000 at most.
+    /// longitude and latitude; 10,000 at most. None are added in a geographic CRS, whose edges are
+    /// straight.
     pub densify: usize,
     /// Decimals to round the footprint's and bounding box's coordinates to.
     pub precision: Option<u8>,
@@ -355,6 +356,12 @@ fn assemble(described: Described, location: &str, options: &StacItemOptions) -> 
         if value.is_empty() {
             return Err(Error::InvalidArgument(format!("the item's {what} is empty: give one")));
         }
+    }
+    if options.asset_href.is_none() && href.contains("://") && href.contains('?') {
+        crate::warnings::warn(format!(
+            "STAC: the item links '{}' with the query of its URL, which may hold an access token: give the asset's href for another link",
+            redact_diagnostic_location(location)
+        ));
     }
     let Described { mut properties, mut bands, media_type, grid, crs } = described;
     let known = [
@@ -805,6 +812,28 @@ mod tests {
         let link = |path: &str| super::forward_slashes(crate::relative_link::relative(path.as_ref(), r"\\?\D:\items".as_ref()));
         assert_eq!(link(r"\\?\C:\a\b.tif"), "C:/a/b.tif");
         assert_eq!(link(r"\\?\UNC\server\share\b.tif"), "//server/share/b.tif");
+    }
+
+    #[test]
+    fn links_with_a_query_give_a_warning_without_it() {
+        let warned = |location: &str, href: Option<&str>| {
+            let described = super::Described {
+                properties: Default::default(),
+                bands: None,
+                media_type: None,
+                grid: Some(([0.0, 1.0, 0.0, 0.0, 0.0, -1.0], [1, 1])),
+                crs: crate::crs::SpatialRef::from_epsg(4326).unwrap(),
+            };
+            let options = super::StacItemOptions { asset_href: href.map(Into::into), ..Default::default() };
+            let (item, warnings) = crate::warnings::capture(|| super::assemble(described, location, &options).unwrap());
+            assert_eq!(item["assets"]["data"]["href"], href.unwrap_or(location));
+            warnings
+        };
+        let signed = "https://example.com/a.tif?sig=secret";
+        let warnings = warned(signed, None);
+        assert!(warnings.len() == 1 && warnings[0].contains("access token") && !warnings[0].contains("secret"), "{warnings:?}");
+        assert!(warned(signed, Some("https://example.com/a.tif")).is_empty());
+        assert!(warned("https://example.com/a.tif", None).is_empty());
     }
 
     #[test]

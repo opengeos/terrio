@@ -220,6 +220,11 @@ fn footprints_follow_geojson_at_the_antimeridian_and_poles() {
     let (_, bbox) = of("pole.tif", 3031, (10, 10), [-1e6, 2e5, 0.0, 1e6, 0.0, -2e5]);
     assert_eq!([bbox[0], bbox[1], bbox[2]], [-180.0, -90.0, 180.0]);
     assert!((-78.0..-76.0).contains(&bbox[3]), "{bbox:?}");
+    // With an edge that passes a meter from the pole, on either side of it.
+    let (_, bbox) = of("inside.tif", 3031, (10, 10), [-1e6, 2e5, 0.0, 1.0, 0.0, -1e5]);
+    assert_eq!([bbox[0], bbox[1], bbox[2]], [-180.0, -90.0, 180.0]);
+    let (n, bbox) = of("outside.tif", 3031, (10, 10), [-1e6, 2e5, 0.0, -1.0, 0.0, -1e5]);
+    assert!(n == 2 && (bbox[0] - 90.0).abs() < 1e-3 && (bbox[2] + 90.0).abs() < 1e-3, "{bbox:?}");
 }
 
 #[test]

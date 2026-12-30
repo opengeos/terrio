@@ -31,8 +31,8 @@ enum Command {
     ///
     /// Describes its footprint, date and bands, with their statistics, in STAC 1.1. `--with-proj`,
     /// `--with-raster` and `--with-eo` add extensions. `--stats sample` estimates the statistics from
-    /// the smallest overview or some of the pixels, `--stats none` reads only the header. Prints the item, or writes it
-    /// with `-o`.
+    /// a small overview or from blocks spread over the raster, `--stats none` reads only the header.
+    /// Prints the item, or writes it with `-o`.
     Raster(RasterArgs),
 }
 
@@ -181,7 +181,7 @@ struct ItemArgs {
     #[arg(long = "asset-role", value_name = "ROLE", default_value = "data")]
     asset_roles: Vec<String>,
     /// Points to add along each edge of the footprint, whose edges may be curved in longitude and
-    /// latitude.
+    /// latitude. None are added in a geographic CRS, whose edges are straight.
     #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=10_000))]
     densify_geom: u32,
     /// Round the footprint's coordinates to this many decimals.

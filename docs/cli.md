@@ -566,7 +566,7 @@ does not say which was used. A raster of at most 1024 x 1024 pixels is always re
   `2024-06-30T23:59:59Z`.
 - `--output`/`-o` writes the item, linking a local dataset relative to it; `--overwrite` replaces an
   existing file. `--asset-href` gives another link. Without it, the location is written as given, the
-  query of a signed URL included.
+  query of a signed URL included, with a warning since it may hold an access token.
 - `--id` (by default the file name without its extension), `--asset-name` (`data`), `--asset-role`
   (`data`), `--asset-media-type` (by default the format's; COGs are recognized), `--collection`,
   `--collection-url`, `--property NAME=VALUE` (a JSON value, else text) and `--extension URL`,
@@ -575,7 +575,7 @@ does not say which was used. A raster of at most 1024 x 1024 pixels is always re
   one: `--a-srs EPSG:3089+6360` also gives the vertical CRS. Nothing is reprojected and the files are not
   changed.
 - `--densify-geom N` adds N points along each edge of the footprint, for edges curved in longitude and
-  latitude; `--geom-precision` rounds its coordinates.
+  latitude (none in a geographic CRS, whose edges are straight); `--geom-precision` rounds its coordinates.
 
 A footprint that crosses the antimeridian is a MultiPolygon cut there, and one around a pole reaches
 it. A raster without a CRS or geotransform (one with only ground control points included) gets a null
