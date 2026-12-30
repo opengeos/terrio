@@ -2429,7 +2429,11 @@ impl<'a> Plan<'a> {
         } else if alone {
             return None;
         } else {
-            ctx.checked_reach(lattice, (self.grid.width, self.grid.height), self.srcs.len() - 1 - k, read)?
+            let sheets = || {
+                let grids = (0..self.srcs.len()).filter(|&j| shares(j)).map(|j| &self.srcs[j].grid);
+                grids.filter_map(|g| Some((invert_gt(&g.geo_transform)?, (g.width, g.height)))).collect()
+            };
+            ctx.checked_reach(lattice, (self.grid.width, self.grid.height), self.srcs.len() - 1 - k, read, sheets)?
         };
         (!alone || reach.is_none_or(|r| r.output.2 * r.output.3 < pixels / 4 * 3)).then_some(reach)
     }

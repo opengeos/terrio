@@ -393,12 +393,12 @@ fn mosaic_reach_keeps_the_suggested_window_of_the_first_source() {
 
 /// [`datum_grid`] over a part of a degree.
 fn narrow_datum_grid() -> Vec<u8> {
-    datum_grid((0.38, 0.42, 0.47, 0.46))
+    datum_grid((0.38, 0.42, 0.47, 0.46), [(0.0, -180.0); 4])
 }
 
-/// An NTv2 grid of four nodes at the corners of `(west, south, east, north)` with a constant
-/// 180-arcsecond eastward shift.
-fn datum_grid((west, south, east, north): (f64, f64, f64, f64)) -> Vec<u8> {
+/// An NTv2 grid of four nodes at the corners of `(west, south, east, north)`, with their shifts in
+/// arcseconds, north and west, from the south-eastern one westward, then northward.
+fn datum_grid((west, south, east, north): (f64, f64, f64, f64), shifts: [(f32, f32); 4]) -> Vec<u8> {
     fn record(bytes: &mut Vec<u8>, name: &str, value: &[u8]) {
         bytes.extend_from_slice(name.as_bytes());
         bytes.resize(bytes.len() + 8 - name.len(), b' ');
@@ -425,8 +425,8 @@ fn datum_grid((west, south, east, north): (f64, f64, f64, f64)) -> Vec<u8> {
         record(&mut bytes, name, &(degrees * 3600.0_f64).to_le_bytes());
     }
     record(&mut bytes, "GS_COUNT", &4_i64.to_le_bytes());
-    for _ in 0..4 {
-        for value in [0.0_f32, -180.0, 0.0, 0.0] {
+    for (northward, westward) in shifts {
+        for value in [northward, westward, 0.0, 0.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
@@ -565,7 +565,7 @@ fn sheets_shifted_by_a_grid_are_read_where_the_output_takes_them() {
 #[test]
 fn a_grid_beside_a_pole_keeps_the_sheet_that_a_footprint_takes_there() {
     let grid = "terrio_test_mosaic_pole.gsb";
-    crate::crs::register_grid(grid, datum_grid((-45.05, 89.994, -44.9, 89.997)));
+    crate::crs::register_grid(grid, datum_grid((-45.05, 89.994, -44.9, 89.997), [(0.0, -180.0); 4]));
     let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
     let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
     let mut sources = [
@@ -586,5 +586,36 @@ fn a_grid_beside_a_pole_keeps_the_sheet_that_a_footprint_takes_there() {
             ..Default::default()
         };
         assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} at a pole")) > 0);
+    }
+}
+
+/// Beside a sheet's edge, a pixel is sampled at its exact position, which can lie on the sheet when
+/// its approximation across a grid's edge is far from it.
+#[test]
+fn a_pixel_sampled_exactly_beside_an_edge_keeps_the_sheet_it_lies_on() {
+    let grid = "terrio_test_mosaic_edge.gsb";
+    crate::crs::register_grid(grid, datum_grid((0.38, 0.42, 0.47, 0.46), [(17.0, -110.0), (21.0, -170.0), (-13.0, -185.0), (9.0, -155.0)]));
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let sources: Vec<_> = [(0.28, 0.56, 11.0), (0.40, 0.56, 17.0), (0.28, 0.44, 23.0), (0.40, 0.44, 29.0)]
+        .into_iter()
+        .map(|(x, y, value)| {
+            let mut s = sheet(DataType::F64, (60, 60), [x, 0.002, 0.0, y, 0.0, -0.002], &shifted, |_, _| value);
+            s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+            s
+        })
+        .collect();
+    for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+        let o = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            extent: Some((0.24, 0.29, 0.57, 0.58)),
+            size: Some((105, 91)),
+            output_type: Some(DataType::F64),
+            dst_nodata: Nodata::Values(vec![f64::NAN]),
+            resampling,
+            error_threshold: 0.125,
+            ..Default::default()
+        };
+        assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} beside an edge")) > 0);
     }
 }

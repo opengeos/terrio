@@ -58,6 +58,55 @@ struct Checked {
     blocks: Vec<Option<Bounds>>,
     /// The [`row_spans`] that finding every block would have spared the sources seen so far.
     spared: usize,
+    /// The edges of all the sources that share the blocks.
+    edges: Edges,
+}
+
+/// Where the warp of a source can take a point's exact position instead of its approximation: within
+/// a pixel beyond one of its edges, prolonged ([`WarpContext::source_point`]). The least of each
+/// such pixel's columns and rows, in order.
+struct Edges {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl Edges {
+    /// Those of `sheets`, `(src_inv, (width, height))`, that differ from `src_inv` by their origin
+    /// alone, in the pixels of `src_inv`.
+    fn new(src_inv: &[f64; 6], sheets: &[Sheet]) -> Self {
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for (inv, (w, h)) in sheets.iter().filter(|(inv, _)| linear(inv) == linear(src_inv)) {
+            let (left, top) = (src_inv[0] - inv[0], src_inv[3] - inv[3]);
+            x.extend([left - 1.0, left + *w as f64]);
+            y.extend([top - 1.0, top + *h as f64]);
+        }
+        for v in [&mut x, &mut y] {
+            v.sort_unstable_by(f64::total_cmp);
+            v.dedup_by(|a, b| (*a - *b).abs() < Self::ROUNDING);
+        }
+        Self { x, y }
+    }
+
+    /// More than the rounding of an origin's shift.
+    const ROUNDING: f64 = 1e-3;
+
+    /// Whether a value of `low..=high` is in one of the pixels that `edges` start.
+    fn meet(edges: &[f64], low: f64, high: f64) -> bool {
+        let first = edges.partition_point(|e| e + 1.0 + 2.0 * Self::ROUNDING < low);
+        edges.get(first).is_some_and(|e| *e <= high + 2.0 * Self::ROUNDING)
+    }
+
+    fn meet_bounds(&self, b: Bounds) -> bool {
+        Self::meet(&self.x, b.0, b.2) || Self::meet(&self.y, b.1, b.3)
+    }
+}
+
+/// A source's transformation from its CRS to its pixels, and its size.
+pub(super) type Sheet = ([f64; 6], (usize, usize));
+
+/// The part of a transformation that sources differing by their origin share.
+fn linear(g: &[f64; 6]) -> [f64; 4] {
+    [g[1], g[2], g[4], g[5]]
 }
 
 impl Lattice {
@@ -138,9 +187,16 @@ impl WarpContext<'_> {
     /// sources of the same CRS and pixel size, and only when that costs no more than it spares
     /// these sources, half of the `later` ones being taken to be like this one: `None` until then.
     /// A source that is still to be `read` is always looked at: its pixels can cost far more than
-    /// the points. The window of the source is the lattice's, which can miss pixels: empty when it
-    /// finds nothing.
-    pub(super) fn checked_reach(&self, lattice: &mut Lattice, size: (usize, usize), later: usize, read: bool) -> Option<Option<Reach>> {
+    /// the points. `sheets` gives all the sources of the CRS. The window of the source is the
+    /// lattice's, which can miss pixels: empty when it finds nothing.
+    pub(super) fn checked_reach(
+        &self,
+        lattice: &mut Lattice,
+        size: (usize, usize),
+        later: usize,
+        read: bool,
+        sheets: impl Fn() -> Vec<Sheet>,
+    ) -> Option<Option<Reach>> {
         let found = self.reach(lattice)?;
         let (nx, ny) = (size.0.div_ceil(BLOCK), size.1.div_ceil(BLOCK));
         // The blocks that the lattice finds the source in: they are warped whole, whatever they hold.
@@ -153,9 +209,9 @@ impl WarpContext<'_> {
             Bounds((columns.start * BLOCK) as f64, (rows.start * BLOCK) as f64, right as f64, bottom as f64)
         };
         let inv = self.t.src_inv;
-        let linear = |g: &[f64; 6]| [g[1], g[2], g[4], g[5]];
         let at = lattice.checked.iter().position(|c| linear(&c.src_inv) == linear(&inv)).unwrap_or_else(|| {
-            lattice.checked.push(Checked { src_inv: inv, blocks: vec![None; nx * ny], spared: 0 });
+            let edges = Edges::new(&inv, &sheets());
+            lattice.checked.push(Checked { src_inv: inv, blocks: vec![None; nx * ny], spared: 0, edges });
             lattice.checked.len() - 1
         });
         let checked = &mut lattice.checked[at];
@@ -182,12 +238,14 @@ impl WarpContext<'_> {
         if !read && cost > checked.spared + spares * later / 2 {
             return None;
         }
+        let edges = &checked.edges;
         let new = crate::par::map_range(ny, |j| {
-            let found = runs[j].iter().map(|r| r.clone().map(|i| j * nx + i).zip(self.block_bounds(r.clone(), j, size)));
+            let found =
+                runs[j].iter().map(|r| r.clone().map(|i| j * nx + i).zip(self.block_bounds(r.clone(), j, size, edges, (left, top))));
             found.flatten().collect::<Vec<_>>()
         });
         for (at, b) in new.into_iter().flatten() {
-            checked.blocks[at] = Some(Bounds(b.0 + left, b.1 + top, b.2 + left, b.3 + top));
+            checked.blocks[at] = Some(b);
         }
         let turn = self.source_longitude_turn().filter(|turn| turn.is_finite() && *turn > 0.0);
         let margin = 2.0 + 2.0 * self.approx.max_error;
@@ -270,8 +328,17 @@ impl WarpContext<'_> {
     }
 
     /// The bounds, in the source's pixels, of the points that the warp samples in each of the blocks
-    /// `columns` of the row `j` of blocks: the pixels' centres, or their corners for an area.
-    fn block_bounds(&self, columns: std::ops::Range<usize>, j: usize, size: (usize, usize)) -> Vec<Bounds> {
+    /// `columns` of the row `j` of blocks: the pixels' centres, or their corners for an area. They
+    /// are moved by `origin`, to the pixels of `edges`, beside which the warp of a source can take
+    /// the exact position of a centre: they hold both.
+    fn block_bounds(
+        &self,
+        columns: std::ops::Range<usize>,
+        j: usize,
+        size: (usize, usize),
+        edges: &Edges,
+        origin: (f64, f64),
+    ) -> Vec<Bounds> {
         let area = self.resampling.is_area_based();
         let beyond = usize::from(area);
         let (x0, x1) = (columns.start * BLOCK, (columns.end * BLOCK).min(size.0) + beyond);
@@ -279,6 +346,7 @@ impl WarpContext<'_> {
         // `sum` and the areas on longitudes take each corner exactly, the others as the row's
         // interpolation places it.
         let exact = self.resampling == Resampling::Sum || self.uses_angular_area();
+        let approximate = !area && self.approx.max_error > 0.0;
         let mut batch = CornerBatch::default();
         for row in j * BLOCK..((j + 1) * BLOCK).min(size.1) + beyond {
             let CornerRow { x: xs, y: ys, ok } = match (area, exact) {
@@ -289,9 +357,20 @@ impl WarpContext<'_> {
             for (k, b) in bounds.iter_mut().enumerate() {
                 // The corners between two blocks belong to both.
                 let part = k * BLOCK..((k + 1) * BLOCK + beyond).min(xs.len());
-                for i in part {
-                    if ok[i] && xs[i].is_finite() && ys[i].is_finite() {
-                        b.add(Bounds(xs[i], ys[i], xs[i], ys[i]));
+                let point = |(x, y): (f64, f64)| {
+                    let (x, y) = (x + origin.0, y + origin.1);
+                    Bounds(x, y, x, y)
+                };
+                let sampled = part.filter(|&i| ok[i] && xs[i].is_finite() && ys[i].is_finite());
+                let mut row_bounds = Bounds::EMPTY;
+                sampled.clone().for_each(|i| row_bounds.add(point((xs[i], ys[i]))));
+                b.add(row_bounds);
+                if approximate && row_bounds.0 <= row_bounds.2 && edges.meet_bounds(row_bounds) {
+                    for i in sampled.filter(|&i| edges.meet_bounds(point((xs[i], ys[i])))) {
+                        let exact = self.t.point(true, (x0 + i) as f64 + 0.5, row as f64 + 0.5);
+                        if let Some(p) = exact.filter(|p| p.0.is_finite() && p.1.is_finite()) {
+                            b.add(point(p));
+                        }
                     }
                 }
             }
