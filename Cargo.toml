@@ -47,7 +47,7 @@ arrow-ipc = { version = "60", default-features = false }
 arrow-buffer = "60"
 arrow-select = "60"
 bytes = "1"
-quick-xml = "0.42"
+quick-xml = "0.43"
 # Finds markup in the features of a GML stream (drivers/vector/gml_stream.rs); quick-xml's own.
 memchr = "2"
 # Multi-byte DBF code pages (CP932, CP936, CP949, CP950) of shapefiles, with the differences of
