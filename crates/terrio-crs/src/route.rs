@@ -1468,6 +1468,7 @@ fn sort_legs(kind: &mut Kind, aoi: Option<&[f64; 4]>) {
 /// intersect, or not the area of interest.
 fn ranked(reg: &epsg::Registry, found: Vec<Found>, ctx: &OperationContext) -> Vec<(SortKey, Chain)> {
     let aoi = ctx.aoi();
+    let etrs89_pair = is_etrs89_etrf2000_pair(reg, ctx);
     let mut out: Vec<(SortKey, Chain)> = Vec::new();
     for f in found {
         let [(i1, r1), (i2, r2)] = f.legs;
@@ -1519,27 +1520,40 @@ fn ranked(reg: &epsg::Registry, found: Vec<Found>, ctx: &OperationContext) -> Ve
         };
         let rank = ctx.framed(rank);
         let legs = vec![Leg { op: o1.clone(), reverse: r1 }, Leg { op: o2.clone(), reverse: r2 }];
-        let key = SortKey::new(&rank, rank.name.clone(), pipeline_steps(&[(o1, r1), (o2, r2)]), aoi);
+        let etrs89_hub =
+            if etrs89_pair { if rank.name.contains("ETRF2000") && !rank.name.contains("ETRS89 to ETRS89-") { 1 } else { 2 } } else { 0 };
+        let key = SortKey::new(&rank, rank.name.clone(), pipeline_steps(&[(o1, r1), (o2, r2)]), aoi).with_etrs89_hub(etrs89_hub);
         out.push((key, Chain { legs, rank }));
     }
     out
 }
 
-/// Whether a chain goes from a national realization of ETRS89 to another through ETRS89 or an ETRF,
-/// by a null transformation at least one way, both of the ensemble's accuracy (0.1 m) at most:
-/// PROJ 9.9 then counts the accuracy once (`getAccuracy` in oputils.cpp).
+/// Whether PROJ's ETRF2000-hub tie-breaker (`SortFunction::compare` in
+/// `coordinateoperationfactory.cpp`) can fire between `ctx.src` and `ctx.dst`: both are national
+/// realizations (`ETRS89-*`) whose own names do not contain `ETRF2000` (if one does, every
+/// operation's name contains `ETRF2000`, so PROJ's `!uses_ETRF2000` check on the generic
+/// alternative is always false).
+fn is_etrs89_etrf2000_pair(reg: &epsg::Registry, ctx: &OperationContext) -> bool {
+    let eligible = |def: &Def| {
+        def.geog().and_then(|c| reg.geodetic.get(&c)).is_some_and(|g| g.name.starts_with("ETRS89-") && !g.name.contains("ETRF2000"))
+    };
+    eligible(ctx.src) && eligible(ctx.dst)
+}
+
+/// Whether a chain goes from a national realization of ETRS89 to another through ETRS89 or an ETRF
+/// without an intermediate conversion, by a null transformation at least one way, both of the
+/// ensemble's accuracy (0.1 m) at most: PROJ 9.9 then counts the accuracy once (`getAccuracy` in
+/// oputils.cpp).
 fn within_etrs89(reg: &epsg::Registry, f: &Found, worst: f64) -> bool {
     let ends = |(i, reverse): (usize, bool)| {
         let r = &reg.ops[i];
         if reverse { (r.target, r.source) } else { (r.source, r.target) }
     };
     let name = |code: u32| reg.geodetic.get(&code).map_or("", |g| g.name.as_str());
-    let ((from, middle), (_, to)) = (ends(f.legs[0]), ends(f.legs[1]));
-    let null = |(i, _): (usize, bool)| {
-        let r = &reg.ops[i];
-        !r.op.geocentric && r.op.is_null_shift()
-    };
+    let ((from, middle), (middle2, to)) = (ends(f.legs[0]), ends(f.legs[1]));
+    let null = |(i, _): (usize, bool)| reg.ops[i].op.is_null_shift();
     worst <= 0.1
+        && middle == middle2
         && (name(middle) == "ETRS89" || name(middle).starts_with("ETRF"))
         && name(from).starts_with("ETRS89-")
         && name(to).starts_with("ETRS89-")
@@ -1952,14 +1966,18 @@ fn shifted(ctx: &OperationContext) -> Option<Kind> {
 
 /// What PROJ sorts a transformation by, in its order: known accuracy first (unknown ones with
 /// grids first), then decreasing area within the area of interest, then accuracy, those without
-/// grids first, then those of fewer steps, then of fewer pipeline steps, then of shorter name,
-/// then of greater name.
+/// grids first, then the ETRF2000 hub over generic ETRS89 between national realizations
+/// (IOGP 373-07-7, `SortFunction::compare` in `coordinateoperationfactory.cpp`), then those of
+/// fewer steps, then of fewer pipeline steps, then of shorter name, then of greater name.
 struct SortKey {
     unknown: bool,
     unknown_without_grids: bool,
     area: f64,
     accuracy: f64,
     grids: bool,
+    /// `0` outside ETRS89-XXX to ETRS89-YYY (or for a direct transformation), `1` for an ETRF2000
+    /// hub chain, `2` for other chains (generic `ETRS89 to ETRS89-` or other hubs).
+    etrs89_hub: u8,
     steps: usize,
     pipeline_steps: usize,
     name: String,
@@ -1977,10 +1995,17 @@ impl SortKey {
             area,
             accuracy: if unknown { 0.0 } else { op.accuracy },
             grids,
+            etrs89_hub: 0,
             steps: name.split(" + ").count(),
             pipeline_steps,
             name,
         }
+    }
+
+    /// Sets the ETRS89-XXX to ETRS89-YYY hub rank (`0` direct, `1` ETRF2000, `2` other).
+    fn with_etrs89_hub(mut self, etrs89_hub: u8) -> Self {
+        self.etrs89_hub = etrs89_hub;
+        self
     }
 
     /// The order of two keys: a total order.
@@ -1991,6 +2016,7 @@ impl SortKey {
             .then(other.area.total_cmp(&self.area))
             .then(self.accuracy.total_cmp(&other.accuracy))
             .then(self.grids.cmp(&other.grids))
+            .then(self.etrs89_hub.cmp(&other.etrs89_hub))
             .then(self.steps.cmp(&other.steps))
             .then(self.pipeline_steps.cmp(&other.pipeline_steps))
             .then(self.name.len().cmp(&other.name.len()))
@@ -2363,6 +2389,29 @@ mod tests {
         // Through WGS 84 rather than ETRS89, of equal accuracy and area: the shorter name first.
         let p = moved(2392, 4124, 2500642.641281675, 7632767.385064217);
         assert!(close(p, (24.016658156077746, 68.77924926097009), 1e-7), "{p:?}");
+    }
+
+    /// Reference values from GDAL 3.13.3 / PROJ 9.9 (`getAccuracy` in `oputils.cpp` and
+    /// `SortFunction::compare` in `coordinateoperationfactory.cpp`).
+    #[test]
+    fn etrs89_national_realizations_prefer_etrf2000_hub_as_proj() {
+        let close = |(x, y): (f64, f64), (gx, gy): (f64, f64), tol: f64| (x - gx).abs() < tol && (y - gy).abs() < tol;
+        // ETRS89-CHE [CHTRS95] to ETRS89-ITA [RDN2008] / UTM zone 32N: geocentric null leg to
+        // ETRF2000 (EPSG:11167, 0.1 m) shares the ensemble accuracy (0.1 m) with the Helmert leg
+        // (0.01 m) and beats the generic ETRS89 null chain via IOGP 373-07-7 (~0.23 m shift).
+        let p = moved(4151, 6707, 8.225, 46.81);
+        assert!(close(p, (440871.5676372914, 5184341.870527936), 1e-3), "{p:?}");
+        // ETRS89-ITA [RDN2008] to ETRS89-SVN [D96]: ETRF2000 hub beats generic ETRS89 at 0.1 m.
+        let p = moved(6706, 4765, 13.6, 46.0);
+        assert!(close(p, (13.600000120942404, 45.999999556798045), 1e-8), "{p:?}");
+        // ETRS89-GBR [OSNet v2009] to ETRS89-IRE [ETRF2000]: target name contains ETRF2000, so
+        // PROJ's !uses_ETRF2000 check on the generic chain is false and fewer steps win (null).
+        let p = moved(11009, 4173, -7.08, 53.41);
+        assert!(close(p, (-7.08, 53.41), 1e-12), "{p:?}");
+        // ETRS89-POL [PL-ETRF2000] to ETRS89-DEU [ETRS89/DREF91/2025]: generic ETRS89 null
+        // (2 steps, 0.1 m) beats ITRF2020 (4 steps, 0.1 m).
+        let p = moved(9702, 11199, 14.5, 52.0);
+        assert!(close(p, (14.5, 52.0), 1e-12), "{p:?}");
     }
 
     #[test]
