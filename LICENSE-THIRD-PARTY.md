@@ -2301,7 +2301,7 @@ Used by:
 
 Used by:
 
-- [lzma-rust2 0.26.1](https://github.com/hasenbanck/lzma-rust2/)
+- [lzma-rust2 0.27.0](https://github.com/hasenbanck/lzma-rust2/)
 
 ```text
                                  Apache License
