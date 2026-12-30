@@ -1703,6 +1703,21 @@ pub(crate) fn in_child(secs: u64, child: impl FnOnce() -> bool) -> Option<i32> {
 /// forever. In a process of its own, a scenario's forks copy only the scenario's threads.
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
+    alone_with(None, secs, scenario);
+}
+
+/// [`alone`], with a pool of `threads` threads in the test's own process, whatever the machine has:
+/// for a scenario whose memory checks count what each thread of the pool may keep.
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+pub(crate) fn alone_on(threads: usize, secs: u64, scenario: impl FnOnce() -> bool) {
+    alone_with(Some(threads), secs, || {
+        assert_eq!(pool_threads(), threads);
+        scenario()
+    });
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn alone_with(threads: Option<usize>, secs: u64, scenario: impl FnOnce() -> bool) {
     const ALONE: &str = "TERRIO_TEST_ALONE";
     let name = std::thread::current().name().expect("a test thread is named after its test").to_string();
     if std::env::var_os(ALONE).is_some_and(|v| v == name.as_str()) {
@@ -1714,6 +1729,7 @@ pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
     let mut process = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
         .env(ALONE, &name)
+        .envs(threads.map(|n| ("RAYON_NUM_THREADS", n.to_string())))
         .stdout(out.try_clone().expect("the log file"))
         .stderr(out)
         .spawn()

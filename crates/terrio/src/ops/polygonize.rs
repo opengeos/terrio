@@ -8,9 +8,9 @@
 //!
 //! Each connected region of pixels with the same value becomes one polygon feature, with holes
 //! where other regions lie inside it. Regions connect through pixel sides (4-connectedness) or
-//! also through corners (8-connectedness). Pixels that are nodata, NaN, or zero in the mask are
-//! left out. Polygon vertices lie on pixel corners; exterior rings run counter-clockwise and holes
-//! clockwise, and only the corners where a boundary turns are kept.
+//! also through corners (8-connectedness). Pixels that are nodata, NaN, or zero or NaN in the
+//! mask are left out. Polygon vertices lie on pixel corners; exterior rings run counter-clockwise
+//! and holes clockwise, and only the corners where a boundary turns are kept.
 //!
 //! Regions are labelled over runs of equal pixels, in parallel strips (the private `rle_ccl` module), and
 //! numbered by their first pixel in scan order; the band is read in its own type (no `f64` copy).
@@ -35,7 +35,8 @@ pub struct PolygonizeOptions {
     pub connectedness8: bool,
     /// `-nomask`: do not leave out nodata pixels.
     pub ignore_nodata: bool,
-    /// `-mask`: leave out the pixels where the first band of this raster, on the same grid, is 0.
+    /// `-mask`: leave out the pixels where the first band of this raster, on the same grid, is 0
+    /// or NaN.
     pub mask: Option<RasterDataset>,
 }
 
@@ -51,12 +52,13 @@ const NORTH: u8 = 2;
 const WEST: u8 = 4;
 const SOUTH: u8 = 8;
 
-/// Clears the pixels of `out` where the mask `m` (a row of the mask band) is 0.
+/// Clears the pixels of `out` where the mask `m` (a row of the mask band) is 0 or NaN.
 fn and_nonzero(m: BandView<'_>, out: &mut [bool]) {
     macro_rules! nonzero {
         ($s:expr) => {
             for (o, &x) in out.iter_mut().zip($s) {
-                *o &= x.to_f64() != 0.0;
+                let v = x.to_f64();
+                *o &= !v.is_nan() && v != 0.0;
             }
         };
     }
@@ -546,7 +548,7 @@ mod tests {
             };
             let valid = |i: usize| {
                 let v = values[i];
-                !v.is_nan() && nodata.is_none_or(|nd| v != nd) && mask.as_ref().is_none_or(|m| m[i] != 0.0)
+                !v.is_nan() && nodata.is_none_or(|nd| v != nd) && mask.as_ref().is_none_or(|m| !m[i].is_nan() && m[i] != 0.0)
             };
 
             // Label connected regions with a union-find over equal, valid neighbours.
@@ -960,6 +962,25 @@ mod tests {
                     assert_eq!(format!("{:?}", got.features), format!("{:?}", want.features), "{nodata:?} eight={eight}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn nan_mask_cells_are_omitted() {
+        let ds = raster(2, 2, &[1.0, 2.0, 3.0, 4.0], None);
+        for dt in [DataType::F32, DataType::F64] {
+            let cfg = RasterConfig { cols: 2, rows: 2, bands: 1, data_type: dt, ..Default::default() };
+            let data = match dt {
+                DataType::F32 => crate::raster::RasterData::F32(vec![1.0, f32::NAN, 0.0, 1.0]),
+                DataType::F64 => crate::raster::RasterData::F64(vec![1.0, f64::NAN, 0.0, 1.0]),
+                _ => unreachable!(),
+            };
+            let mask = RasterDataset::new(Raster::from_data_native(cfg, data).unwrap(), false);
+            let o = PolygonizeOptions { mask: Some(mask), ..Default::default() };
+            let got = polygonize(&ds, &o).unwrap();
+            let mut vals: Vec<i64> = got.features.iter().map(|f| f.attributes[0].as_i64().unwrap()).collect();
+            vals.sort_unstable();
+            assert_eq!(vals, vec![1, 4], "{dt:?}");
         }
     }
 }

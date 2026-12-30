@@ -148,6 +148,13 @@ NULL
 }
 
 
+`tr_polygonize_impl` <- function(`r`, `dst`, `band`, `field_name`, `layer_name`, `connectedness`, `ignore_nodata`, `format`, `co_keys`, `co_vals`, `append`, `overwrite`, `mask` = NULL) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  `mask` <- .savvy_extract_ptr(`mask`, "terrio::TrRast")
+  .savvy_wrap_TrVect(.Call(savvy_tr_polygonize_impl__impl, `r`, `dst`, `band`, `field_name`, `layer_name`, `connectedness`, `ignore_nodata`, `format`, `co_keys`, `co_vals`, `append`, `overwrite`, `mask`))
+}
+
+
 `tr_project_xy_impl` <- function(`x`, `y`, `z`, `has_z`, `from_crs`, `to_crs`, `src_epoch`, `dst_epoch`, `allow_ballpark`, `only_best`, `promote_to_3d`) {
   .Call(savvy_tr_project_xy_impl__impl, `x`, `y`, `z`, `has_z`, `from_crs`, `to_crs`, `src_epoch`, `dst_epoch`, `allow_ballpark`, `only_best`, `promote_to_3d`)
 }

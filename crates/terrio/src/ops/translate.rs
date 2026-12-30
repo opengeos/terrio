@@ -4377,7 +4377,7 @@ mod tests {
         crate::write_raster_dataset(&ds, &src, &options).unwrap();
         let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
         let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
-        crate::par::alone(120, move || {
+        crate::par::alone_on(4, 120, move || {
             let write = |out: &str| {
                 let mut lazy = crate::open_raster_lazy(&src).unwrap();
                 translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, out, &options)

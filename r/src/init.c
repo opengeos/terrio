@@ -144,6 +144,11 @@ SEXP savvy_tr_parse_crs_impl__impl(SEXP c_arg__crs) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_polygonize_impl__impl(SEXP c_arg__r, SEXP c_arg__dst, SEXP c_arg__band, SEXP c_arg__field_name, SEXP c_arg__layer_name, SEXP c_arg__connectedness, SEXP c_arg__ignore_nodata, SEXP c_arg__format, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__append, SEXP c_arg__overwrite, SEXP c_arg__mask) {
+    SEXP res = savvy_tr_polygonize_impl__ffi(c_arg__r, c_arg__dst, c_arg__band, c_arg__field_name, c_arg__layer_name, c_arg__connectedness, c_arg__ignore_nodata, c_arg__format, c_arg__co_keys, c_arg__co_vals, c_arg__append, c_arg__overwrite, c_arg__mask);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_project_xy_impl__impl(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__z, SEXP c_arg__has_z, SEXP c_arg__from_crs, SEXP c_arg__to_crs, SEXP c_arg__src_epoch, SEXP c_arg__dst_epoch, SEXP c_arg__allow_ballpark, SEXP c_arg__only_best, SEXP c_arg__promote_to_3d) {
     SEXP res = savvy_tr_project_xy_impl__ffi(c_arg__x, c_arg__y, c_arg__z, c_arg__has_z, c_arg__from_crs, c_arg__to_crs, c_arg__src_epoch, c_arg__dst_epoch, c_arg__allow_ballpark, c_arg__only_best, c_arg__promote_to_3d);
     return handle_result(res);
@@ -606,6 +611,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_network_stats_impl__impl", (DL_FUNC) &savvy_tr_network_stats_impl__impl, 0},
     {"savvy_tr_open_bytes_impl__impl", (DL_FUNC) &savvy_tr_open_bytes_impl__impl, 3},
     {"savvy_tr_parse_crs_impl__impl", (DL_FUNC) &savvy_tr_parse_crs_impl__impl, 1},
+    {"savvy_tr_polygonize_impl__impl", (DL_FUNC) &savvy_tr_polygonize_impl__impl, 13},
     {"savvy_tr_project_xy_impl__impl", (DL_FUNC) &savvy_tr_project_xy_impl__impl, 11},
     {"savvy_tr_rasterize_impl__impl", (DL_FUNC) &savvy_tr_rasterize_impl__impl, 17},
     {"savvy_tr_reset_network_stats_impl__impl", (DL_FUNC) &savvy_tr_reset_network_stats_impl__impl, 0},

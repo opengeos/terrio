@@ -7876,7 +7876,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn a_cog_written_under_a_memory_limit_queues_no_row_of_tiles_and_is_the_same_file() {
-        crate::par::alone(120, || {
+        crate::par::alone_on(4, 120, || {
             let (cols, rows, slab) = (8192, 1536, 512);
             let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
             let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
@@ -7915,7 +7915,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn a_cog_with_computed_overviews_written_under_a_memory_limit_is_the_same_file() {
-        crate::par::alone(120, || {
+        crate::par::alone_on(4, 120, || {
             let (cols, rows, slab) = (4096, 2048, 512);
             let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
             let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
@@ -7970,7 +7970,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn a_cubic_f64_cog_with_infinity_under_a_memory_limit_is_the_same_file() {
-        crate::par::alone(120, || {
+        crate::par::alone_on(4, 120, || {
             let (cols, rows, slab) = (4096, 2048, 512);
             let values: Vec<f64> = (0..cols * rows).map(|i| if i % cols < 1034 { f64::INFINITY } else { -1.0 }).collect();
             let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F64, ..Default::default() };
