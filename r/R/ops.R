@@ -496,7 +496,7 @@ tr_warp <- function(
     if (!is.numeric(v) || !length(v) || any(is.na(v) & !is.nan(v))) {
       stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
     }
-    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE))
+    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE, decimal.mark = "."))
     paste(vals, collapse = " ")
   }
   if (!is.numeric(error_threshold) || length(error_threshold) != 1L || !is.finite(error_threshold) || error_threshold < 0) {
@@ -629,6 +629,249 @@ tr_warp <- function(
       init_h
     )
   })
+  .wrap_dst_rast(h, dst)
+}
+
+#' Mosaic Multiple Rasters into One Raster or Virtual Mosaic (VRT)
+#'
+#' Mosaics two or more (or one) rasters into a single `terrio_rast`
+#' (`terrio::ops::mosaic`, matching `terrio mosaic`, GDAL 3.13.3 `gdalbuildvrt`,
+#' and Python's `terrio.mosaic()`). For materialized mosaics, sources in
+#' different known CRSs are reprojected into `dst_crs` (or into the first
+#' source's CRS when known); if `dst_crs` is omitted and the first source's CRS
+#' is unknown, coordinates are used as supplied and the output CRS stays
+#' unknown. A virtual mosaic (VRT) cannot reproject its sources.
+#'
+#' @details
+#' When `dst` ends with `".vrt"` (or `format = "VRT"`), `tr_mosaic()` reads
+#' only source headers when the source reader supports lazy header inspection
+#' (formats read eagerly load the source to obtain its header), writes a local
+#' virtual mosaic VRT referencing the sources (which must be file paths/URLs or
+#' unmodified path-backed `terrio_rast`s in compatible CRSs; if in-session
+#' `tr_assign_crs()` or `names<-` changes were applied, pass the original path
+#' or write a materialized mosaic), and returns it opened lazily. When `dst` is
+#' a lossless `.tif`/`.tiff` GeoTIFF or COG and all sources are path-backed,
+#' pixels are streamed in row strips when sources are pixel-aligned or support
+#' compatible windowed resampling, no reprojection (`dst_crs`) or source
+#' overwrite is needed, and any existing `dst` can be replaced atomically (for
+#' example, not hard-linked); otherwise sources are read whole.
+#'
+#' @param x A non-empty `list` of `terrio_rast` objects (or objects accepted by
+#'   [tr_raster()]) and/or raster paths/URLs, a character vector of raster
+#'   paths/URLs, or a single `terrio_rast`.
+#' @param dst Optional output path. When given, the mosaic is written there and
+#'   returned opened lazily (including `.vrt` virtual mosaics).
+#' @param resolution Resolution rule when `res` is `NULL`: `"average"`
+#'   (default), `"highest"`, or `"lowest"`.
+#' @param res Optional explicit output pixel size: one positive number or
+#'   named `c(x = , y = )`, overriding `resolution`.
+#' @param ext Optional target extent: named numeric
+#'   `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()`,
+#'   `terrio_bounds`, `terrio_rast`, or `terrio_vect`. When `ext` carries a CRS
+#'   (`sf::st_bbox()`, `terrio_rast`, `terrio_vect`), it must match the output
+#'   mosaic's CRS.
+#' @param target_aligned_pixels Logical; align `ext` to multiples of the output
+#'   resolution.
+#' @param separate Logical; place each source into its own band instead of
+#'   compositing overlapping sources.
+#' @param bands Optional integer vector of 1-based source band indices.
+#' @param nodata,src_nodata,dst_nodata Source and output nodata values: numbers
+#'   or `"none"`. `src_nodata` and `dst_nodata` fall back to `nodata`, then to
+#'   the source bands' declared nodata values.
+#' @param resampling Resampling method when sources are resampled or
+#'   reprojected (default `"near"`).
+#' @param dst_crs Optional output CRS string. When omitted, defaults to the
+#'   first source's CRS (if the first source's CRS is unknown, coordinates are
+#'   used as supplied without reprojection and the output CRS remains unknown).
+#' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`,
+#'   `"VRT"`).
+#' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
+#' @param tile_size Output tile size in pixels for `dst`.
+#' @param bigtiff Logical; write a BigTIFF to `dst`.
+#' @param options Named list, named vector, or `"KEY=VALUE"` character strings
+#'   of creation options for `dst`.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
+#' @return A `terrio_rast`: in memory when `dst` is `NULL`, or opened lazily
+#'   from `dst`.
+#' @export
+#' @examples
+#' r1 <- tr_raster(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:32610")
+#' r2 <- tr_raster(matrix(2, 2, 2), ext = c(xmin = 2, ymin = 0, xmax = 4, ymax = 2), crs = "EPSG:32610")
+#' m <- tr_mosaic(list(r1, r2))
+#' dim(m)
+tr_mosaic <- function(
+    x,
+    dst = NULL,
+    resolution = c("average", "highest", "lowest"),
+    res = NULL,
+    ext = NULL,
+    target_aligned_pixels = FALSE,
+    separate = FALSE,
+    bands = NULL,
+    nodata = NULL,
+    src_nodata = NULL,
+    dst_nodata = NULL,
+    resampling = "near",
+    dst_crs = NULL,
+    format = NULL,
+    compress = NULL,
+    tile_size = NULL,
+    bigtiff = FALSE,
+    options = NULL,
+    overwrite = FALSE) {
+  target_aligned_pixels <- .scalar_lgl(target_aligned_pixels, "target_aligned_pixels")
+  separate <- .scalar_lgl(separate, "separate")
+  bigtiff <- .scalar_lgl(bigtiff, "bigtiff")
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
+  if (!is.null(dst)) {
+    if (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(trimws(dst))) {
+      stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
+    }
+    if (startsWith(dst, "~")) {
+      dst <- path.expand(dst)
+    }
+  }
+  .check_tile_size(tile_size)
+  co <- .pack_write_options(options, "options")
+  resamp_str <- .scalar_str(resampling, "resampling")
+  dst_crs_str <- .scalar_str(dst_crs, "dst_crs", allow_null = TRUE)
+  if (!is.null(dst_crs) && !nzchar(trimws(dst_crs_str))) {
+    stop("`dst_crs` must be `NULL` or a single non-empty CRS string.", call. = FALSE)
+  }
+  fmt_str <- .scalar_str(format, "format", allow_null = TRUE)
+  cmp_str <- .scalar_str(compress, "compress", allow_null = TRUE)
+  ts_int <- if (is.null(tile_size)) 0L else as.integer(tile_size)
+  if (is.null(dst) && (nzchar(fmt_str) || nzchar(cmp_str) || ts_int > 0L || bigtiff || length(co$keys) > 0L)) {
+    stop("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given.", call. = FALSE)
+  }
+  .check_dst_overwrite(dst, overwrite)
+  resolution <- if (missing(resolution) || identical(resolution, c("average", "highest", "lowest"))) {
+    "average"
+  } else {
+    tolower(trimws(.scalar_str(resolution, "resolution")))
+  }
+  if (!resolution %in% c("average", "highest", "lowest")) {
+    stop("`resolution` must be `\"average\"`, `\"highest\"`, or `\"lowest\"`.", call. = FALSE)
+  }
+  res_vec <- if (is.null(res) || length(res) == 1L) {
+    if (!is.null(res) && (!is.numeric(res) || is.logical(res))) {
+      stop("`res` must be numeric (`NULL`, one positive number, or named `c(x = , y = )`).", call. = FALSE)
+    }
+    as.double(res)
+  } else {
+    .named_pair(res, c("x", "y"), "res")
+  }
+  if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
+    stop("`res` must be finite and strictly positive.", call. = FALSE)
+  }
+  ext_vec <- numeric()
+  ext_crs_str <- ""
+  if (!is.null(ext)) {
+    if (inherits(ext, "terrio_vect")) {
+      ext_layers <- .vect_handle(ext)$layer_names()
+      if (!.vect_layer_selected(ext) && length(ext_layers) > 1L) {
+        stop(
+          sprintf(
+            "`ext` has %d layers (%s); select one with `tr_vector(ext, layer = ...)`.",
+            length(ext_layers),
+            paste(ext_layers, collapse = ", ")
+          ),
+          call. = FALSE
+        )
+      }
+    }
+    ext_vec <- .ext_internal(ext, "ext")
+    if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
+      stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
+    }
+    ext_crs_str <- .extent_crs_str(ext)
+  }
+  band_vec <- if (is.null(bands)) {
+    integer()
+  } else {
+    if (!is.numeric(bands) || is.logical(bands) || !length(bands) ||
+        any(!is.finite(bands)) || any(bands != floor(bands)) || any(bands < 1) ||
+        any(bands > .Machine$integer.max)) {
+      stop("`bands` must contain 1-based positive integers.", call. = FALSE)
+    }
+    as.integer(bands)
+  }
+  nodata_str <- function(v, name) {
+    if (is.null(v)) return("")
+    if (is.character(v)) {
+      if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single non-missing string or numbers.", name), call. = FALSE)
+      return(v)
+    }
+    if (!is.numeric(v) || is.logical(v) || !length(v) || any(is.na(v) & !is.nan(v))) {
+      stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
+    }
+    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE, decimal.mark = "."))
+    paste(vals, collapse = " ")
+  }
+  nd_str <- nodata_str(nodata, "nodata")
+  src_nd_str <- nodata_str(src_nodata, "src_nodata")
+  dst_nd_str <- nodata_str(dst_nodata, "dst_nodata")
+  dst_str <- if (is.null(dst)) "" else as.character(dst)[1L]
+
+  items <- if (inherits(x, "terrio_rast")) {
+    list(x)
+  } else if (is.character(x)) {
+    if (!length(x) || anyNA(x) || any(!nzchar(trimws(x)))) {
+      stop("`x` must contain non-empty raster paths or URLs.", call. = FALSE)
+    }
+    as.list(x)
+  } else if (is.list(x) && !is.data.frame(x)) {
+    if (!length(x)) {
+      stop("`x` must contain at least one source raster.", call. = FALSE)
+    }
+    for (el in x) {
+      if (is.null(el) || (is.character(el) && (length(el) != 1L || is.na(el) || !nzchar(trimws(el))))) {
+        stop("`x` elements must be non-empty raster paths/URLs or raster objects.", call. = FALSE)
+      }
+    }
+    x
+  } else {
+    stop("`x` must be a non-empty `list` of rasters/paths or a character vector of paths.", call. = FALSE)
+  }
+
+  plan <- TrMosaicPlan$new()
+  for (el in items) {
+    if (is.character(el)) {
+      plan$add_path(if (startsWith(el, "~")) path.expand(el) else el)
+    } else {
+      r <- if (inherits(el, "terrio_rast")) el else tr_raster(el)
+      allow_path <- is.null(.env_field(r, "crs_override")) && is.null(.env_field(r, "names_override"))
+      plan$add_rast(.rast_handle(r), allow_path)
+    }
+  }
+
+  on.exit({
+    for (w in tr_take_warnings_impl()) {
+      warning(w, call. = FALSE)
+    }
+  }, add = TRUE)
+  h <- plan$run(
+    dst_str,
+    resolution,
+    res_vec,
+    ext_vec,
+    ext_crs_str,
+    target_aligned_pixels,
+    separate,
+    band_vec,
+    nd_str,
+    src_nd_str,
+    dst_nd_str,
+    resamp_str,
+    dst_crs_str,
+    fmt_str,
+    cmp_str,
+    ts_int,
+    bigtiff,
+    co$keys,
+    co$vals
+  )
   .wrap_dst_rast(h, dst)
 }
 

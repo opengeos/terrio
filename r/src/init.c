@@ -354,6 +354,26 @@ SEXP savvy_TrMdimArray_transpose_names__impl(SEXP self__, SEXP c_arg__names) {
     return handle_result(res);
 }
 
+SEXP savvy_TrMosaicPlan_add_path__impl(SEXP self__, SEXP c_arg__path) {
+    SEXP res = savvy_TrMosaicPlan_add_path__ffi(self__, c_arg__path);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMosaicPlan_add_rast__impl(SEXP self__, SEXP c_arg__r, SEXP c_arg__allow_path) {
+    SEXP res = savvy_TrMosaicPlan_add_rast__ffi(self__, c_arg__r, c_arg__allow_path);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMosaicPlan_new__impl(void) {
+    SEXP res = savvy_TrMosaicPlan_new__ffi();
+    return handle_result(res);
+}
+
+SEXP savvy_TrMosaicPlan_run__impl(SEXP self__, SEXP c_arg__dst, SEXP c_arg__resolution, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__ext_crs, SEXP c_arg__target_aligned_pixels, SEXP c_arg__separate, SEXP c_arg__bands, SEXP c_arg__nodata, SEXP c_arg__src_nodata, SEXP c_arg__dst_nodata, SEXP c_arg__resampling, SEXP c_arg__dst_crs, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals) {
+    SEXP res = savvy_TrMosaicPlan_run__ffi(self__, c_arg__dst, c_arg__resolution, c_arg__res, c_arg__extent, c_arg__ext_crs, c_arg__target_aligned_pixels, c_arg__separate, c_arg__bands, c_arg__nodata, c_arg__src_nodata, c_arg__dst_nodata, c_arg__resampling, c_arg__dst_crs, c_arg__format, c_arg__compress, c_arg__tile_size, c_arg__bigtiff, c_arg__co_keys, c_arg__co_vals);
+    return handle_result(res);
+}
+
 SEXP savvy_TrRast_band_names__impl(SEXP self__) {
     SEXP res = savvy_TrRast_band_names__ffi(self__);
     return handle_result(res);
@@ -663,6 +683,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrMdimArray_slice_name__impl", (DL_FUNC) &savvy_TrMdimArray_slice_name__impl, 5},
     {"savvy_TrMdimArray_transpose_axes__impl", (DL_FUNC) &savvy_TrMdimArray_transpose_axes__impl, 2},
     {"savvy_TrMdimArray_transpose_names__impl", (DL_FUNC) &savvy_TrMdimArray_transpose_names__impl, 2},
+    {"savvy_TrMosaicPlan_add_path__impl", (DL_FUNC) &savvy_TrMosaicPlan_add_path__impl, 2},
+    {"savvy_TrMosaicPlan_add_rast__impl", (DL_FUNC) &savvy_TrMosaicPlan_add_rast__impl, 3},
+    {"savvy_TrMosaicPlan_new__impl", (DL_FUNC) &savvy_TrMosaicPlan_new__impl, 0},
+    {"savvy_TrMosaicPlan_run__impl", (DL_FUNC) &savvy_TrMosaicPlan_run__impl, 20},
     {"savvy_TrRast_band_names__impl", (DL_FUNC) &savvy_TrRast_band_names__impl, 1},
     {"savvy_TrRast_crs_info__impl", (DL_FUNC) &savvy_TrRast_crs_info__impl, 1},
     {"savvy_TrRast_data_type__impl", (DL_FUNC) &savvy_TrRast_data_type__impl, 1},
