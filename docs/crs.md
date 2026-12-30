@@ -644,6 +644,11 @@ is 9°), with a `+vto_meter` fraction (`1200/3937`); unknown names, the scale-fa
 Unreadable `towgs84` lists inside extensions retain the legacy behavior of ignoring the
 shift. This differs from PROJ, which can interpret unreadable elements as zero.
 
+A PROJ string that is a coordinate operation is refused as a CRS, as PROJ 9.9.1 refuses it: a
+`+proj=pipeline` of several steps or with an inverted one, and any definition with a bare `+inv`. A
+pipeline whose only step defines a CRS is that CRS. In a WKT's `PROJ4` extension, an operation is
+refused when transforming.
+
 PROJ parameter exports preserve projection-specific standard parallels, the
 validated PROJ4 extension of a WKT definition (including Web Mercator), named
 PROJ datums and explicit WKT `TOWGS84` operations. A datum with neither a PROJ
