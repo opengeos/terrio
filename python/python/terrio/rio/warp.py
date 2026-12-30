@@ -456,16 +456,15 @@ def _rpc_args(rpcs: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     return {"rpc": _rpc_items(rpcs), "to": _rpc_options(opts)}
 
 
-def _operation_args(kwargs: dict[str, Any]) -> dict[str, str]:
+def _operation_args(kwargs: dict[str, Any]) -> dict[str, Any]:
     """The coordinate operation options (`ALLOW_BALLPARK`, `ONLY_BEST`, `PROMOTE_TO_3D`).
-
-    They are read as GDAL reads a boolean: any value but NO, FALSE, OFF and 0 is true.
 
     Args:
         kwargs: GDAL transformer and warp options.
 
     Returns:
-        dict: The options, their values `YES` or `NO`.
+        dict: The options. The warp refuses a value that is not a boolean, which GDAL reads as
+            true, so that a misspelt one is not lost.
 
     Raises:
         ValueError: For `COORDINATE_OPERATION`, which GDAL applies and terrio has no equivalent of.
@@ -480,7 +479,7 @@ def _operation_args(kwargs: dict[str, Any]) -> dict[str, str]:
             "ONLY_BEST",
             "AUTO",
         ):
-            out[key] = "NO" if value in ("NO", "FALSE", "OFF", "0") else "YES"
+            out[key] = value
     return out
 
 

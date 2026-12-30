@@ -553,10 +553,10 @@ pub mod __private {
         crate::ops::warp::check_transformer_options(names, others)
     }
 
-    /// Applies a transformer method (`gdalwarp -to METHOD=`) that reads the first source's own
-    /// georeferencing to a warp's options, and returns whether `method` is one.
-    pub fn apply_source_method(o: &mut crate::ops::warp::WarpOptions, path: &str, method: &str) -> crate::Result<bool> {
-        crate::ops::warp::apply_source_method(o, path, method)
+    /// Applies a transformer method (`gdalwarp -to METHOD=`) that reads the sources' own
+    /// georeferencing to a warp's options. Another method changes nothing.
+    pub fn apply_source_method(o: &mut crate::ops::warp::WarpOptions, paths: &[String], method: &str) -> crate::Result<()> {
+        crate::ops::warp::apply_source_method(o, paths, method)
     }
 
     /// Refuses an output that is not a local file, for a binding or command that writes a VRT file

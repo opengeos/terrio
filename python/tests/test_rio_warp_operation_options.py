@@ -48,6 +48,12 @@ def test_a_coordinate_operation_is_refused():
         _reproject(COORDINATE_OPERATION="+proj=noop")
 
 
+@pytest.mark.parametrize("name", ["ALLOW_BALLPARK", "ONLY_BEST"])
+def test_a_misspelt_value_is_refused(name):
+    with pytest.raises(Exception, match=f"{name} must be YES or NO"):
+        _reproject(**{name: "NOO"})
+
+
 def test_default_transform_takes_the_operation_options():
     bounds = (110, 34.96, 110.04, 35)
     corners = [(0, 0, 110, 35), (0, 4, 110.04, 35), (4, 4, 110.04, 34.96), (4, 0, 110, 34.96)]

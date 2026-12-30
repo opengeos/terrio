@@ -1270,6 +1270,14 @@ fn warp_method_picks_the_georeferencing_of_the_source() {
     refused("dem.asc", &["--to", "METHOD=GCP_TPS"], "has no GCPs");
     refused("gcp.tif", &["--to", "METHOD=GEOTRANSFORM"], "has no geotransform");
     refused("gcp.tif", &["--tps", "--to", "METHOD=GCP_POLYNOMIAL"], "excludes");
+    // Every source is placed by its own geotransform.
+    let two = |second: &str| {
+        run(&["warp", "dem.asc", second, "two.tif", "--s-srs", "EPSG:4326", "--t-srs", "EPSG:4326", "--to", "METHOD=GEOTRANSFORM"], d)
+    };
+    assert!(String::from_utf8_lossy(&two("gcp.tif").stderr).contains("gcp.tif has no geotransform") && !d.join("two.tif").exists());
+    std::fs::write(d.join("east.asc"), "ncols 3\nnrows 3\nxllcorner 13\nyllcorner 45\ncellsize 1\n1 2 3\n4 5 6\n7 8 9\n").unwrap();
+    assert!(two("east.asc").status.success());
+    assert_eq!(terrio::open_raster(d.join("two.tif").to_str().unwrap()).unwrap().raster.cols, 6);
 
     let warped = |out: &str, options: &[&str]| {
         let output = warp("gcp.tif", out, options);

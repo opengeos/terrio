@@ -209,7 +209,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         return Err(terrio::Error::InvalidArgument("--tap needs --tr".into()));
     }
     if let Some(m) = method.as_deref() {
-        super::quiet(|| terrio::__private::apply_source_method(&mut o, &inputs[0], m))?;
+        super::quiet(|| terrio::__private::apply_source_method(&mut o, inputs, m))?;
     }
     // A first source with RPCs, which the transformer may use (gdalwarp's FetchSrcMethod).
     let local = !inputs[0].contains("://") && !inputs[0].starts_with("/vsi");

@@ -292,34 +292,51 @@ pub(crate) fn check_transformer_options<'a>(names: impl IntoIterator<Item = &'a 
     Ok(())
 }
 
-/// Applies a transformer method (GDAL's `SRC_METHOD`, `gdalwarp -to METHOD=`) that reads the
-/// georeferencing of the first source, at `path`, to `o`: `GEOTRANSFORM`, `GCP_POLYNOMIAL`,
-/// `GCP_TPS` or `GCP_HOMOGRAPHY`. Returns whether `method` is one of them.
+/// Applies a transformer method (GDAL 3.13.3's `SRC_METHOD`, `gdalwarp -to METHOD=`) that reads the
+/// sources' own georeferencing to `o`: `GEOTRANSFORM` for the sources at `paths`, or
+/// `GCP_POLYNOMIAL`, `GCP_TPS` or `GCP_HOMOGRAPHY` for the first. Another method changes nothing.
 ///
 /// # Errors
-/// When the source has no such georeferencing, as GDAL has it.
-pub(crate) fn apply_source_method(o: &mut WarpOptions, path: &str, method: &str) -> Result<bool> {
+/// When a source has no such georeferencing, as GDAL has it, and for the geotransforms of several
+/// sources when one has geolocation arrays too.
+pub(crate) fn apply_source_method(o: &mut WarpOptions, paths: &[String], method: &str) -> Result<()> {
     let gcp_method = match method.to_ascii_uppercase().as_str() {
         "GEOTRANSFORM" => None,
         "GCP_POLYNOMIAL" => Some(super::gcp::GcpMethod::Polynomial),
         "GCP_TPS" => Some(super::gcp::GcpMethod::Tps),
         "GCP_HOMOGRAPHY" => Some(super::gcp::GcpMethod::Homography),
-        _ => return Ok(false),
+        _ => return Ok(()),
     };
-    let ds = crate::open_raster_lazy(path)?.header();
-    if let Some(gcp_method) = gcp_method {
+    if let (Some(gcp_method), Some(path)) = (gcp_method, paths.first()) {
+        let ds = crate::open_raster_lazy(path)?.header();
         o.gcp_method = gcp_method;
         o.gcps = if ds.gcps.is_empty() { crate::read_gcps(path)? } else { ds.gcps };
         if o.gcps.is_empty() {
             return Err(Error::InvalidArgument(format!("{path} has no GCPs")));
         }
-    } else if !has_geotransform(&ds) {
-        return Err(Error::InvalidArgument(format!("{path} has no geotransform")));
-    } else if ds.geolocation.is_some() {
-        // Which a warp would otherwise use before the geotransform.
-        o.src_transform = Some(ds.geo_transform());
+        return Ok(());
     }
-    Ok(true)
+    for path in paths {
+        let ds = crate::open_raster_lazy(path)?.header();
+        o.src_transform = forced_geotransform(&ds, path, paths.len() == 1)?;
+    }
+    Ok(())
+}
+
+/// The [`WarpOptions::src_transform`] that makes a warp use the geotransform of the raster at `path`:
+/// `None` when it does so by itself, which it does without geolocation arrays. That option is every
+/// source's, so only a source warped `alone` can have one.
+fn forced_geotransform(ds: &RasterDataset, path: &str, alone: bool) -> Result<Option<[f64; 6]>> {
+    if !has_geotransform(ds) {
+        return Err(Error::InvalidArgument(format!("{path} has no geotransform")));
+    }
+    if ds.geolocation.is_none() {
+        return Ok(None);
+    }
+    if !alone {
+        return Err(Error::Unsupported(format!("{path} has geolocation arrays: warp it alone by its geotransform")));
+    }
+    Ok(Some(ds.geo_transform()))
 }
 
 /// Whether a raster has a geotransform, rather than the default one of pixels and lines.

@@ -6948,3 +6948,26 @@ fn transformer_options_nothing_reads_are_refused() {
     assert!(super::check_transformer_options(["METHOD"], &[]).is_err());
     assert!(super::check_transformer_options([], &[]).is_ok());
 }
+
+/// `METHOD=GEOTRANSFORM` on a source with geolocation arrays too, which a warp uses first: one
+/// source's geotransform must not place the others.
+#[test]
+fn a_geotransform_is_forced_only_on_a_source_warped_alone() {
+    let mut ds = raster(4, 4, [10.0, 1.0, 0.0, 45.0, 0.0, -1.0], 4326, |c, r| (c + r) as f64);
+    assert_eq!(forced_geotransform(&ds, "a", false).unwrap(), None);
+    ds.geolocation = Some(crate::dataset::Geolocation {
+        srs: String::new(),
+        x_dataset: "x".into(),
+        x_band: 1,
+        y_dataset: "y".into(),
+        y_band: 1,
+        pixel_offset: 0.0,
+        pixel_step: 1.0,
+        line_offset: 0.0,
+        line_step: 1.0,
+        pixel_center: true,
+    });
+    assert_eq!(forced_geotransform(&ds, "a", true).unwrap(), Some(ds.geo_transform()));
+    let error = forced_geotransform(&ds, "a", false).unwrap_err().to_string();
+    assert!(error.contains("a has geolocation arrays"), "{error}");
+}
