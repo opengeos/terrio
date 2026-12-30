@@ -1938,7 +1938,7 @@ impl TrMosaicPlan {
                     }
                     MosaicInput::Rast { source_path: None, .. } => {
                         return Err(savvy::Error::new(
-                            "a virtual mosaic references its sources: give them as paths or path-backed rasters",
+                            "a virtual mosaic references its sources: pass file paths/URLs or unmodified path-backed rasters (or pass the original path / write a materialized mosaic)",
                         ));
                     }
                 }

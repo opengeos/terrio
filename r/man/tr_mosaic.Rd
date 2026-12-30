@@ -61,7 +61,9 @@ the source bands' declared nodata values.}
 \item{resampling}{Resampling method when sources are resampled or
 reprojected (default \code{"near"}).}
 
-\item{dst_crs}{Optional output CRS string (default: first source's CRS).}
+\item{dst_crs}{Optional output CRS string. When omitted, defaults to the
+first source's CRS (if the first source's CRS is unknown, coordinates are used
+as supplied without reprojection and the output CRS remains unknown).}
 
 \item{format}{Output format name for \code{dst} (e.g. \code{"GTiff"}, \code{"COG"},
 \code{"VRT"}).}
@@ -85,20 +87,26 @@ from \code{dst}.
 \description{
 Mosaics two or more (or one) rasters into a single \code{terrio_rast}
 (\verb{terrio::ops::mosaic}, matching \verb{terrio mosaic}, GDAL 3.13.3
-\code{gdalbuildvrt}, and Python's \code{terrio.mosaic()}). When sources have
-different CRSs, they are reprojected into \code{dst_crs} (or the first source's
-CRS).
+\code{gdalbuildvrt}, and Python's \code{terrio.mosaic()}). For materialized
+mosaics, sources in different known CRSs are reprojected into \code{dst_crs}
+(or into the first source's CRS when known); if \code{dst_crs} is omitted and
+the first source's CRS is unknown, coordinates are used as supplied and the
+output CRS stays unknown. A virtual mosaic (VRT) cannot reproject its sources.
 }
 \details{
 When \code{dst} ends with \code{".vrt"} (or \code{format = "VRT"}), \code{tr_mosaic()} reads
-only source headers, writes a local virtual mosaic VRT referencing the
-sources (which must be file paths/URLs or path-backed \code{terrio_rast}s in the
-same CRS), and returns it opened lazily. When \code{dst} is a lossless
-\code{.tif}/\code{.tiff} GeoTIFF or COG and all sources are path-backed, pixels
-are streamed in row strips when sources are pixel-aligned or support compatible
-windowed resampling, no reprojection (\code{dst_crs}) or source overwrite is
-needed, and any existing \code{dst} can be replaced atomically (for example, not
-hard-linked); otherwise sources are read whole.
+only source headers when the source reader supports lazy header inspection
+(formats read eagerly load the source to obtain its header), writes a local
+virtual mosaic VRT referencing the sources (which must be file paths/URLs or
+unmodified path-backed \code{terrio_rast}s in compatible CRSs; if in-session
+\code{tr_assign_crs()} or \code{names<-} changes were applied, pass the original
+path or write a materialized mosaic), and returns it opened lazily. When
+\code{dst} is a lossless \code{.tif}/\code{.tiff} GeoTIFF or COG and all sources
+are path-backed, pixels are streamed in row strips when sources are
+pixel-aligned or support compatible windowed resampling, no reprojection
+(\code{dst_crs}) or source overwrite is needed, and any existing \code{dst} can
+be replaced atomically (for example, not hard-linked); otherwise sources are
+read whole.
 }
 \examples{
 r1 <- tr_raster(matrix(1, 2, 2),

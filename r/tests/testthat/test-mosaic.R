@@ -46,8 +46,11 @@ test_that("tr_mosaic() supports VRT output, strip-streamed GeoTIFF/COG, and over
   saveRDS(mv, rds)
   expect_identical(tr_read(readRDS(rds)), tr_read(mv))
 
-  # VRT rejects in-memory rasters, creation options, remote dst, conflicting dst_crs, and overwriting a source
-  expect_error(tr_mosaic(list(r1, r2), dst = tempfile(fileext = ".vrt")), "path")
+  # VRT rejects in-memory or session-modified rasters, creation options, remote dst, conflicting dst_crs, and overwriting a source
+  expect_error(tr_mosaic(list(r1, r2), dst = tempfile(fileext = ".vrt")), "unmodified path-backed")
+  r1_renamed <- tr_raster(t1)
+  names(r1_renamed) <- "custom"
+  expect_error(tr_mosaic(list(r1_renamed, tr_raster(t2)), dst = tempfile(fileext = ".vrt")), "unmodified path-backed")
   expect_error(tr_mosaic(c(t1, t2), dst = tempfile(fileext = ".vrt"), compress = "DEFLATE"), "creation options")
   expect_error(tr_mosaic(c(t1, t2), dst = "https://example.com/out.vrt"), "local")
   expect_error(tr_mosaic(c(t1, t2), dst = tempfile(fileext = ".vrt"), dst_crs = "EPSG:4326"), "another CRS")

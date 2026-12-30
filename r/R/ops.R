@@ -636,19 +636,25 @@ tr_warp <- function(
 #'
 #' Mosaics two or more (or one) rasters into a single `terrio_rast`
 #' (`terrio::ops::mosaic`, matching `terrio mosaic`, GDAL 3.13.3 `gdalbuildvrt`,
-#' and Python's `terrio.mosaic()`). When sources have different CRSs, they are
-#' reprojected into `dst_crs` (or the first source's CRS).
+#' and Python's `terrio.mosaic()`). For materialized mosaics, sources in
+#' different known CRSs are reprojected into `dst_crs` (or into the first
+#' source's CRS when known); if `dst_crs` is omitted and the first source's CRS
+#' is unknown, coordinates are used as supplied and the output CRS stays
+#' unknown. A virtual mosaic (VRT) cannot reproject its sources.
 #'
 #' @details
 #' When `dst` ends with `".vrt"` (or `format = "VRT"`), `tr_mosaic()` reads
-#' only source headers, writes a local virtual mosaic VRT referencing the
-#' sources (which must be file paths/URLs or path-backed `terrio_rast`s in the
-#' same CRS), and returns it opened lazily. When `dst` is a lossless `.tif`/`.tiff`
-#' GeoTIFF or COG and all sources are path-backed, pixels are streamed in row
-#' strips when sources are pixel-aligned or support compatible windowed
-#' resampling, no reprojection (`dst_crs`) or source overwrite is needed, and
-#' any existing `dst` can be replaced atomically (for example, not hard-linked);
-#' otherwise sources are read whole.
+#' only source headers when the source reader supports lazy header inspection
+#' (formats read eagerly load the source to obtain its header), writes a local
+#' virtual mosaic VRT referencing the sources (which must be file paths/URLs or
+#' unmodified path-backed `terrio_rast`s in compatible CRSs; if in-session
+#' `tr_assign_crs()` or `names<-` changes were applied, pass the original path
+#' or write a materialized mosaic), and returns it opened lazily. When `dst` is
+#' a lossless `.tif`/`.tiff` GeoTIFF or COG and all sources are path-backed,
+#' pixels are streamed in row strips when sources are pixel-aligned or support
+#' compatible windowed resampling, no reprojection (`dst_crs`) or source
+#' overwrite is needed, and any existing `dst` can be replaced atomically (for
+#' example, not hard-linked); otherwise sources are read whole.
 #'
 #' @param x A non-empty `list` of `terrio_rast` objects (or objects accepted by
 #'   [tr_raster()]) and/or raster paths/URLs, a character vector of raster
@@ -674,7 +680,9 @@ tr_warp <- function(
 #'   the source bands' declared nodata values.
 #' @param resampling Resampling method when sources are resampled or
 #'   reprojected (default `"near"`).
-#' @param dst_crs Optional output CRS string (default: first source's CRS).
+#' @param dst_crs Optional output CRS string. When omitted, defaults to the
+#'   first source's CRS (if the first source's CRS is unknown, coordinates are
+#'   used as supplied without reprojection and the output CRS remains unknown).
 #' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`,
 #'   `"VRT"`).
 #' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
