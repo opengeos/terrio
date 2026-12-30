@@ -696,8 +696,8 @@ fn class_table(
     let order: Vec<usize> = std::iter::once(root).chain(group.abstracts.iter().copied()).chain(group.merged.iter().copied()).collect();
     // An abstract class that has a table holds no objects of its own: the tables of the classes under it are the types.
     let shared: Vec<usize> = std::iter::once(root).filter(|_| !classes[root].is_abstract).chain(group.merged.iter().copied()).collect();
-    // With `T_Type`: classes that share the table, or that have a table of their own that refers to it.
-    let typed = !group.merged.is_empty() || !group.linked.is_empty();
+    // Linked tables use the type discriminator of the table they refer to.
+    let typed = plan.links[root].is_none() && (!group.merged.is_empty() || !group.linked.is_empty());
     let mut columns: Vec<Column> = Vec::new();
     let mut enums = Vec::new();
     // A GeoPackage table has one geometry column: the first one, and a table for each of the others.
@@ -2028,6 +2028,44 @@ mod tests {
         )
         .unwrap();
         assert!(statement(&bytes, "t_r").contains(",g INTEGER NOT NULL CONSTRAINT t_r_g_fkey REFERENCES t_cx "));
+    }
+
+    #[test]
+    fn ili2db_preserves_per_table_uniqueness_for_a_role_to_an_abstract_class() {
+        // ili2gpkg 5.3.1 writes a separate UNIQUE constraint for each column of this role.
+        let (bytes, _) = import(
+            "CLASS C0 (ABSTRACT) = END C0; CLASS C1 (ABSTRACT) EXTENDS C0 = END C1; \
+             CLASS CX EXTENDS C1 = END CX; CLASS CZ EXTENDS C1 = END CZ; \
+             ASSOCIATION R = g -- {0..*} C1; m -- {0..1} C0; p : TEXT*10; END R;",
+        )
+        .unwrap();
+        let sql = statement(&bytes, "t_r");
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        for column in ["g_t_cx", "g_t_cz"] {
+            assert!(sql.contains(&format!("UNIQUE ({column})")), "{sql}");
+        }
+        assert_eq!(schema.iter().filter(|(_, name, ..)| name.starts_with("sqlite_autoindex_t_r_")).count(), 2);
+    }
+
+    #[test]
+    fn ili2db_lists_linked_table_subclasses_in_the_base_type_discriminator() {
+        // ili2gpkg 5.3.1 lists all four concrete classes in the discriminator on C0.
+        let (bytes, _) = import(
+            "CLASS C0 (ABSTRACT) = a0 : TEXT*10; END C0; CLASS C1 (ABSTRACT) EXTENDS C0 = a1 : TEXT*10; END C1; \
+             CLASS CX EXTENDS C1 = x : TEXT*10; END CX; CLASS CXX EXTENDS CX = xx : TEXT*10; END CXX; \
+             CLASS CZ EXTENDS C1 = z : TEXT*10; END CZ; CLASS CY EXTENDS C0 = y : TEXT*10; END CY; \
+             ASSOCIATION R = m -- {2..*} C0; g -<> {0..*} C1; p : TEXT*10; END R;",
+        )
+        .unwrap();
+        let sql = statement(&bytes, "t_cx");
+        assert!(sql.contains(",xx TEXT(10) NULL") && !sql.contains("T_Type"), "{sql}");
+        let text = |s: &str| Value::Text(s.into());
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        assert!(
+            props
+                .iter()
+                .any(|r| { r[0] == text("t_c0") && r[2] == text("T_Type") && r[4] == text("[\"t_cx\",\"t_cxx\",\"t_cy\",\"t_cz\"]") })
+        );
     }
 
     #[test]

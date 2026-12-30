@@ -48,7 +48,7 @@ pub(super) struct Plan {
 pub(super) struct Group {
     pub abstracts: Vec<usize>,
     pub merged: Vec<usize>,
-    /// The classes that have a table of their own and refer to this one (see `Plan::links`).
+    /// The classes held in tables that refer to this one (see `Plan::links`).
     pub linked: Vec<usize>,
 }
 
@@ -148,7 +148,7 @@ impl Plan {
         let abstracts =
             std::iter::successors(self.parents[root], |&p| self.parents[p]).take_while(|&p| self.kinds[p] == Kind::Sub).collect();
         let merged = (0..self.kinds.len()).filter(|&j| self.kinds[j] == Kind::Super && self.root_of(j) == root).collect();
-        let linked = (0..self.kinds.len()).filter(|&j| self.links[j] == Some(root)).collect();
+        let linked = (0..self.kinds.len()).filter(|&j| self.links[self.root_of(j)] == Some(root)).collect();
         Group { abstracts, merged, linked }
     }
 

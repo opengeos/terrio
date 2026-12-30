@@ -288,7 +288,7 @@ pub(super) fn table(
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
     let mut declarations = String::new();
     let mut foreign_keys = Vec::new();
-    let mut unique_column = None;
+    let mut unique_columns = Vec::new();
     // After `T_Id` and `T_basket`.
     let mut position = 2;
     for (n, (role, tables)) in association.roles.iter().zip(targets).enumerate() {
@@ -304,8 +304,8 @@ pub(super) fn table(
             declarations.push_str(&format!(
                 "\n  ,{column} INTEGER {null} CONSTRAINT {constraint} REFERENCES {target} DEFERRABLE INITIALLY DEFERRED"
             ));
-            if *unique == Some(n) && !many {
-                unique_column = Some((column.clone(), position));
+            if *unique == Some(n) {
+                unique_columns.push((column.clone(), position));
             }
             foreign_keys.push(ForeignKey {
                 ili: format!("{model}.{topic}.{}.{}", association.name, role.name),
@@ -344,7 +344,7 @@ pub(super) fn table(
         });
     }
     let mut autoindexes = Vec::new();
-    if let Some((column, position)) = unique_column {
+    for (column, position) in unique_columns {
         let constraint = names::first_free(&format!("{key}_{}_key", names::key_table(&column)?), &mut used.keys);
         declarations.push_str(&format!("\n  ,CONSTRAINT {constraint} UNIQUE ({column})"));
         autoindexes.push(vec![position]);
