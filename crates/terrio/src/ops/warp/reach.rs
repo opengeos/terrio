@@ -83,8 +83,10 @@ impl WarpContext<'_> {
         let (w, h) = (self.src_w as f64, self.src_h as f64);
         let whole = Bounds(0.0, 0.0, w, h);
         let turn = self.source_longitude_turn().filter(|turn| turn.is_finite() && *turn > 0.0);
-        // From one column to another, the short way around.
-        let along = |a: f64, b: f64| turn.map_or(b - a, |turn| b - a - ((b - a) / turn).round() * turn);
+        // Affine transforms preserve a continuous longitude even across whole turns.
+        // Other transforms can wrap at a projection cut: take the short way around there.
+        let phase = turn.filter(|_| self.t.ct.is_some());
+        let along = |a: f64, b: f64| phase.map_or(b - a, |turn| b - a - ((b - a) / turn).round() * turn);
         let nodes: Vec<(f64, f64)> = lattice.points.iter().map(|&(x, y)| apply_gt(&self.t.src_inv, x, y)).collect();
         let (nx, ny) = lattice.cells;
         let node = |i: usize, j: usize| nodes[j * (nx + 1) + i];

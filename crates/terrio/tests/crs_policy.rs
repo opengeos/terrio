@@ -331,8 +331,11 @@ fn a_region_that_needs_a_missing_grid_is_refused_alone() {
         for _ in 0..4 {
             s.spawn(|| assert!((0..50).all(|_| refused(inside))));
         }
-        // Refused with the others or not, but never of another window.
-        s.spawn(|| assert!((0..50).all(|_| warp.source_window_checked(outside).map_or(true, |w| w == expected))));
+        s.spawn(|| {
+            for _ in 0..50 {
+                assert_eq!(warp.source_window_checked(outside).unwrap(), expected);
+            }
+        });
     });
     for _ in 0..2 {
         let window = warp.source_window_checked(outside).unwrap().unwrap();

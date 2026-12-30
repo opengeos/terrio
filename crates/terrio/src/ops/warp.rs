@@ -2386,7 +2386,7 @@ impl<'a> Plan<'a> {
             let other = &self.srcs[j];
             // Sources in the output's CRS all take its coordinates.
             match (same_crs(&s.srs, &self.dst_srs), same_crs(&other.srs, &self.dst_srs)) {
-                (false, false) => s.srs.same_as(&other.srs) && s.transform_options == other.transform_options,
+                (false, false) => s.srs == other.srs && s.transform_options == other.transform_options,
                 (a, b) => a == b,
             }
         };

@@ -298,3 +298,45 @@ fn cutlines_alpha_and_nodata_hold_where_each_sheet_lies() {
         }
     }
 }
+
+#[test]
+fn longitude_cells_spanning_one_turn_keep_regional_pixels() {
+    let crs = SpatialRef::from_epsg(4326).unwrap();
+    let source = sheet(DataType::F64, (40, 10), [80.0, 1.0, 0.0, 10.0, 0.0, -1.0], &crs, |_, _| 7.0);
+    let sources = vec![source.clone(), source];
+    let o = WarpOptions {
+        extent: Some((0.0, 0.0, 2880.0, 10.0)),
+        size: Some((80, 10)),
+        dst_nodata: Nodata::Values(vec![f64::NAN]),
+        output_type: Some(DataType::F64),
+        resampling: Resampling::Nearest,
+        ..Default::default()
+    };
+    assert_eq!(same_as_over_the_whole_output(&sources, &o, "one turn per cell"), 80);
+}
+
+#[test]
+fn mosaic_lattices_keep_explicit_datum_shifts_separate() {
+    let base = SpatialRef::from_epsg(27700).unwrap();
+    let crs_wkt = r#"PROJCS["OSGB36 / British National Grid",GEOGCS["OSGB36",DATUM["Ordnance_Survey_of_Great_Britain_1936",SPHEROID["Airy 1830",6377563.396,299.3249646],TOWGS84[10000,-10000,12000,0,0,0,0],AUTHORITY["EPSG","6277"]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4277"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],PARAMETER["central_meridian",-2],PARAMETER["scale_factor",0.9996012717],PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","27700"]]"#;
+    let shifted = SpatialRef::from_wkt(crs_wkt);
+    assert!(base.same_as(&shifted));
+    let mut sources = [
+        sheet(DataType::F64, (24, 24), [400_000.0, 1.0, 0.0, 300_024.0, 0.0, -1.0], &base, |_, _| 7.0),
+        sheet(DataType::F64, (24, 24), [400_000.0, 1.0, 0.0, 300_024.0, 0.0, -1.0], &shifted, |_, _| 11.0),
+    ];
+    sources[1].raster.crs = crate::raster::CrsInfo { epsg: Some(27700), wkt: Some(crs_wkt.into()), proj4: None };
+    let target = SpatialRef::from_epsg(4326).unwrap();
+    let (x, y) = crate::crs::Transformer::new(&shifted, &target).unwrap().transform(400_012.0, 300_012.0).unwrap();
+    let o = WarpOptions {
+        dst_srs: Some(target),
+        extent: Some((x - 0.002, y - 0.002, x + 0.002, y + 0.002)),
+        size: Some((256, 256)),
+        dst_nodata: Nodata::Values(vec![f64::NAN]),
+        output_type: Some(DataType::F64),
+        resampling: Resampling::Nearest,
+        error_threshold: 0.0,
+        ..Default::default()
+    };
+    assert!(same_as_over_the_whole_output(&sources, &o, "same authority with an explicit datum shift") > 0);
+}
