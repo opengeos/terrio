@@ -47,10 +47,11 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray, TimestampMillisecondArray,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::arrow_writer::{ArrowLeafColumn, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType};
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
@@ -483,7 +484,7 @@ pub(crate) fn open_sparse_epsg_only(
     columns: Option<&[String]>,
 ) -> Result<ParquetStream> {
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(file.prefetch(ranges)?) };
-    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns)
+    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns, false)
 }
 
 /// Announces the byte ranges about to be read, to readers whose bytes the caller fetches.
@@ -579,7 +580,7 @@ pub(crate) fn open_remote(path: &str, bbox: Option<(f64, f64, f64, f64)>, batch_
         }
         Ok(())
     };
-    let stream = ParquetStream::open(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None)?;
+    let stream = ParquetStream::open_with::<true, _>(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None, true)?;
     Ok(Some(stream.with_prefetcher(remote_prefetch)))
 }
 
@@ -626,12 +627,16 @@ impl ParquetStream {
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
     ) -> Result<Self> {
-        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns)
+        // Bytes the caller fetches are announced by whole column chunks: the page index would only
+        // be one more read.
+        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns, prefetch.is_none())
     }
 
     /// As [`Self::open`], with the layer's CRS resolved by the CRS engine (`ENGINE`), or reduced
     /// to the EPSG code the file's `crs` names (see [`epsg_only_crs`]). The choice is made at
-    /// compile time, so a build that only opens files without the engine leaves it out.
+    /// compile time, so a build that only opens files without the engine leaves it out. With
+    /// `page_index`, a read with a filter loads the file's page index, when it has one, to skip the
+    /// pages without a row in the rectangle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with<const ENGINE: bool, R: parquet::file::reader::ChunkReader + 'static>(
         open: impl Fn() -> Result<R>,
@@ -641,11 +646,16 @@ impl ParquetStream {
         batch_size: usize,
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
+        page_index: bool,
     ) -> Result<Self> {
         let bbox = bbox.map(super::corners_extent);
         let err = |e: &dyn std::fmt::Display| Error::InvalidData(format!("Parquet: {e}"));
         let input = SharedInput(Arc::new(open()?));
-        let builder = ParquetRecordBatchReaderBuilder::try_new(input.clone()).map_err(|e| err(&e))?;
+        let mut reader_options = ArrowReaderOptions::new();
+        if page_index && bbox.is_some() {
+            reader_options = reader_options.with_page_index_policy(PageIndexPolicy::Optional);
+        }
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(input.clone(), reader_options).map_err(|e| err(&e))?;
         let num_groups = builder.metadata().num_row_groups();
         if let Some(g) = row_groups.and_then(|g| g.iter().find(|&&g| g >= num_groups)) {
             return Err(Error::InvalidArgument(format!("no row group {g}: the file has {num_groups}")));

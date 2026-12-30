@@ -1257,10 +1257,10 @@ mod tests {
     }
 
     /// A remote bbox read of `data` (`sparse_rows_file_in_pages`'s) over the rows `rows` of row group
-    /// `group`, which checks the rows read, with a cache of `cache` bytes: the bytes of the group's
-    /// text chunk its requests cover, and the chunk's length.
+    /// `group`, as Arrow batches or as `features`, which checks the rows read, with a cache of `cache`
+    /// bytes: the bytes of the group's text chunk its requests cover, and the chunk's length.
     #[cfg(remote)]
-    fn remote_bbox_text_bytes(data: Vec<u8>, cache: &str, group: usize, rows: std::ops::RangeInclusive<i64>) -> (u64, u64) {
+    fn remote_bbox_text_bytes(data: Vec<u8>, cache: &str, features: bool, group: usize, rows: std::ops::RangeInclusive<i64>) -> (u64, u64) {
         use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
@@ -1268,16 +1268,25 @@ mod tests {
             .metadata()
             .clone();
         let (base, seen) = crate::http::test_server(data);
-        let options =
-            GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
-        let got: Vec<RecordBatch> =
+        let bbox = Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0));
+        let url = format!("{base}/paged.parquet");
+        let got: Vec<(i64, String)> =
             crate::config::with_options(&[("TERRIO_HTTP_BLOCK_SIZE", "4096"), ("TERRIO_HTTP_CACHE_SIZE", cache)], || {
-                open_geoparquet(&format!("{base}/paged.parquet"), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+                if features {
+                    let options = crate::VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+                    let layer = crate::open_vector(&url, &options).unwrap().layers.remove(0);
+                    return layer.features.iter().map(|f| (f.fid as i64, f.get(&layer.schema, "text").unwrap().to_string())).collect();
+                }
+                let options = GeoParquetReadOptions { bbox, ..Default::default() };
+                let batches = open_geoparquet(&url, &options).unwrap().collect::<Result<Vec<RecordBatch>, _>>().unwrap();
+                let rows = |b: &RecordBatch| {
+                    let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+                    let text = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                    ids.into_iter().zip(text.iter().flatten().map(str::to_owned)).collect::<Vec<_>>()
+                };
+                batches.iter().flat_map(rows).collect()
             });
-        let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
-        assert_eq!(ids, rows.clone().collect::<Vec<_>>());
-        let text = got.iter().flat_map(|b| b.column(1).as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(str::to_owned));
-        assert!(text.zip(rows).all(|(t, i)| t == format!("{i:0>200}")));
+        assert_eq!(got, rows.map(|i| (i, format!("{i:0>200}"))).collect::<Vec<_>>());
         let (start, len) = meta.row_group(group).column(1).byte_range();
         let fetched: u64 = seen
             .lock()
@@ -1297,6 +1306,12 @@ mod tests {
     /// its fifth to ninth.
     const PAGE_RECTANGLES: [(usize, std::ops::RangeInclusive<i64>); 2] = [(3, 1510..=1599), (5, 2610..=2639)];
 
+    /// Each of `PAGE_RECTANGLES` read as Arrow batches and as features.
+    #[cfg(remote)]
+    fn page_reads() -> impl Iterator<Item = (bool, usize, std::ops::RangeInclusive<i64>)> {
+        PAGE_RECTANGLES.into_iter().flat_map(|(group, rows)| [false, true].map(|features| (features, group, rows.clone())))
+    }
+
     /// Remote bbox reads of a file larger than its cache, with an offset index, fetch the data pages
     /// that hold the rows in each rectangle, not the whole column chunks of their row groups: the
     /// rows are those the chunks hold, and the pages' blocks cross the wire.
@@ -1304,9 +1319,9 @@ mod tests {
     #[test]
     fn remote_bbox_reads_fetch_only_the_pages_of_the_rows_in_them() {
         let data = sparse_rows_file_in_pages(Some(25), false, true);
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
-            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", features, group, rows);
+            assert!(fetched * 2 < len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
@@ -1316,9 +1331,9 @@ mod tests {
     #[test]
     fn remote_bbox_reads_of_dictionary_encoded_chunks_fetch_the_dictionary_and_the_pages_of_the_rows() {
         let data = sparse_rows_file_in_pages(Some(25), true, true);
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
-            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", features, group, rows);
+            assert!(fetched * 2 < len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
@@ -1332,9 +1347,9 @@ mod tests {
         let data = sparse_rows_file_in_pages(Some(25), false, false);
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &data).unwrap();
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows.clone());
-            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", features, group, rows.clone());
+            assert!(fetched >= len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
             let options =
                 GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
             let local: Vec<RecordBatch> =
@@ -1350,9 +1365,9 @@ mod tests {
     #[test]
     fn a_file_the_cache_holds_is_announced_by_its_whole_chunks() {
         let data = sparse_rows_file_in_pages(Some(25), false, true);
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "67108864", group, rows);
-            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "67108864", features, group, rows);
+            assert!(fetched >= len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
