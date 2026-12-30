@@ -38,6 +38,8 @@ pub(super) struct ClassTable {
     pub autoindexes: Vec<Vec<usize>>,
     /// A table of a second geometry column, which a GeoPackage table cannot have.
     pub side: Option<Side>,
+    /// The table that its `T_Id` refers to: the class above the abstract ones that have no table.
+    pub base: Option<String>,
 }
 
 /// The table that holds a geometry column of a class beyond the first one, and refers to the table of the class.
@@ -287,8 +289,11 @@ pub(super) fn database(
             class_names.push(vec![text(side.ili.as_str()), text(table)]);
             trafo.push(vec![text(side.trafo.as_str()), text("ch.ehi.ili2db.secondaryTable"), text(table)]);
             column_props.push(vec![text(table), Value::Null, text("T_Id"), text("ch.ehi.ili2db.foreignKey"), text(side.parent.as_str())]);
-        } else {
+        } else if class.base.is_none() {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(class.kind)]);
+        }
+        if let Some(base) = &class.base {
+            column_props.push(vec![text(table), Value::Null, text("T_Id"), text("ch.ehi.ili2db.foreignKey"), text(base.as_str())]);
         }
         if let Some(name) = &class.display_name {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.dispName"), text(name.as_str())]);

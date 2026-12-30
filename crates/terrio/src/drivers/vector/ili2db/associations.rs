@@ -43,8 +43,9 @@ pub(super) enum Place {
     Extension { base: String },
     /// A column in the table of the class on the other side.
     Embedded,
-    /// A table of its own, whose roles refer to `targets`; `unique` is the role whose column is `UNIQUE`.
-    Own { targets: Vec<String>, unique: Option<usize> },
+    /// A table of its own, whose roles refer to `targets`, the tables of each role: several when the class is abstract and has none
+    /// (a column for each, none of them required); `unique` is the role whose column is `UNIQUE`.
+    Own { targets: Vec<Vec<String>>, unique: Option<usize> },
 }
 
 /// A column that an embedded association adds to a table.
@@ -182,7 +183,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
             return Err(unsupported(format_args!("a role that is ORDERED ({name})")));
         }
         let Some((holder, naming)) = embedded_in(model, at, association, outside) else {
-            places.push(own(model, at, association, roots, outside)?);
+            places.push(own(model, at, plan, association, roots, outside)?);
             continue;
         };
         let (holder, naming) = (&association.roles[holder], &association.roles[naming]);
@@ -223,7 +224,14 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
 }
 
 /// An association that has a table of its own.
-fn own(model: &Model, at: usize, association: &Association, roots: &[Vec<Option<String>>], outside: &Foreign) -> Result<Place> {
+fn own(
+    model: &Model,
+    at: usize,
+    plan: &Plan,
+    association: &Association,
+    roots: &[Vec<Option<String>>],
+    outside: &Foreign,
+) -> Result<Place> {
     if association.roles.len() < 2 {
         return Err(unsupported(format_args!("an association of less than two roles ({})", association.name)));
     }
@@ -233,14 +241,19 @@ fn own(model: &Model, at: usize, association: &Association, roots: &[Vec<Option<
     let mut targets = Vec::new();
     for role in &association.roles {
         if let Some(table) = other(model, at, association, role, outside) {
-            targets.push(table.to_owned());
+            targets.push(vec![table.to_owned()]);
             continue;
         }
         let (t, c) = target_of(model, at, role)?;
-        let table = roots.get(t).and_then(|r| r[c].clone());
-        targets.push(
-            table.ok_or_else(|| unsupported(format_args!("a role that points to a class of a topic that comes later ({})", role.name)))?,
-        );
+        let mut tables: Vec<String> = roots.get(t).and_then(|r| r[c].clone()).into_iter().collect();
+        // An abstract class with no table: the tables of the classes under it.
+        if tables.is_empty() && t == at {
+            tables = plan.tables_holding(c).into_iter().filter_map(|j| roots[at][j].clone()).collect();
+        }
+        if tables.is_empty() {
+            return Err(unsupported(format_args!("a role that points to a class of a topic that comes later ({})", role.name)));
+        }
+        targets.push(tables);
     }
     let unique = match association.roles.as_slice() {
         [first, second] if !association.attributes.is_empty() && many(first) != many(second) => {
@@ -276,26 +289,33 @@ pub(super) fn table(
     let mut declarations = String::new();
     let mut foreign_keys = Vec::new();
     let mut unique_column = None;
-    for (n, (role, target)) in association.roles.iter().zip(targets).enumerate() {
-        // After `T_Id` and `T_basket`.
-        let position = 2 + n;
-        let column = column_name(&role.name, &association.name, &mut seen, false)?;
-        let (constraint, role_index) = (
-            names::first_free(&format!("{key}_{}_fkey", names::key_table(&column)?), &mut used.keys),
-            names::first_free(&format!("{key}_{}_idx", names::key_table(&column)?), &mut used.indexes),
-        );
-        declarations
-            .push_str(&format!("\n  ,{column} INTEGER NOT NULL CONSTRAINT {constraint} REFERENCES {target} DEFERRABLE INITIALLY DEFERRED"));
-        if *unique == Some(n) {
-            unique_column = Some((column.clone(), position));
+    // After `T_Id` and `T_basket`.
+    let mut position = 2;
+    for (n, (role, tables)) in association.roles.iter().zip(targets).enumerate() {
+        for target in tables {
+            let many = tables.len() > 1;
+            let wanted = if many { format!("{}_{target}", role.name) } else { role.name.clone() };
+            let column = column_name(&wanted, &association.name, &mut seen, false)?;
+            let (constraint, role_index) = (
+                names::first_free(&format!("{key}_{}_fkey", names::key_table(&column)?), &mut used.keys),
+                names::first_free(&format!("{key}_{}_idx", names::key_table(&column)?), &mut used.indexes),
+            );
+            let null = if many { "NULL" } else { "NOT NULL" };
+            declarations.push_str(&format!(
+                "\n  ,{column} INTEGER {null} CONSTRAINT {constraint} REFERENCES {target} DEFERRABLE INITIALLY DEFERRED"
+            ));
+            if *unique == Some(n) && !many {
+                unique_column = Some((column.clone(), position));
+            }
+            foreign_keys.push(ForeignKey {
+                ili: format!("{model}.{topic}.{}.{}", association.name, role.name),
+                column,
+                target: target.clone(),
+                index: role_index,
+                position,
+            });
+            position += 1;
         }
-        foreign_keys.push(ForeignKey {
-            ili: format!("{model}.{topic}.{}.{}", association.name, role.name),
-            column,
-            target: target.clone(),
-            index: role_index,
-            position,
-        });
     }
     let mut columns = Vec::new();
     for attribute in &association.attributes {
@@ -346,6 +366,7 @@ pub(super) fn table(
         foreign_keys,
         autoindexes,
         side: None,
+        base: None,
     })
 }
 

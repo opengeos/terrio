@@ -696,6 +696,8 @@ fn class_table(
     let order: Vec<usize> = std::iter::once(root).chain(group.abstracts.iter().copied()).chain(group.merged.iter().copied()).collect();
     // An abstract class that has a table holds no objects of its own: the tables of the classes under it are the types.
     let shared: Vec<usize> = std::iter::once(root).filter(|_| !classes[root].is_abstract).chain(group.merged.iter().copied()).collect();
+    // With `T_Type`: classes that share the table, or that have a table of their own that refers to it.
+    let typed = !group.merged.is_empty() || !group.linked.is_empty();
     let mut columns: Vec<Column> = Vec::new();
     let mut enums = Vec::new();
     // A GeoPackage table has one geometry column: the first one, and a table for each of the others.
@@ -710,7 +712,7 @@ fn class_table(
     if uuid {
         seen.insert("t_ili_tid".into());
     }
-    if !group.merged.is_empty() {
+    if typed {
         seen.insert("t_type".into());
     }
     // A structure has a `T_Seq` column, the one that orders the structures of a list.
@@ -721,7 +723,7 @@ fn class_table(
         declarations.push_str("\n  ,T_Seq INTEGER NULL");
     }
     // The position of the next column: after `T_Id`, `T_basket` and, in a hierarchy, `T_Type` and, in a structure, `T_Seq`.
-    let mut width = 2 + usize::from(!group.merged.is_empty()) + usize::from(uuid) + usize::from(structure);
+    let mut width = 2 + usize::from(typed) + usize::from(uuid) + usize::from(structure);
     let key = names::key_table(&table)?;
     // The columns of the associations embedded in the table follow the attributes of the class they are embedded in.
     let mut foreign_keys = Vec::new();
@@ -735,7 +737,7 @@ fn class_table(
         let (owner_at, attribute) = match item {
             Item::Attribute(i, a) => (i, a),
             Item::Key(embedded) => {
-                let column = column_name(&embedded.role, &classes[root].name, &mut seen, !group.merged.is_empty())?;
+                let column = column_name(&embedded.role, &classes[root].name, &mut seen, typed)?;
                 let constraint = names::first_free(&format!("{key}_{}_fkey", names::key_table(&column)?), &mut used.keys);
                 let key_index = names::first_free(&format!("{key}_{}_idx", names::key_table(&column)?), &mut used.indexes);
                 let null = if embedded.not_null { "NOT NULL" } else { "NULL" };
@@ -833,11 +835,12 @@ fn class_table(
                 kind: "",
                 foreign_keys: Vec::new(),
                 autoindexes: Vec::new(),
+                base: None,
                 side: Some(Side { parent: table.clone(), trafo: format!("{ili}:{srid}({root_ili})"), ili: format!("{ili}({root_ili})") }),
             });
             continue;
         }
-        let column = column_name(&attribute.name, of, &mut seen, !group.merged.is_empty())?;
+        let column = column_name(&attribute.name, of, &mut seen, typed)?;
         let (sql_type, kind) = match geometry {
             Some(g) => {
                 has_geometry = true;
@@ -868,15 +871,23 @@ fn class_table(
         names::first_free(&format!("{key}_T_basket_fkey"), &mut used.keys),
         names::first_free(&format!("{key}_t_basket_idx"), &mut used.indexes),
     );
-    let types = (!group.merged.is_empty()).then(|| {
-        let mut types: Vec<String> = shared.iter().map(|&j| tables[j].clone()).collect();
+    let types = typed.then(|| {
+        let mut types: Vec<String> = shared.iter().chain(&group.linked).map(|&j| tables[j].clone()).collect();
         types.sort();
         types
     });
     let type_column = if types.is_some() { "\n  ,T_Type TEXT(60) NOT NULL" } else { "" };
     let oid_column = if uuid { "\n  ,T_Ili_Tid TEXT(36) NULL" } else { "" };
+    // A class under abstract ones that have no table refers to the table of the one above them.
+    let base = plan.links[root].map(|t| tables[t].clone());
+    let id_key = base.as_ref().map_or_else(String::new, |b| {
+        format!(
+            " CONSTRAINT {} REFERENCES {b} DEFERRABLE INITIALLY DEFERRED",
+            names::first_free(&format!("{key}_T_Id_fkey"), &mut used.keys)
+        )
+    });
     let sql = format!(
-        "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {fkey} \
+        "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY{id_key}\n  ,T_basket INTEGER NOT NULL CONSTRAINT {fkey} \
          REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{type_column}{oid_column}{declarations}\n)"
     );
     let (description, display_name) = (class.description.clone(), class.display_name.clone());
@@ -894,6 +905,7 @@ fn class_table(
             foreign_keys,
             autoindexes: Vec::new(),
             side: None,
+            base,
         },
         sides,
         enums,
@@ -1984,6 +1996,41 @@ mod tests {
     }
 
     #[test]
+    fn ili2db_gives_a_class_under_abstract_classes_a_table_that_refers_to_the_one_above_as_ili2gpkg() {
+        let text = |s: &str| Value::Text(s.into());
+        // `C0` has the table of what a role points to; `C1` under it has none; `CX` and `CZ` under `C1` have one each, and `CY` shares that of `C0`.
+        let (bytes, _) = import(
+            "CLASS C0 (ABSTRACT) = a0 : TEXT*10; END C0; CLASS C1 (ABSTRACT) EXTENDS C0 = a1 : TEXT*10; END C1; \
+             CLASS CX EXTENDS C1 = x : TEXT*10; END CX; CLASS CZ EXTENDS C1 = z : TEXT*10; END CZ; \
+             CLASS CY EXTENDS C0 = y : TEXT*10; END CY; \
+             ASSOCIATION R = m -- {2..*} C0; g -<> {0..*} C1; p : TEXT*10; END R;",
+        )
+        .unwrap();
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        for (class, kind) in [("C0", "newClass"), ("C1", "subClass"), ("CX", "newClass"), ("CZ", "newClass"), ("CY", "superClass")] {
+            assert!(trafo.contains(&vec![text(&format!("M.T.{class}")), text("ch.ehi.ili2db.inheritance"), text(kind)]), "{class}");
+        }
+        assert!(statement(&bytes, "t_c0").contains(",T_Type TEXT(60) NOT NULL\n  ,a0 TEXT(10) NULL\n  ,y TEXT(10) NULL"));
+        let x = statement(&bytes, "t_cx");
+        assert!(x.contains("T_Id INTEGER NOT NULL PRIMARY KEY CONSTRAINT t_cx_T_Id_fkey REFERENCES t_c0 "), "{x}");
+        assert!(x.contains(",x TEXT(10) NULL\n  ,a1 TEXT(10) NULL"), "{x}");
+        let r = statement(&bytes, "t_r");
+        assert!(r.contains(",m INTEGER NOT NULL CONSTRAINT t_r_m_fkey REFERENCES t_c0 "), "{r}");
+        assert!(r.contains(",g_t_cx INTEGER NULL") && r.contains(",g_t_cz INTEGER NULL"), "{r}");
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        assert!(props.iter().any(|r| r[0] == text("t_c0") && r[2] == text("T_Type") && r[4] == text("[\"t_cx\",\"t_cy\",\"t_cz\"]")));
+        assert!(props.iter().any(|r| r[0] == text("t_cx") && r[2] == text("T_Id") && r[4] == text("t_c0")));
+        // With one class under `C1` the role is a plain column.
+        let (bytes, _) = import(
+            "CLASS C0 (ABSTRACT) = a0 : TEXT*10; END C0; CLASS C1 (ABSTRACT) EXTENDS C0 = a1 : TEXT*10; END C1; \
+             CLASS CX EXTENDS C1 = x : TEXT*10; END CX; \
+             ASSOCIATION R = m -- {2..*} C0; g -<> {0..*} C1; p : TEXT*10; END R;",
+        )
+        .unwrap();
+        assert!(statement(&bytes, "t_r").contains(",g INTEGER NOT NULL CONSTRAINT t_r_g_fkey REFERENCES t_cx "));
+    }
+
+    #[test]
     fn ili2db_classifies_forward_declared_abstract_bases_and_validates_associations() {
         let text = |s: &str| Value::Text(s.into());
         // A concrete class declared before its unreferenced abstract base gets its own table.
@@ -2001,15 +2048,17 @@ mod tests {
         let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
         assert!(trafo.contains(&vec![text("M.T.A"), text("ch.ehi.ili2db.inheritance"), text("newClass")]));
         assert!(trafo.contains(&vec![text("M.T.A1"), text("ch.ehi.ili2db.inheritance"), text("superClass")]));
-        // An abstract child declared before its referenced abstract base is refused.
-        let e = import(
+        // An abstract child declared before its referenced abstract base: the class under it has a table of its own that refers to the base.
+        let (bytes, _) = import(
             "CLASS A2 EXTENDS A1 = a2 : TEXT*10; END A2; CLASS A1 (ABSTRACT) EXTENDS A = a1 : TEXT*10; END A1; \
              CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; \
              ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
         )
-        .err()
         .unwrap();
-        assert!(e.to_string().contains("not supported yet"), "{e}");
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        assert!(trafo.contains(&vec![text("M.T.A1"), text("ch.ehi.ili2db.inheritance"), text("subClass")]));
+        assert!(trafo.contains(&vec![text("M.T.A2"), text("ch.ehi.ili2db.inheritance"), text("newClass")]));
+        assert!(statement(&bytes, "t_a2").contains("T_Id INTEGER NOT NULL PRIMARY KEY CONSTRAINT t_a2_T_Id_fkey REFERENCES t_a "));
         // Reversed role cardinality, duplicate association attribute, descendant attribute clash, and duplicate class/association name.
         for (topic, why) in [
             ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {2..1} A; b -- {0..*} B; END ab;", "cardinality"),
