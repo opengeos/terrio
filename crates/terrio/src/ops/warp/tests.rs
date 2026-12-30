@@ -4192,7 +4192,7 @@ fn approx_transformer_transforms_whole_rows_for_an_rpc_source_with_a_dem() {
     };
     let geographic = SpatialRef::from_epsg(4326).unwrap();
     let rpc = std::sync::Arc::new(RpcTransformer::new(&tests::rpc(), &options).unwrap());
-    let mut t = GenImgProj::with_georef(&geographic, &geographic, Georef::Rpc(rpc)).unwrap();
+    let mut t = GenImgProj::with_georef(&geographic, &geographic, Georef::Rpc(rpc), &Default::default()).unwrap();
     t.set_dst_gt([9.88, 0.0005, 0.0, 45.02, 0.0, -0.0005]);
     assert!(!t.pointwise(true) && t.pointwise(false));
     let n = SUM_CORNER_BATCH + 1;

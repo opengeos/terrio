@@ -113,7 +113,8 @@ pub struct Args {
     /// A transformer option, as `gdalwarp -to` takes it: `RPC_HEIGHT=`, `RPC_HEIGHT_SCALE=`,
     /// `RPC_DEM=`, `RPC_DEMINTERPOLATION=near|bilinear|cubic`, `RPC_DEM_MISSING_VALUE=`,
     /// `RPC_DEM_SRS=`, `RPC_DEM_APPLY_VDATUM_SHIFT=`, `RPC_PIXEL_ERROR_THRESHOLD=`,
-    /// `RPC_MAX_ITERATIONS=`, `METHOD=RPC` (as `--rpc`), `METHOD=GEOLOC_ARRAY` (as `--geoloc`), or a
+    /// `RPC_MAX_ITERATIONS=`, `METHOD=RPC` (as `--rpc`), `METHOD=GEOLOC_ARRAY` (as `--geoloc`),
+    /// `METHOD=GCP_TPS` (as `--tps`), `METHOD=GCP_POLYNOMIAL|GCP_HOMOGRAPHY|GEOTRANSFORM`, or a
     /// coordinate operation option: `ALLOW_BALLPARK=YES|NO`, `ONLY_BEST=YES|NO`,
     /// `PROMOTE_TO_3D=YES|NO`. Others are refused.
     #[arg(long = "to", value_name = "KEY=VALUE")]
@@ -127,6 +128,9 @@ pub struct Args {
     #[command(flatten)]
     out: OutputArgs,
 }
+
+/// The transformer methods (`--to METHOD=`) this command takes: GDAL's, but `NO_GEOTRANSFORM`.
+const METHODS: [&str; 6] = ["GEOTRANSFORM", "GCP_POLYNOMIAL", "GCP_TPS", "GCP_HOMOGRAPHY", "RPC", "GEOLOC_ARRAY"];
 
 pub fn run(a: Args) -> terrio::Result<()> {
     let (output, inputs) = a.paths.split_last().expect("clap requires two paths");
@@ -146,6 +150,14 @@ pub fn run(a: Args) -> terrio::Result<()> {
     }
     if force_rpc && a.tps {
         return Err(terrio::Error::InvalidArgument("--tps and the RPC method exclude each other".into()));
+    }
+    if let Some(m) = method.as_deref() {
+        if !METHODS.contains(&m) {
+            return Err(terrio::Error::InvalidArgument(format!("unsupported METHOD '{m}' (supported: {})", METHODS.join(", "))));
+        }
+        if (a.rpc && m != "RPC") || (a.geoloc && m != "GEOLOC_ARRAY") || (a.tps && m != "GCP_TPS") {
+            return Err(terrio::Error::InvalidArgument(format!("METHOD={m} excludes --rpc, --geoloc and --tps")));
+        }
     }
     let rpc_options = RpcOptions::from_options(&to)?;
     let has_dem = rpc_options.dem.is_some();
@@ -195,6 +207,9 @@ pub fn run(a: Args) -> terrio::Result<()> {
     }
     if o.target_aligned_pixels && o.resolution.is_none() {
         return Err(terrio::Error::InvalidArgument("--tap needs --tr".into()));
+    }
+    if let Some(m) = method.as_deref() {
+        super::quiet(|| terrio::__private::apply_source_method(&mut o, &inputs[0], m))?;
     }
     // A first source with RPCs, which the transformer may use (gdalwarp's FetchSrcMethod).
     let local = !inputs[0].contains("://") && !inputs[0].starts_with("/vsi");

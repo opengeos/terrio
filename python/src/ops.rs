@@ -2420,7 +2420,7 @@ pub struct PyRegionWarp {
 #[pymethods]
 impl PyRegionWarp {
     #[new]
-    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false))]
+    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false, transform_options=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2446,6 +2446,7 @@ impl PyRegionWarp {
         source_extra: Option<usize>,
         sample_steps_all: bool,
         resolve_working_type: bool,
+        transform_options: Option<std::collections::HashMap<String, String>>,
     ) -> PyResult<Self> {
         if !(sum_scale.is_finite() && sum_scale > 0.0) {
             return Err(invalid(format!("sum_scale must be a positive number, not {sum_scale}")));
@@ -2456,6 +2457,11 @@ impl PyRegionWarp {
         let periodic_longitude = periodic_longitude.unwrap_or_else(|| WarpOptions::default().periodic_longitude);
         let (src_srs, dst_srs) = (SpatialRef::parse_literal(src_crs).py()?, SpatialRef::parse_literal(dst_crs).py()?);
         let (resampling, dtype) = (Resampling::parse(resampling).py()?, terrio::ops::parse_data_type(dtype).py()?);
+        let transform_options = transform_options.map(|o| crate::rio::parse_transform_options(Some(o))).transpose()?;
+        let operation = |warp: RegionWarp| match &transform_options {
+            Some(o) => warp.with_transform_options(&src_srs, &dst_srs, o),
+            None => Ok(warp),
+        };
         if let (None, Some(rpc)) = (&gcps, rpc) {
             // RPCs georeference the source instead of `src_transform` (a DEM is read here).
             let rpc = crate::rio::parse_rpc(rpc)?;
@@ -2473,6 +2479,7 @@ impl PyRegionWarp {
                 src_nodata,
                 dst_nodata,
             )
+            .and_then(operation)
             .py()?;
             return Ok(Self {
                 bands,
@@ -2518,6 +2525,7 @@ impl PyRegionWarp {
                 dst_nodata,
             ),
         }
+        .and_then(operation)
         .py()?;
         Ok(Self {
             bands,

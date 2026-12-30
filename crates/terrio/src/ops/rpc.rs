@@ -1613,9 +1613,9 @@ pub(crate) mod tests {
     fn option_names_are_those_read() {
         let defaults = format!("{:?}", RpcOptions::default());
         for name in RpcOptions::NAMES {
-            let read =
+            let ignored =
                 |value: &str| RpcOptions::from_options(&[(name.to_string(), value.into())]).is_ok_and(|o| format!("{o:?}") == defaults);
-            assert!(!read("no") || !read("cubic"), "{name} is ignored");
+            assert!(!ignored("no") || !ignored("cubic"), "{name} is ignored");
         }
     }
 

@@ -68,6 +68,7 @@ from terrio.rio.warp import (
     _WARP_NAMES,
     _crs_text,
     _gcp_args,
+    _operation_args,
     _rpc_args,
     calculate_default_transform,
 )
@@ -243,7 +244,8 @@ class WarpedVRT(DatasetReader):
             **warp_extras: GDAL warp options; `init_dest` is honoured, others are ignored.
                 GDAL's transformer options too: a source with neither a geotransform nor GCPs
                 is warped by its RPCs (`SRC_METHOD="RPC"` forces them), with the `RPC_*`
-                options (`RPC_HEIGHT`, `RPC_DEM`...); `MAX_GCP_ORDER` and `SRC_METHOD` with GCPs.
+                options (`RPC_HEIGHT`, `RPC_DEM`...); `MAX_GCP_ORDER` and `SRC_METHOD` with GCPs;
+                `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
 
         Raises:
             ValueError: If the resampling method is not supported.
@@ -353,6 +355,7 @@ class WarpedVRT(DatasetReader):
         # (rasterio 1.5.0 upper-cases their values too, the path of RPC_DEM included, which a
         # case-sensitive file system then fails to open: the path is kept as given here.)
         rpc_options = {k: v for k, v in extras.items() if k.startswith("RPC_")}
+        self._operation = _operation_args(extras)
         if transform is None and (not width or not height) and rpc_georef:
             # GDALAutoCreateWarpedVRTEx() on a dataset with RPCs: its transformer, and so the grid
             # (GDALSuggestedWarpOutput(), WGS 84 when no CRS is given), uses them.
@@ -366,6 +369,7 @@ class WarpedVRT(DatasetReader):
                 src_dataset.height,
                 rpcs=src_rpcs,
                 **rpc_options,
+                **self._operation,
             )
         elif transform is None and (not width or not height) and gcp_only:
             # GDALAutoCreateWarpedVRTEx() on a dataset with GCPs and no geotransform: its
@@ -383,6 +387,7 @@ class WarpedVRT(DatasetReader):
                 src_dataset.height,
                 gcps=src_gcps,
                 **options,
+                **self._operation,
             )
         elif transform is None and (not width or not height):
             # GDALAutoCreateWarpedVRTEx(): GDALSuggestedWarpOutput() around the source, whose
@@ -393,6 +398,7 @@ class WarpedVRT(DatasetReader):
                 src_dataset.transform.to_gdal(),
                 _crs_text(self.src_crs if self.src_crs is not None else self.dst_crs),
                 _crs_text(self.dst_crs),
+                transform_options=self._operation,
             )
             t = Affine.from_gdal(*gt)
             src_gt = src_dataset.transform
@@ -417,6 +423,7 @@ class WarpedVRT(DatasetReader):
                 src_dataset.height,
                 rpcs=src_rpcs,
                 **rpc_options,
+                **self._operation,
             )
             t = compose(t, Affine.scale(dw / width, dh / height))  # type: ignore[operator]
             w, h = int(width), int(height)  # type: ignore[arg-type]
@@ -431,6 +438,7 @@ class WarpedVRT(DatasetReader):
                 bottom,
                 right,
                 top,
+                **self._operation,
             )
             t = compose(t, Affine.scale(dw / width, dh / height))  # type: ignore[operator]
             w, h = int(width), int(height)  # type: ignore[arg-type]
@@ -446,6 +454,7 @@ class WarpedVRT(DatasetReader):
                 bottom,
                 right,
                 top,
+                **self._operation,
             )
             t = transform
         self._transform = t
@@ -667,6 +676,7 @@ class WarpedVRT(DatasetReader):
                 sum_scale=grid.scale,
                 grid_invariant=self.grid_invariant,
                 periodic_longitude=self._periodic_longitude,
+                transform_options=self._operation or None,
                 **(
                     {}
                     if gcps is None
@@ -728,6 +738,7 @@ class WarpedVRT(DatasetReader):
             sum_scale=grid.scale,
             grid_invariant=self.grid_invariant,
             periodic_longitude=self._periodic_longitude,
+            transform_options=self._operation or None,
         )
         if len(self._warpers) > 32:
             self._warpers.clear()

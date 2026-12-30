@@ -292,6 +292,42 @@ pub(crate) fn check_transformer_options<'a>(names: impl IntoIterator<Item = &'a 
     Ok(())
 }
 
+/// Applies a transformer method (GDAL's `SRC_METHOD`, `gdalwarp -to METHOD=`) that reads the
+/// georeferencing of the first source, at `path`, to `o`: `GEOTRANSFORM`, `GCP_POLYNOMIAL`,
+/// `GCP_TPS` or `GCP_HOMOGRAPHY`. Returns whether `method` is one of them.
+///
+/// # Errors
+/// When the source has no such georeferencing, as GDAL has it.
+pub(crate) fn apply_source_method(o: &mut WarpOptions, path: &str, method: &str) -> Result<bool> {
+    let gcp_method = match method.to_ascii_uppercase().as_str() {
+        "GEOTRANSFORM" => None,
+        "GCP_POLYNOMIAL" => Some(super::gcp::GcpMethod::Polynomial),
+        "GCP_TPS" => Some(super::gcp::GcpMethod::Tps),
+        "GCP_HOMOGRAPHY" => Some(super::gcp::GcpMethod::Homography),
+        _ => return Ok(false),
+    };
+    let ds = crate::open_raster_lazy(path)?.header();
+    if let Some(gcp_method) = gcp_method {
+        o.gcp_method = gcp_method;
+        o.gcps = if ds.gcps.is_empty() { crate::read_gcps(path)? } else { ds.gcps };
+        if o.gcps.is_empty() {
+            return Err(Error::InvalidArgument(format!("{path} has no GCPs")));
+        }
+    } else if !has_geotransform(&ds) {
+        return Err(Error::InvalidArgument(format!("{path} has no geotransform")));
+    } else if ds.geolocation.is_some() {
+        // Which a warp would otherwise use before the geotransform.
+        o.src_transform = Some(ds.geo_transform());
+    }
+    Ok(true)
+}
+
+/// Whether a raster has a geotransform, rather than the default one of pixels and lines.
+fn has_geotransform(ds: &RasterDataset) -> bool {
+    let default_gt = [0.0, 1.0, 0.0, ds.raster.rows as f64, 0.0, -1.0];
+    ds.affine.is_some() || ds.geotransform_present == Some(true) || ds.geo_transform() != default_gt
+}
+
 /// Options for [`warp`], named after `gdalwarp`'s.
 #[derive(Debug, Clone)]
 pub struct WarpOptions {
@@ -670,14 +706,7 @@ impl GenImgProj {
 
     fn with_options(src_gt: [f64; 6], src_srs: &SpatialRef, dst_srs: &SpatialRef, options: &TransformOptions) -> Result<Self> {
         let src_inv = invert_gt(&src_gt).ok_or_else(|| Error::InvalidData("the source geotransform is not invertible".into()))?;
-        let ct = if same_crs(src_srs, dst_srs) {
-            None
-        } else {
-            Some((
-                Transformer::with_options(src_srs, dst_srs, options)?,
-                Transformer::with_options(dst_srs, src_srs, options)?.with_reverse_degree_division(),
-            ))
-        };
+        let ct = Self::coordinate_transformers(src_srs, dst_srs, options)?;
         Ok(Self {
             src_longitude_period: src_srs.longitude_period(),
             src_gt,
@@ -694,9 +723,24 @@ impl GenImgProj {
         })
     }
 
+    /// The transformers between two CRSs, there and back; `None` when both are the same.
+    fn coordinate_transformers(
+        src_srs: &SpatialRef,
+        dst_srs: &SpatialRef,
+        options: &TransformOptions,
+    ) -> Result<Option<(Transformer, Transformer)>> {
+        if same_crs(src_srs, dst_srs) {
+            return Ok(None);
+        }
+        Ok(Some((
+            Transformer::with_options(src_srs, dst_srs, options)?,
+            Transformer::with_options(dst_srs, src_srs, options)?.with_reverse_degree_division(),
+        )))
+    }
+
     /// A transformer whose source is georeferenced by GCPs or RPCs.
-    fn with_georef(src_srs: &SpatialRef, dst_srs: &SpatialRef, g: Georef) -> Result<Self> {
-        let mut t = Self::new(IDENTITY, src_srs, dst_srs)?;
+    fn with_georef(src_srs: &SpatialRef, dst_srs: &SpatialRef, g: Georef, options: &TransformOptions) -> Result<Self> {
+        let mut t = Self::with_options(IDENTITY, src_srs, dst_srs, options)?;
         t.src_gcp = Some(g);
         t.src_poles_srs = None;
         Ok(t)
@@ -704,7 +748,7 @@ impl GenImgProj {
 
     /// A transformer whose source is georeferenced by GCPs.
     fn with_gcps(src_srs: &SpatialRef, dst_srs: &SpatialRef, gcps: super::gcp::GcpTransformer) -> Result<Self> {
-        Self::with_georef(src_srs, dst_srs, Georef::Gcp(gcps))
+        Self::with_georef(src_srs, dst_srs, Georef::Gcp(gcps), &Default::default())
     }
 
     /// The poles of the source's CRS, found on first use: only the chunk-dependent sampling's
@@ -1018,10 +1062,47 @@ pub(crate) fn suggested_output(ds: &RasterDataset, dst: &SpatialRef) -> Result<(
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn suggested_grid(width: usize, height: usize, gt: [f64; 6], src: &SpatialRef, dst: &SpatialRef) -> Result<([f64; 6], usize, usize)> {
+    suggested_grid_with_options(width, height, GridSource::GeoTransform(gt), src, dst, &Default::default())
+}
+
+/// What georeferences the source of [`suggested_grid_with_options`].
+pub enum GridSource<'a> {
+    /// A geotransform.
+    GeoTransform([f64; 6]),
+    /// GCPs, with a method and a polynomial order (0 for GDAL's default).
+    Gcps(&'a [crate::Gcp], super::gcp::GcpMethod, u32),
+    /// RPCs, with their transformer's options.
+    Rpc(&'a super::rpc::Rpc, &'a super::rpc::RpcOptions),
+}
+
+/// The output grid GDAL suggests for a raster of `width` x `height` pixels in `src` reprojected to
+/// `dst`, with coordinate operation options.
+///
+/// # Errors
+/// When the source is empty, its transformer cannot be created or `options` leave no coordinate
+/// operation between the CRSs.
+pub fn suggested_grid_with_options(
+    width: usize,
+    height: usize,
+    source: GridSource<'_>,
+    src: &SpatialRef,
+    dst: &SpatialRef,
+    options: &TransformOptions,
+) -> Result<([f64; 6], usize, usize)> {
     if width == 0 || height == 0 {
         return Err(Error::InvalidArgument("the source raster is empty".into()));
     }
-    let t = GenImgProj::new(gt, src, dst)?;
+    let t = match source {
+        GridSource::GeoTransform(gt) => GenImgProj::with_options(gt, src, dst, options)?,
+        GridSource::Gcps(gcps, method, order) => {
+            let g = super::gcp::GcpTransformer::new(gcps, method, order)?;
+            GenImgProj::with_georef(src, dst, Georef::Gcp(g), options)?
+        }
+        GridSource::Rpc(rpc, rpc_options) => {
+            let r = super::rpc::RpcTransformer::new(rpc, rpc_options)?;
+            GenImgProj::with_georef(src, dst, Georef::Rpc(std::sync::Arc::new(r)), options)?
+        }
+    };
     let (gt, w, h, _) = suggested_warp_output(&t, width, height, src, dst, false)?;
     Ok((gt, w, h))
 }
@@ -1038,13 +1119,7 @@ pub fn suggested_grid_gcps(
     src: &SpatialRef,
     dst: &SpatialRef,
 ) -> Result<([f64; 6], usize, usize)> {
-    if width == 0 || height == 0 {
-        return Err(Error::InvalidArgument("the source raster is empty".into()));
-    }
-    let g = super::gcp::GcpTransformer::new(gcps, method, order)?;
-    let t = GenImgProj::with_gcps(src, dst, g)?;
-    let (gt, w, h, _) = suggested_warp_output(&t, width, height, src, dst, false)?;
-    Ok((gt, w, h))
+    suggested_grid_with_options(width, height, GridSource::Gcps(gcps, method, order), src, dst, &Default::default())
 }
 
 /// The output grid GDAL suggests for a raster of `width` x `height` pixels georeferenced by RPCs
@@ -1060,14 +1135,8 @@ pub fn suggested_grid_rpc(
     options: &super::rpc::RpcOptions,
     dst: &SpatialRef,
 ) -> Result<([f64; 6], usize, usize)> {
-    if width == 0 || height == 0 {
-        return Err(Error::InvalidArgument("the source raster is empty".into()));
-    }
-    let r = super::rpc::RpcTransformer::new(rpc, options)?;
     let src = SpatialRef::from_epsg(4326)?;
-    let t = GenImgProj::with_georef(&src, dst, Georef::Rpc(std::sync::Arc::new(r)))?;
-    let (gt, w, h, _) = suggested_warp_output(&t, width, height, &src, dst, false)?;
-    Ok((gt, w, h))
+    suggested_grid_with_options(width, height, GridSource::Rpc(rpc, options), &src, dst, &Default::default())
 }
 
 /// GDAL's `GDALSuggestedWarpOutput2()`: the extent of the transformed source and a square pixel
@@ -3675,7 +3744,6 @@ pub(crate) fn virtual_source_overview(source: &RasterDataset, levels: &[(usize, 
 /// and the raster has no geotransform; else with its RPCs, as GDAL picks a geotransform, then
 /// GCPs, then RPCs.
 pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) -> Result<std::borrow::Cow<'a, WarpOptions>> {
-    let default_gt = [0.0, 1.0, 0.0, ds.raster.rows as f64, 0.0, -1.0];
     if o.geoloc
         || o.geolocation.is_some()
         || ds.geolocation.is_some()
@@ -3683,9 +3751,7 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
         || o.rpc.is_some()
         || o.homography.is_some()
         || o.src_transform.is_some()
-        || ds.affine.is_some()
-        || ds.geotransform_present == Some(true)
-        || ds.geo_transform() != default_gt
+        || has_geotransform(ds)
     {
         return Ok(std::borrow::Cow::Borrowed(o));
     }
@@ -9956,6 +10022,18 @@ impl RegionWarp {
         self
     }
 
+    /// Applies coordinate operation options (`ALLOW_BALLPARK`, `ONLY_BEST`...) to the
+    /// transformation between `src_srs` and `dst_srs`, the CRSs the warp was made with.
+    ///
+    /// # Errors
+    /// When they leave no coordinate operation between the CRSs.
+    pub fn with_transform_options(mut self, src_srs: &SpatialRef, dst_srs: &SpatialRef, options: &TransformOptions) -> Result<Self> {
+        self.clear_window_cache();
+        self.t.sum_batches.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.t.ct = GenImgProj::coordinate_transformers(src_srs, dst_srs, options)?;
+        Ok(self)
+    }
+
     /// Resolves GDAL's working data type from the source and output types and nodata values,
     /// and keeps multi-band nodata avoidance chunk-independent, matching [`warp`].
     pub fn with_resolved_working_type(mut self, enabled: bool) -> Self {
@@ -10097,7 +10175,7 @@ impl RegionWarp {
         if src_nodata.is_empty() {
             return Err(Error::InvalidArgument("no bands to warp".into()));
         }
-        let mut t = GenImgProj::with_georef(src_srs, dst_srs, Georef::Rpc(rpc.into()))?;
+        let mut t = GenImgProj::with_georef(src_srs, dst_srs, Georef::Rpc(rpc.into()), &Default::default())?;
         t.set_dst_gt(dst_gt);
         Ok(Self {
             t,
