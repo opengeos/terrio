@@ -651,11 +651,15 @@ impl ParquetStream {
         let bbox = bbox.map(super::corners_extent);
         let err = |e: &dyn std::fmt::Display| Error::InvalidData(format!("Parquet: {e}"));
         let input = SharedInput(Arc::new(open()?));
-        let mut reader_options = ArrowReaderOptions::new();
-        if page_index && bbox.is_some() {
-            reader_options = reader_options.with_page_index_policy(PageIndexPolicy::Optional);
+        let without_offsets = || ParquetRecordBatchReaderBuilder::try_new(input.clone());
+        let builder = if page_index && bbox.is_some() {
+            let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+            // Offset indexes are advisory. Read the data pages normally if their index cannot be loaded.
+            ParquetRecordBatchReaderBuilder::try_new_with_options(input.clone(), options).or_else(|_| without_offsets())
+        } else {
+            without_offsets()
         }
-        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(input.clone(), reader_options).map_err(|e| err(&e))?;
+        .map_err(|e| err(&e))?;
         let num_groups = builder.metadata().num_row_groups();
         if let Some(g) = row_groups.and_then(|g| g.iter().find(|&&g| g >= num_groups)) {
             return Err(Error::InvalidArgument(format!("no row group {g}: the file has {num_groups}")));

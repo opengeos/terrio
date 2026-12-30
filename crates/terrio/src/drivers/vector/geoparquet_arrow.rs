@@ -970,6 +970,32 @@ fn wkb_visit(b: &[u8], mut f: impl FnMut(&[u8], Option<[f64; 4]>)) -> Option<()>
 
 #[cfg(test)]
 mod tests {
+
+    /// The offset index is advisory. A bbox read still finds the same features when the data
+    /// pages and footer are intact but one offset index cannot be decoded.
+    #[cfg(remote)]
+    #[test]
+    fn feature_bbox_reads_fall_back_after_an_unreadable_offset_index() {
+        let mut data = sparse_rows_file_in_pages(Some(25), false, true);
+        let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone())).unwrap();
+        let text = builder.metadata().row_group(3).column(1);
+        let start = text.offset_index_offset().unwrap() as usize;
+        let end = start + text.offset_index_length().unwrap() as usize;
+        data[start..end].fill(0xff);
+
+        let mut local = tempfile::Builder::new().suffix(".parquet").tempfile().unwrap();
+        std::io::Write::write_all(&mut local, &data).unwrap();
+        let (base, _) = crate::http::test_server(data);
+        let url = format!("{base}/paged.parquet");
+        let options = crate::VectorOpenOptions { spatial_filter: Some((1510.0, -1.0, 1599.5, 1.0)), ..Default::default() };
+        for source in [local.path().to_str().unwrap(), &url] {
+            let layer = crate::open_vector(source, &options).unwrap().layers.remove(0);
+            let ids_and_text: Vec<_> =
+                layer.features.iter().map(|feature| (feature.fid, feature.get(&layer.schema, "text").unwrap().to_string())).collect();
+            assert_eq!(ids_and_text, (1510..=1599).map(|i| (i, format!("{i:0>200}"))).collect::<Vec<_>>());
+        }
+    }
+
     /// A missing bound cannot match a rectangle through the Arrow covering filter (GDAL
     /// 3.13.3 reference); a complete covering of the same rectangle still matches.
     #[test]
