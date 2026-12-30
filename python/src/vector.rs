@@ -592,6 +592,7 @@ impl PyLayer {
     ///
     /// Returns:
     ///     Layer: The layer, its features numbered from 0. Rings may be closed or not.
+    ///         Points with both X and Y set to NaN are stored as null geometries.
     ///
     /// Raises:
     ///     InvalidArgumentError: If the offsets do not part the coordinates, a field does not have

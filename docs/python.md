@@ -343,6 +343,7 @@ layer = terrio.Layer.from_arrays(coords, offsets, geometry_type=kind.name)
 The offsets start at 0 and end at the number of coordinates (or rings, or polygons), so `n` parts take
 `n + 1` of them; others are refused. `geometry_type` also takes `"Point"`, `"LineString"`,
 `"MultiPoint"` and `"MultiLineString"`. Rings may be closed or not, and a third column gives heights.
+Points with both X and Y set to NaN keep their row and fields with a null geometry.
 Fields are arrays of integers, reals, booleans or text; masked values become null. In Rust,
 `terrio::vector::ragged::geometries_from_ragged` makes the geometries.
 

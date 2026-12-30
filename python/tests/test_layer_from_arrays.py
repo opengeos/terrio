@@ -96,6 +96,22 @@ def test_no_geometries_make_an_empty_layer():
     assert len(terrio.Layer.from_arrays(np.empty((0, 2)), [0])) == 0
 
 
+def test_empty_points_keep_their_attributes_with_no_bounds():
+    """Map the ragged empty-point sentinel to null geometries."""
+    coords = np.array([[np.nan, np.nan], [np.nan, np.nan]])
+    layer = terrio.Layer.from_arrays(coords, fields={"id": [7, 8]}, geometry_type="Point")
+    assert len(layer) == 2
+    assert layer.columns() == {"id": [7, 8]}
+    assert layer.to_wkb() == [None, None]
+    assert layer.bounds is None
+
+
+def test_explicit_text_arrays_keep_their_text_values():
+    """Keep text from an array whose dtype was selected by the caller."""
+    layer = terrio.Layer.from_arrays(TRIANGLES, fields={"code": np.array(["A1", 7], dtype="U")})
+    assert layer.columns() == {"code": ["A1", "7"]}
+
+
 def test_masked_payloads_are_ignored_before_validation():
     """Treat masked unsigned and object payloads as null while validating visible values."""
     unsigned = np.array([7, 2**64 - 1], dtype="u8")
@@ -125,6 +141,7 @@ def test_masked_payloads_are_ignored_before_validation():
         ((TRIANGLES[0],), {}, "takes 1 or 2 arrays of offsets, not 0"),
         ((TRIANGLES, [0, 3]), {}, "take no offsets"),
         ((TRIANGLES[0], [0, 2]), {}, "from 0 to 3"),
+        ((np.empty((0, 2)), []), {}, "offsets 0 are empty"),
         ((TRIANGLES[0], [0, -1, 3]), {}, "offset -1"),
         ((TRIANGLES[0], [0.0, 3.0]), {}, "offsets are an array of float64"),
         ((TRIANGLES[0], [[0, 3]]), {}, "2 dimensions"),
@@ -135,8 +152,12 @@ def test_masked_payloads_are_ignored_before_validation():
         ((TRIANGLES,), {"fields": {"k": [1]}}, "one value for each of the 2"),
         ((TRIANGLES,), {"fields": {"k": 1}}, "one value for each of the 2"),
         ((TRIANGLES,), {"fields": {"k": [1, None]}}, "'k' mixes types"),
+        ((TRIANGLES,), {"fields": {"k": ["A1", 7]}}, "'k' mixes types"),
+        ((TRIANGLES,), {"fields": {"k": ["x", np.nan]}}, "'k' mixes types"),
         ((TRIANGLES,), {"fields": {"k": np.array([1, 2**64 - 1], "u8")}}, "exceeds int64"),
         ((TRIANGLES,), {"fields": {"k": np.array(["2020-01-01"] * 2, "M8[D]")}}, "datetime64"),
+        ((np.empty((0, 2)), [0]), {"fields": {"k": np.empty(0, "M8[D]")}}, "datetime64"),
+        ((np.empty((0, 2)), [0]), {"fields": {"k": np.empty(0, "c8")}}, "complex64"),
         ((TRIANGLES,), {"geometry_type": "CurvePolygon"}, "unknown geometry type"),
     ],
 )

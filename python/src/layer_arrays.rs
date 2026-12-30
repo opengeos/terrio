@@ -5,7 +5,7 @@ use numpy::{PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUnt
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use terrio::vector::ragged::geometries_from_ragged;
-use terrio::{Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer};
+use terrio::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// `values` as a NumPy array whose dtype is of one of the `kinds`.
 fn array<'py>(values: &Bound<'py, PyAny>, what: &str, kinds: &str) -> PyResult<Bound<'py, PyUntypedArray>> {
@@ -14,8 +14,10 @@ fn array<'py>(values: &Bound<'py, PyAny>, what: &str, kinds: &str) -> PyResult<B
         return Err(invalid(format!("{what} have masked values")));
     }
     let array = np.call_method1("asarray", (values,))?.cast_into::<PyUntypedArray>()?;
-    // An empty list is an array of floats.
-    if !array.shape().contains(&0) && !kinds.as_bytes().contains(&array.dtype().kind()) {
+    let kind = array.dtype().kind();
+    // NumPy infers float for an empty list of offsets. Its length is checked separately.
+    let empty_sequence = kind == b'f' && array.shape().contains(&0) && values.cast::<PyUntypedArray>().is_err();
+    if !kinds.as_bytes().contains(&kind) && !empty_sequence {
         return Err(invalid(format!("{what} are an array of {}", array.dtype())));
     }
     Ok(array)
@@ -71,7 +73,8 @@ fn field(name: &str, values: &Bound<'_, PyAny>, n: usize) -> PyResult<(FieldType
         .transpose()?;
     let selected = visible.as_ref().map(|visible| array.get_item(visible)).transpose()?;
     let payload = selected.as_ref().unwrap_or(array.as_any());
-    let (field_type, values) = match array.dtype().kind() {
+    let kind = array.dtype().kind();
+    let (field_type, values) = match kind {
         b'b' => (FieldType::Boolean, flat::<bool>(payload, "bool")?.into_iter().map(FieldValue::Boolean).collect()),
         b'u' => {
             let whole =
@@ -81,7 +84,13 @@ fn field(name: &str, values: &Bound<'_, PyAny>, n: usize) -> PyResult<(FieldType
         b'i' => (FieldType::Integer, flat::<i64>(payload, "int64")?.into_iter().map(FieldValue::Integer).collect()),
         b'f' => (FieldType::Float, flat::<f64>(payload, "float64")?.into_iter().map(FieldValue::Float).collect()),
         _ => {
-            let texts = payload.call_method0("tolist")?.extract::<Vec<Option<String>>>();
+            // NumPy can infer a text dtype for a mixed sequence. Validate its original values.
+            let text = if matches!(kind, b'U' | b'T') && data.cast::<PyUntypedArray>().is_err() {
+                np.call_method1("asarray", (&data, "object"))?
+            } else {
+                payload.clone()
+            };
+            let texts = text.call_method0("tolist")?.extract::<Vec<Option<String>>>();
             let texts = texts.map_err(|_| {
                 invalid(format!("field '{name}' mixes types: give numbers as an array of them, a masked array when some are missing, and text as str or None"))
             })?;
@@ -145,10 +154,10 @@ pub(crate) fn layer_from_arrays(
     layer.features = geometries
         .into_iter()
         .enumerate()
-        .map(|(fid, geometry)| Feature {
-            fid: fid as u64,
-            geometry: Some(geometry),
-            attributes: columns.iter_mut().map(|c| c.next().unwrap_or(FieldValue::Null)).collect(),
+        .map(|(fid, geometry)| {
+            // An empty ragged point has NaN in both horizontal coordinates.
+            let geometry = (!matches!(&geometry, Geometry::Point(p) if p.x.is_nan() && p.y.is_nan())).then_some(geometry);
+            Feature { fid: fid as u64, geometry, attributes: columns.iter_mut().map(|c| c.next().unwrap_or(FieldValue::Null)).collect() }
         })
         .collect();
     Ok(layer)
