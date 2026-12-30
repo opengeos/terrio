@@ -93,7 +93,23 @@ fn names_a_root_blob(text: &str, authority: usize, end: usize) -> bool {
     }
     let Some(after) = userinfo_end(component).filter(|_| password_end(component).is_none()) else { return false };
     let rest = &component[after..];
-    let closed = match previous {
+    // Walk back past VSI wrappers (`/vsicurl/`, `/vsicache/`, `/vsigzip/`, `/vsisubfile/...,`)
+    // so `/vsizip/{/vsicurl//vsiaz/logo@2x.zip}/a.tif` still sees its opening `{` or quote.
+    let mut enclosing = before;
+    loop {
+        if let Some(prefix) = ["/vsicurl/", "/vsicache/", "/vsigzip/"].iter().find_map(|w| enclosing.strip_suffix(w)) {
+            enclosing = prefix;
+        } else if let Some(prefix) = enclosing.strip_suffix(',')
+            && let Some((head, spec)) = prefix.rsplit_once("/vsisubfile/")
+            && !spec.is_empty()
+            && spec.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        {
+            enclosing = head;
+        } else {
+            break;
+        }
+    }
+    let closed = match enclosing.chars().next_back() {
         Some(quote @ ('"' | '\'' | '`')) => rest.contains(quote),
         Some('{') => rest.contains('}'),
         _ => false,
@@ -1102,6 +1118,9 @@ mod tests {
                 format!("HDF5:{prefix}a@2x.h5://group/ds"),
                 format!("NETCDF:{prefix}a@2x.nc:/group/v"),
                 format!("/vsizip/{{{prefix}a@2x.zip}}/a.tif"),
+                format!("/vsizip/{{/vsicurl/{prefix}a@2x.zip}}/a.tif"),
+                format!("/vsizip/{{/vsisubfile/0_10,{prefix}a@2x.zip}}/a.tif"),
+                format!("'/vsicurl/{prefix}a@2x.png' and '/vsicurl/{prefix}b@2x.png'"),
             ] {
                 assert_eq!(super::redact_url(&name), name);
             }
@@ -1120,6 +1139,15 @@ mod tests {
             ] {
                 assert_eq!(super::redact_url(&format!("{prefix}{name}")), format!("{prefix}{shown}"));
             }
+            assert_eq!(super::redact_url(&format!("/vsicurl/{prefix}FAKE@c d/a.tif")), format!("/vsicurl/{prefix}c d/a.tif"));
+            assert_eq!(
+                super::redact_url(&format!("/vsizip/{{/vsicurl/{prefix}FAKE@c/a.zip}}/a.tif")),
+                format!("/vsizip/{{/vsicurl/{prefix}c/a.zip}}/a.tif")
+            );
+            assert_eq!(
+                super::redact_url(&format!("/vsizip/{{/vsicurl/{prefix}user:FAKE@a.zip}}/a.tif")),
+                format!("/vsizip/{{/vsicurl/{prefix}a.zip}}/a.tif")
+            );
         }
         // Only Azure has a root container, and `baz` is another scheme.
         for (name, shown) in [
