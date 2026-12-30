@@ -103,6 +103,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`sort`](#vector-geometry-commands) | Sort features spatially |
 | [`spatial-join`](#spatial-join) | Join the fields of another layer by location |
 | [`sql`](#sql) | Query vector layers with read-only SQL |
+| [`stac`](#stac) | Create STAC metadata |
 | [`swap-xy`](#vector-geometry-commands) | Swap the X and Y coordinates of every geometry |
 | [`tile`](#separate-file-raster-tiles) | Generate separate XYZ/TMS raster tiles in a directory |
 | [`translate`](#translate) | Subset, resize, rescale or change the type of a raster |
@@ -123,7 +124,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`xyz`](#xyz) | Write raster pixels as XYZ text (like gdal2xyz.py) |
 | [`zonal-stats`](#zonal-stats) | Compute per-polygon statistics of raster bands |
 
-`filter`, `lineref`, `vpc` and `vsi` have subcommands: run `terrio filter --help` to list them.
+`filter`, `lineref`, `stac`, `vpc` and `vsi` have subcommands: run `terrio filter --help` to list them.
 
 The rest of this page groups the commands by what they work on: inspecting data, moving
 datasets, rasters, vectors, multidimensional arrays and point clouds, then automation.
@@ -476,6 +477,109 @@ per band on the Landsat fixture, while direct GDAL mask reads and Terrio both co
 2,568,634. Terrio retains the direct pixel count. The full 100-case rerun has 96
 identical cases, three within the documented numeric tolerances, and this one
 mask-report difference.
+
+## stac
+
+`terrio stac` creates the [STAC](https://stacspec.org) 1.1 Items of [rasters](#stac-raster) and
+[point clouds](#stac-pointcloud), one at a time.
+
+### stac pointcloud
+
+```sh
+terrio stac pointcloud tile.copc.laz                                  # print it
+terrio stac pointcloud tile.laz -o items/tile.json --with-pointcloud --with-proj   # beside the data
+terrio stac pointcloud https://example.com/tile.copc.laz --datetime 2024-06-01 \
+  --collection lidar --collection-url ../collection.json
+```
+
+`stac pointcloud` creates the [STAC](https://stacspec.org) 1.1 Item of one point cloud (LAS, LAZ,
+COPC, EPT, PLY or E57): its footprint in longitude and latitude, its date and its link, from the
+header. A remote LAS or LAZ file that is not COPC is downloaded whole. Three options add extensions:
+
+| Option | Adds |
+|---|---|
+| `--with-pointcloud` | `pc:count`, `pc:type` (`lidar`; `--property pc:type=eopc` replaces it), `pc:schemas`, the dimensions under PDAL's names, and `pc:statistics` |
+| `--with-classification` | `classification:classes`, the number of points of each class (ground, building...) and their percentage; every point is read |
+| `--with-proj` | the CRS, and the bounds in it with the heights (`proj:bbox`) |
+
+Every point is read for `pc:statistics`, as `pdal info --stac` does: each dimension's count, minimum,
+maximum, average, standard deviation and variance. `--stats none` leaves them out of the pointcloud
+extension and reads only the header.
+
+An item from the header alone is valid STAC, with the footprint, CRS, point count and dimensions: enough to
+find and download tiles. Give `--datetime` for LAS and LAZ files that are not COPC, whose header has only
+the file's creation date. The statistics let a tile be judged without downloading it: its range of
+elevations (and stray points), when it was flown, its intensities. Those of codes, such as the average
+`Classification`, have no meaning beyond their range: `--with-classification` counts each class.
+
+- `--datetime` takes a date-time, a date, or `START/END`; without an offset it is UTC. By default it
+  is the time of the first and last points, from the statistics (`--with-pointcloud`) or a COPC
+  header, when they are stored as adjusted standard GPS time (converted to UTC), else the header's
+  creation date, which is that of the file and not always of the survey.
+- The geometry and `bbox` are those of the horizontal bounds. A compound CRS without a code is written
+  as `proj:projjson`, vertical CRS included.
+- The other options are those of [`stac raster`](#stac-raster).
+
+### stac raster
+
+```sh
+terrio stac raster scene.tif --datetime 2024-06-01T10:30:00Z          # print it
+terrio stac raster ortho.tif --datetime 2024-02-15 --start-datetime 2024-01-01 --end-datetime 2024-03-31
+terrio stac raster scene.tif --with-proj --with-raster --with-eo       # with extensions
+terrio stac raster dem.tif -o items/dem.json --stats exact             # beside the data: a DEM
+terrio stac raster ortho.tif -o items/ortho.json --stats sample        # imagery
+terrio stac raster s3://bucket/cog.tif --datetime 2024-06-01/2024-06-30 \
+  --collection sentinel --collection-url ../collection.json --property platform=s2a
+```
+
+`stac raster` creates the [STAC](https://stacspec.org) 1.1 Item of a raster, as `rio stac` does: its
+footprint in longitude and latitude, its date, and one asset with its `bands` (data type, nodata, unit
+and statistics, which are part of STAC itself). Its extensions are off by default:
+
+| Option | Adds |
+|---|---|
+| `--with-proj` | the CRS, shape, transform and bounds in the CRS, which `STACIT:` mosaics need |
+| `--with-raster` | each band's scale, offset and sampling (area or point) |
+| `--with-eo` | each band's common name, such as `red`, and the cloud cover |
+
+An extension is declared only when the raster has some of its fields. Give `--with-raster` for a raster
+with a scale or offset: the item's statistics are of the stored values.
+
+| `--stats` | Reads | Use it for |
+|---|---|---|
+| `exact` (default) | every pixel | **DEMs** and other measurements, whose minimum and maximum matter |
+| `sample` | the most detailed overview of at most 1024 x 1024 pixels, else the smallest one, else blocks spread over the raster | orthoimagery and other pictures, large remote files |
+| `none` | the header | items without statistics |
+
+A sample's mean and standard deviation are close to the exact ones, but it can miss the highest and
+lowest pixels, and averaged overviews smooth them: use `exact` for DEMs. `rio stac` samples. The item
+does not say which was used. A raster of at most 1024 x 1024 pixels is always read whole.
+`terrio info`, `STAC:` and `STACIT:` names open the items ([formats](formats.md#stac)).
+
+- `--datetime` takes a date-time, a date, or `START/END`; without an offset it is UTC. By default it
+  is the raster's `ACQUISITIONDATETIME` (`IMAGERY` domain) or `TIFFTAG_DATETIME`, which many programs
+  set to the time the file was written. A raster with neither is an error: `rio stac` gives the
+  current time instead.
+- `--start-datetime` and `--end-datetime` give an interval in place of `START/END`, and `--datetime` can
+  then add one time that stands for it, such as the middle of a flight season; otherwise the item's
+  `datetime` is null. A date is its midnight, UTC, so an interval that includes the last day ends at
+  `2024-06-30T23:59:59Z`.
+- `--output`/`-o` writes the item, linking a local dataset relative to it; `--overwrite` replaces an
+  existing file. `--asset-href` gives another link. Without it, the location is written as given, the
+  query of a signed URL included.
+- `--id` (by default the file name without its extension), `--asset-name` (`data`), `--asset-role`
+  (`data`), `--asset-media-type` (by default the format's; COGs are recognized), `--collection`,
+  `--collection-url`, `--property NAME=VALUE` (a JSON value, else text) and `--extension URL`,
+  which declares another extension, such as that of a property.
+- `--a-srs CRS` gives the CRS of the coordinates, in place of the file's, for files with none or a wrong
+  one: `--a-srs EPSG:3089+6360` also gives the vertical CRS. Nothing is reprojected and the files are not
+  changed.
+- `--densify-geom N` adds N points along each edge of the footprint, for edges curved in longitude and
+  latitude; `--geom-precision` rounds its coordinates.
+
+A footprint that crosses the antimeridian is a MultiPolygon cut there, and one around a pole reaches
+it. A raster without a CRS or geotransform (one with only ground control points included) gets a null
+geometry and a warning, where `rio stac` gives the whole world: give the CRS with `--a-srs`. Histograms are not written.
 
 ## validate-cog
 
@@ -4951,7 +5055,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.64"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.65"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

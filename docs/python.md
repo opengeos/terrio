@@ -1244,6 +1244,26 @@ each value in its SQLite storage class. Going past a limit raises `ResourceLimit
 `WITHOUT ROWID` or virtual table, a pending write-ahead log or hot journal raise
 `UnsupportedError`. See [the policies and limits](cli.md#geopackage-stored-tables).
 
+## STAC items
+
+```python
+item = terrio.create_stac_raster("scene.tif", datetime="2024-06-01T10:30:00Z")  # a dict
+terrio.create_stac_raster("scene.tif", "items/scene.json", with_proj=True, with_eo=True)  # also written
+terrio.create_stac_pointcloud("tile.copc.laz", "items/tile.json", with_pointcloud=True)
+```
+
+`a_srs="EPSG:3089"` gives the CRS of a file with none or a wrong one.
+
+`create_stac_raster` returns the STAC 1.1 Item of the raster at a path, or of an open `terrio.Raster`
+(which needs `id` and `asset_href`), and `create_stac_pointcloud` that of the point cloud at a path;
+`pystac.Item.from_dict(item)` takes it. `datetime` is one time or `"START/END"`; `start_datetime` and
+`end_datetime` also give an interval, which `datetime` can then stand for. Extensions are off by default: `with_proj` adds the projection
+one, `with_raster` and `with_eo` those of rasters, and `with_pointcloud` a point cloud's point count,
+dimensions and statistics (`with_classification` counts the points of each class). Every pixel, or with `with_pointcloud` every point, is read for statistics
+(`stats="exact"`, recommended for DEMs); `stats="sample"` estimates those of a raster from a small
+overview, enough for imagery, and `stats="none"` reads only the header. See the options and defaults of
+[`terrio stac raster`](cli.md#stac-raster) and [`terrio stac pointcloud`](cli.md#stac-pointcloud).
+
 ## COG validation
 
 ```python

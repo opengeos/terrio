@@ -330,6 +330,7 @@ mod pixel;
 #[cfg_attr(docsrs, doc(cfg(feature = "pointcloud")))]
 pub mod pointcloud;
 mod rat;
+mod relative_link;
 mod resampled_read;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
@@ -349,6 +350,7 @@ pub mod check;
 /// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
 pub mod raster;
 pub mod stac;
+pub mod stac_item;
 mod stacta;
 pub mod stream;
 mod tiff_mask;

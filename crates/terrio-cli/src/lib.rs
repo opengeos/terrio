@@ -164,6 +164,10 @@ enum Command {
     /// validate_cloud_optimized_geotiff.py): only headers and chunk offsets are read. The exit
     /// status is 1 when the file is not a valid COG.
     ValidateCog(cmd::validate_cog::Args),
+    /// Create STAC metadata.
+    ///
+    /// Creates the STAC Items of rasters (like rio stac) and point clouds.
+    Stac(cmd::stac::Args),
     /// Write raster pixels as XYZ text (like gdal2xyz.py).
     ///
     /// Writes one line of coordinates and band values per pixel.
@@ -626,6 +630,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::Compare(a) => cmd::compare::run(a),
         Command::PixelInfo(a) => cmd::pixel_info::run(a),
         Command::ValidateCog(a) => cmd::validate_cog::run(a),
+        Command::Stac(a) => cmd::stac::run(a),
         Command::Xyz(a) => cmd::xyz::run(a),
         Command::Sample(a) => cmd::processing::sample(a),
         Command::Contour(a) => cmd::processing::contour(a),

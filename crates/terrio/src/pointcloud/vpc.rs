@@ -5,17 +5,19 @@
 //! <https://github.com/PDAL/wrench/blob/main/vpc-spec.md>.
 
 use super::crs::LasCrs;
-use super::las::{Field, LasHeader};
+use super::las::LasHeader;
 use super::read::{FormatReader, apply_options, check_driver, made_up_header, stride_for};
+use super::stac_fields::{las_crs, schemas};
 use super::values::ValueType;
 use super::{Dimension, PointCloudReader, PointFilter, PointReadOptions, names, open_points};
 use crate::crs::{SpatialRef, Transformer};
+use crate::relative_link::{relative, resolve_output};
 use crate::vfs::Location;
 use crate::vsi::redact_diagnostic_location;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether VPC tile `href`s are confined to the VPC's own directory tree (for restricted MCP calls).
@@ -30,32 +32,6 @@ pub fn confine_vpc_tiles() {
 fn vpc_tiles_confined() -> bool {
     CONFINED_VPC_TILES.load(Ordering::Relaxed)
 }
-
-/// The order PDAL lists the LAS dimensions in.
-const PDAL_ORDER: &[&str] = &[
-    "X",
-    "Y",
-    "Z",
-    "Intensity",
-    "ReturnNumber",
-    "NumberOfReturns",
-    "ScanDirectionFlag",
-    "EdgeOfFlightLine",
-    "Classification",
-    "Synthetic",
-    "KeyPoint",
-    "Withheld",
-    "Overlap",
-    "ScanAngleRank",
-    "UserData",
-    "PointSourceId",
-    "GpsTime",
-    "ScanChannel",
-    "Red",
-    "Green",
-    "Blue",
-    "Infrared",
-];
 
 /// Writes the VPC of `inputs` to `output`, a local `.vpc` file, and returns the number of tiles.
 ///
@@ -94,7 +70,7 @@ pub fn build_vpc(inputs: &[String], output: &str) -> Result<usize> {
         if !matches!(format, "LAS" | "LAZ" | "COPC" | "EPT") {
             return Err(Error::Unsupported(format!("{shown}: a VPC links LAS, LAZ, COPC and EPT, not {format}")));
         }
-        let crs = tile_crs(&reader);
+        let crs = las_crs(&reader);
         if crs.horizontal.is_unknown() {
             return Err(Error::Crs(format!("{shown} has no CRS, which a VPC needs for its footprint")));
         }
@@ -121,12 +97,6 @@ pub fn build_vpc(inputs: &[String], output: &str) -> Result<usize> {
     let document = json!({ "type": "FeatureCollection", "features": features });
     std::fs::write(&output_path, serde_json::to_vec(&document).map_err(|e| Error::InvalidData(e.to_string()))?)?;
     Ok(count)
-}
-
-/// The horizontal and vertical CRS of an open point cloud.
-fn tile_crs(reader: &PointCloudReader) -> LasCrs {
-    let (vertical_epsg, vertical_name) = reader.vertical_crs();
-    LasCrs { horizontal: reader.crs().clone(), vertical_epsg, vertical_name }
 }
 
 /// The STAC item of one tile.
@@ -174,76 +144,6 @@ fn item(reader: &PointCloudReader, id: String, href: String, wkt: &str, projjson
         "links": [],
         "assets": { "data": { "href": href, "roles": ["data"] } },
     }))
-}
-
-/// The STAC `pc:schemas` type name and byte size of a `ValueType`.
-fn schema_type(kind: ValueType) -> (&'static str, usize) {
-    match kind {
-        ValueType::U8 => ("unsigned", 1),
-        ValueType::U16 => ("unsigned", 2),
-        ValueType::U32 => ("unsigned", 4),
-        ValueType::U64 => ("unsigned", 8),
-        ValueType::I8 => ("signed", 1),
-        ValueType::I16 => ("signed", 2),
-        ValueType::I32 => ("signed", 4),
-        ValueType::I64 => ("signed", 8),
-        ValueType::F32 => ("floating", 4),
-        ValueType::F64 => ("floating", 8),
-    }
-}
-
-/// `pc:schemas`: the dimensions under PDAL's names, types and order.
-///
-/// Recognized standard dimensions map to PDAL's names while custom extra dimensions keep their
-/// original names. Extra dimensions with a non-unit scale or non-zero offset are advertised as
-/// 8-byte `floating` (`Double`), matching PDAL 2.10.2 (`LasReader::addDimensions`).
-fn schemas(reader: &PointCloudReader) -> Vec<Value> {
-    let las = reader.format_name() != "EPT";
-    let mut out: Vec<(String, &str, usize)> = if let Some(layout) = reader.layout() {
-        layout
-            .fields
-            .iter()
-            .map(|f| {
-                // PDAL reads the scan angle of every point format as a float of degrees.
-                if f.name == "scan_angle" || f.name == "scan_angle_rank" {
-                    return ("ScanAngleRank".to_string(), "floating", 4);
-                }
-                if matches!(f.field, Field::Extra(_)) {
-                    let pdal = names::pdal_standard_ignore_case(&f.name).map(str::to_string).unwrap_or_else(|| f.name.clone());
-                    let nonstandard = f.scale.is_some_and(|s| s != 1.0) || f.offset.is_some_and(|o| o != 0.0);
-                    let (kind, size) = if nonstandard { ("floating", 8) } else { schema_type(f.value_type) };
-                    return (pdal, kind, size);
-                }
-                let pdal = names::standard_to_pdal(&f.name).map(str::to_string).unwrap_or_else(|| f.name.clone());
-                let (kind, size) = schema_type(f.value_type);
-                (pdal, kind, size)
-            })
-            .collect()
-    } else {
-        let ept = reader.ept_info();
-        reader
-            .dimensions()
-            .into_iter()
-            .map(|(name, kind)| {
-                // PDAL reads the scan angle of every point format as a float of degrees.
-                if name == "scan_angle" || name == "scan_angle_rank" {
-                    return ("ScanAngleRank".to_string(), "floating", 4);
-                }
-                let ept_dim = ept.and_then(|info| info.schema.iter().find(|d| names::from_pdal(&d.name) == name));
-                let pdal = names::standard_to_pdal(&name).map(str::to_string).or_else(|| ept_dim.map(|d| d.name.clone())).unwrap_or(name);
-                let nonstandard = ept_dim.is_some_and(|d| d.scale.is_some_and(|s| s != 1.0) || d.offset.is_some_and(|o| o != 0.0));
-                let (kind, size) = if nonstandard { ("floating", 8) } else { schema_type(kind) };
-                (pdal, kind, size)
-            })
-            .collect()
-    };
-    // PDAL lists an overlap flag for every LAS point format, those without one included.
-    if las && !out.iter().any(|(name, ..)| name == "Overlap") {
-        out.push(("Overlap".to_string(), "unsigned", 1));
-    }
-    // A stable sort: extra dimensions stay in the file's order, after the standard ones.
-    out.sort_by_key(|(name, ..)| PDAL_ORDER.iter().position(|p| p == name).unwrap_or(PDAL_ORDER.len()));
-    out.into_iter().map(|(name, kind, size)| json!({ "name": name, "type": kind, "size": size })).collect()
 }
 
 /// The RFC 3339 date of a LAS header's creation year and day of year. STAC requires a date, so a
@@ -318,60 +218,6 @@ fn resolve_tile(tile: &str, folder: &Path, shown: &str) -> Result<(String, Strin
         Location::Zip { .. } => Err(Error::Unsupported(format!("{shown}: a VPC cannot link a member of a zip archive"))),
         _ => Ok((tile.to_string(), tile.to_string(), tile.to_string())),
     }
-}
-
-/// Resolves an output `.vpc` path by resolving its parent directory through the filesystem before
-/// appending the file name, so symbolic links are resolved before any `..` components.
-fn resolve_output(path: &Path) -> Result<PathBuf> {
-    let abs = std::path::absolute(path)?;
-    let Some(file_name) = abs.file_name() else {
-        return resolve_existing_prefix(&abs);
-    };
-    let parent = abs.parent().unwrap_or(Path::new("."));
-    Ok(resolve_existing_prefix(parent)?.join(file_name))
-}
-
-/// Canonicalizes `path`, or its deepest existing ancestor when trailing normal components do not
-/// exist yet. Never lexically collapses `..` across symbolic links or missing directories.
-fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return Ok(real);
-    }
-    let mut cur = path;
-    let mut tail = Vec::new();
-    while let Some(name) = cur.file_name() {
-        let Some(parent) = cur.parent() else { break };
-        tail.push(name.to_os_string());
-        cur = parent;
-        if let Ok(mut real) = std::fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                real.push(part);
-            }
-            return Ok(real);
-        }
-    }
-    Ok(path.to_path_buf())
-}
-
-/// `path` relative to `folder`, with `/` separators; `path` itself when they share no root (as on
-/// two Windows drives). Both are resolved.
-fn relative(path: &Path, folder: &Path) -> String {
-    let (to, from): (Vec<_>, Vec<_>) = (path.components().collect(), folder.components().collect());
-    let shared = to.iter().zip(&from).take_while(|(a, b)| same_name(a, b)).count();
-    if shared == 0 {
-        let s = path.to_string_lossy();
-        return s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-    }
-    // QGIS resolves only the links that start with `./`, those that go up included.
-    let mut parts = vec![".".to_string()];
-    parts.extend(std::iter::repeat_n("..".to_string(), from.len() - shared));
-    parts.extend(to[shared..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
-    parts.join("/")
-}
-
-/// Whether two path components name the same file: ignoring case on Windows.
-fn same_name(a: &Component, b: &Component) -> bool {
-    if cfg!(windows) { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) } else { a == b }
 }
 
 /// The tile's file name without its last extension, numbered when another tile has it already.
@@ -538,7 +384,7 @@ impl VpcReader {
             Error::Unsupported(_) | Error::InvalidArgument(_) | Error::Crs(_) | Error::Cancelled | Error::ResourceLimit(_) => e,
             other => Error::InvalidData(format!("{shown}: {}", redact_diagnostic_location(&other.to_string()))),
         })?;
-        let crs = tile_crs(&reader);
+        let crs = las_crs(&reader);
         let dims = reader.dimensions();
         let transforms = dim_transforms(&reader);
         if self.adopted {

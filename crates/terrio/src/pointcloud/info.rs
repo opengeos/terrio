@@ -129,6 +129,12 @@ pub struct DimensionStatistics {
     pub max: f64,
     /// The mean.
     pub mean: f64,
+    /// The number of values, those that are not a number left out.
+    #[serde(skip)]
+    pub count: u64,
+    /// The sample variance (of `count - 1`), 0 for a single value.
+    #[serde(skip)]
+    pub variance: f64,
 }
 
 /// Summarizes an open point cloud; `statistics` reads every point.
@@ -203,10 +209,12 @@ fn statistics_of(r: &mut PointCloudReader) -> Result<PointStatistics> {
     r.start_chunks(&PointReadOptions::default(), 0)?;
     let names: Vec<String> = r.dimensions().into_iter().map(|(n, _)| n).collect();
     let mut acc: Vec<(f64, f64, f64, u64)> = vec![(f64::INFINITY, f64::NEG_INFINITY, 0.0, 0); names.len()];
+    // Welford's running mean and sum of squared differences from it.
+    let mut spread = vec![(0.0f64, 0.0f64); names.len()];
     let mut classes = [0u64; 256];
     let mut returns = [0u64; 256];
     while let Some(chunk) = r.next_chunk()? {
-        for (a, d) in acc.iter_mut().zip(&chunk.dimensions) {
+        for ((a, s), d) in acc.iter_mut().zip(&mut spread).zip(&chunk.dimensions) {
             for v in d.to_f64() {
                 if v.is_nan() {
                     continue;
@@ -215,6 +223,9 @@ fn statistics_of(r: &mut PointCloudReader) -> Result<PointStatistics> {
                 a.1 = a.1.max(v);
                 a.2 += v;
                 a.3 += 1;
+                let delta = v - s.0;
+                s.0 += delta / a.3 as f64;
+                s.1 += delta * (v - s.0);
             }
         }
         for (c, n) in chunk.classification_counts() {
@@ -230,9 +241,16 @@ fn statistics_of(r: &mut PointCloudReader) -> Result<PointStatistics> {
         return_counts: counts(&returns),
         dimensions: names
             .into_iter()
-            .zip(acc)
-            .filter(|(_, a)| a.3 > 0)
-            .map(|(name, a)| DimensionStatistics { name, min: a.0, max: a.1, mean: a.2 / a.3 as f64 })
+            .zip(acc.into_iter().zip(spread))
+            .filter(|(_, (a, _))| a.3 > 0)
+            .map(|(name, (a, s))| DimensionStatistics {
+                name,
+                min: a.0,
+                max: a.1,
+                mean: a.2 / a.3 as f64,
+                count: a.3,
+                variance: if a.3 > 1 { s.1 / (a.3 - 1) as f64 } else { 0.0 },
+            })
             .collect(),
     })
 }
