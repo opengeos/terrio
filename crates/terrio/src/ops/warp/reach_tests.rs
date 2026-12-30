@@ -218,7 +218,7 @@ fn each_sheet_of_a_mosaic_is_warped_where_it_lies() {
             let mut pixels = 0;
             for k in 0..refs.len() {
                 let t = p.transformer(k).unwrap();
-                let (_, chunks, _) = p.context(k, &t, &o, None, &mut lattices);
+                let (_, chunks, _) = p.context(k, &t, &o, Held::Whole { read: None }, &mut lattices);
                 pixels += chunks.iter().map(|c| c.dw * c.dh).sum::<usize>();
             }
             assert_eq!(lattices.len(), 1, "the sheets share a CRS");
@@ -243,8 +243,8 @@ fn one_small_source_is_not_warped_over_a_large_output() {
         assert_eq!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}")), 2500);
         let p = Plan::new(&[&sources[0]], &o).unwrap();
         let t = p.transformer(0).unwrap();
-        for source_bytes in [None, Some(4)] {
-            let (_, chunks, _) = p.context(0, &t, &o, source_bytes, &mut Vec::new());
+        for held in [Held::Whole { read: None }, Held::Window(4)] {
+            let (_, chunks, _) = p.context(0, &t, &o, held, &mut Vec::new());
             let pixels: usize = chunks.iter().map(|c| c.dw * c.dh).sum();
             assert!((2500..20_000).contains(&pixels), "{resampling:?}: {pixels} pixels");
         }
@@ -473,4 +473,44 @@ fn narrow_grid_shifts_away_from_every_lattice_node() {
     let window = readers[0].read[0];
     assert!(window.width * window.height < 100, "{window:?}");
     assert!(readers[1].read.is_empty());
+}
+
+/// Sheets whose datum shift comes from a grid that covers a part of them are warped where they lie,
+/// from points found once for all of them.
+#[test]
+fn sheets_shifted_by_a_grid_share_the_points_that_bound_them() {
+    let grid = "terrio_test_mosaic_shared.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let (geographic, mercator) = (SpatialRef::from_epsg(4326).unwrap(), SpatialRef::from_epsg(3857).unwrap());
+    let mut sources = sheets((4, 4), 40, (0.2, 0.6), 0.002, &shifted);
+    for s in &mut sources {
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+    }
+    for (crs, step) in [(&geographic, 0.002), (&mercator, 222.0)] {
+        for resampling in METHODS {
+            let o = WarpOptions {
+                dst_srs: Some(crs.clone()),
+                resolution: Some((step, step)),
+                dst_nodata: Nodata::Values(vec![f64::NAN]),
+                output_type: Some(DataType::F64),
+                resampling,
+                ..Default::default()
+            };
+            assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} to {crs:?}")) > 0);
+        }
+    }
+    let o = WarpOptions { dst_srs: Some(geographic.clone()), resolution: Some((0.0005, 0.0005)), ..Default::default() };
+    let plan = Plan::new(&sources.iter().collect::<Vec<_>>(), &o).unwrap();
+    let pixels = plan.grid.width * plan.grid.height;
+    let mut lattices = Vec::new();
+    for k in 0..sources.len() {
+        let t = plan.transformer(k).unwrap();
+        assert!(t.position_dependent());
+        let (_, chunks, _) = plan.context(k, &t, &o, Held::Whole { read: None }, &mut lattices);
+        let warped: usize = chunks.iter().map(|c| c.dw * c.dh).sum();
+        assert!(warped > 0 && warped < pixels / 2, "sheet {k}: {warped} of {pixels} pixels");
+    }
+    assert_eq!(lattices.len(), 1);
 }

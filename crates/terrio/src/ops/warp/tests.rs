@@ -3790,7 +3790,7 @@ fn sum_chunk_planning_counts_read_buffers_before_allocating_footprints() {
         let options = WarpOptions { resampling: Resampling::Sum, output_type: Some(dtype), ..Default::default() };
         let plan = Plan::new(&[&header], &options).unwrap();
         let transform = plan.transformer(0).unwrap();
-        let (context, chunks, _) = plan.context(0, &transform, &options, Some(source_bytes), &mut Vec::new());
+        let (context, chunks, _) = plan.context(0, &transform, &options, Held::Window(source_bytes), &mut Vec::new());
         assert!(chunks.len() > 1, "{dtype:?}, {source_bytes} source bytes: output was not split");
         for chunk in chunks {
             assert!(context.sum_strip_rows(&chunk) == chunk.sh || (chunk.dw <= 2 && chunk.dh <= 2));
@@ -4946,7 +4946,7 @@ fn nodata_case(value: f64, r: Resampling) -> (RasterDataset, WarpOptions, Vec<Ch
     };
     let p = Plan::new(&[&ds], &o).unwrap();
     let t = p.transformer(0).unwrap();
-    let (_, chunks, _) = p.context(0, &t, &o, None, &mut Vec::new());
+    let (_, chunks, _) = p.context(0, &t, &o, Held::Whole { read: None }, &mut Vec::new());
     assert!(chunks.len() > 1, "{} chunks", chunks.len());
     (ds, o, chunks)
 }
