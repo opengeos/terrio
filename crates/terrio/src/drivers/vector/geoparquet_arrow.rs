@@ -476,10 +476,12 @@ impl GeoParquetBatches {
     pub(crate) fn open<R: ChunkReader + 'static>(input: R, options: &GeoParquetReadOptions, prefetch: Option<Prefetcher>) -> Result<Self> {
         let bbox = options.bbox.map(super::corners_extent);
         let input = SharedInput(Arc::new(input));
-        // With the page index, when the file has one: rows a filter leaves out skip whole pages.
-        let reader_options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
-            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
-        let meta = ArrowReaderMetadata::load(&input, reader_options).map_err(|e| perr(&e))?;
+        // With the offset index, when the file has a sound one: rows a filter leaves out skip whole
+        // pages.
+        let footer = Arc::new(parquet::file::metadata::ParquetMetaDataReader::new().parse_and_finish(&input).map_err(|e| perr(&e))?);
+        let every_group: Vec<usize> = (0..footer.num_row_groups()).collect();
+        let footer = super::geoparquet::with_offset_index(footer, &input, &every_group);
+        let meta = ArrowReaderMetadata::try_new(footer, Default::default()).map_err(|e| perr(&e))?;
         let pmeta = meta.metadata().clone();
         let file_schema = meta.schema().clone();
         let geo = effective_geo(&pmeta);
@@ -1371,6 +1373,31 @@ mod tests {
         }
     }
 
+    /// `data` (`sparse_rows_file_in_pages`'s) with a wrong size for a page of row group 3's text in
+    /// its offset index.
+    fn with_a_wrong_page_size(data: &[u8], meta: &parquet::file::metadata::ParquetMetaData) -> Vec<u8> {
+        // The size of the third page of the text chunk, a zigzag varint after the offset's (thrift's
+        // compact protocol), changed by one as a writer's bug would.
+        let zigzag = |v: i64| {
+            let mut z = ((v << 1) ^ (v >> 63)) as u64;
+            let mut out = Vec::new();
+            while z >= 0x80 {
+                out.push((z & 0x7f) as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+            out
+        };
+        let index = meta.page_index_for_row_group(3);
+        let page = &index.offset_index(1).unwrap().page_locations()[2];
+        let size = zigzag(i64::from(page.compressed_page_size));
+        let pattern: Vec<u8> = [vec![0x16], zigzag(page.offset), vec![0x15], size.clone()].concat();
+        let mut wrong = data.to_vec();
+        let at = wrong.windows(pattern.len()).rposition(|w| w == pattern).expect("the page's entry in the offset index");
+        wrong[at + pattern.len() - size.len()] ^= 0x02;
+        wrong
+    }
+
     /// An offset index that is wrong about one page is not trusted: the chunk is announced whole, where
     /// that of the file as written is announced by its pages. (The pages are decoded from the index
     /// by the `parquet` crate and by `geoparquet_zstd`, which trusts it only when it is sound.)
@@ -1401,28 +1428,57 @@ mod tests {
         let (ranges, (start, len), meta) = read(&data);
         let text = |ranges: &[(u64, u64)]| ranges.iter().filter(|r| r.0 >= start && r.0 < start + len).map(|r| r.1).sum::<u64>();
         assert!(text(&ranges) * 2 < len, "{} of the {len} bytes of the text chunk announced", text(&ranges));
-        // The size of the third page of the text chunk, a zigzag varint after the offset's (thrift's
-        // compact protocol), changed by one as a writer's bug would.
-        let zigzag = |v: i64| {
-            let mut z = ((v << 1) ^ (v >> 63)) as u64;
-            let mut out = Vec::new();
-            while z >= 0x80 {
-                out.push((z & 0x7f) as u8 | 0x80);
-                z >>= 7;
-            }
-            out.push(z as u8);
-            out
-        };
-        let index = meta.page_index_for_row_group(3);
-        let page = &index.offset_index(1).unwrap().page_locations()[2];
-        let size = zigzag(i64::from(page.compressed_page_size));
-        let pattern: Vec<u8> = [vec![0x16], zigzag(page.offset), vec![0x15], size.clone()].concat();
-        let mut wrong = data.clone();
-        let at = wrong.windows(pattern.len()).rposition(|w| w == pattern).expect("the page's entry in the offset index");
-        wrong[at + pattern.len() - size.len()] ^= 0x02;
+        let wrong = with_a_wrong_page_size(&data, &meta);
         let (ranges, (_, same_len), _) = read(&wrong);
         assert_eq!(same_len, len);
         assert_eq!(text(&ranges), len, "the text chunk is announced whole");
+    }
+
+    /// A file whose offset index cannot be read, or gives a page a wrong size, gives the rows of a
+    /// rectangle all the same, from local and remote files.
+    #[test]
+    fn a_damaged_offset_index_does_not_fail_a_bbox_read() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let at = |g: usize| meta.row_group(g).column(1).offset_index_offset().unwrap() as usize;
+        // The bytes of an index of another row group than the one read, too: they are all decoded.
+        let unreadable = [3, 0].map(|g| {
+            let mut data = data.clone();
+            data[at(g)..at(g) + 8].fill(0xff);
+            data
+        });
+        let (group, rows) = PAGE_RECTANGLES[0].clone();
+        assert_eq!(group, 3);
+        let bbox = Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0));
+        let features = |path: &str| {
+            let options = crate::VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+            crate::open_vector(path, &options).unwrap().layers.remove(0).features.iter().map(|f| f.fid as i64).collect::<Vec<_>>()
+        };
+        let batches = |path: &str| {
+            let read = open_geoparquet(path, &GeoParquetReadOptions { bbox, ..Default::default() }).unwrap();
+            read.map(|b| b.unwrap().num_rows()).sum::<usize>()
+        };
+        let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required);
+        let indexed = parquet::arrow::arrow_reader::ArrowReaderMetadata::load(&bytes::Bytes::from(data.clone()), options).unwrap();
+        let wrong = with_a_wrong_page_size(&data, indexed.metadata());
+        for data in unreadable.into_iter().chain([wrong]) {
+            let file = tempfile::Builder::new().suffix(".parquet").tempfile().unwrap();
+            std::fs::write(file.path(), &data).unwrap();
+            let path = file.path().to_str().unwrap();
+            assert_eq!(features(path), rows.clone().collect::<Vec<_>>());
+            assert_eq!(batches(path), rows.clone().count());
+            #[cfg(remote)]
+            {
+                let url = format!("{}/damaged.parquet", crate::http::test_server(data).0);
+                assert_eq!(features(&url), rows.clone().collect::<Vec<_>>());
+                assert_eq!(batches(&url), rows.clone().count());
+            }
+        }
     }
 
     #[test]
