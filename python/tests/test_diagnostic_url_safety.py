@@ -278,6 +278,21 @@ def test_a_user_name_before_a_bucket_is_neither_named_nor_sent(prefix, op):
     assert terrio.network_stats() == before
 
 
+@pytest.mark.parametrize("prefix", ["/vsiaz/", "/vsiaz_streaming/", "az://"])
+def test_a_root_container_blob_is_named_with_its_at_sign(prefix):
+    """Name a blob such as `logo@2x.png` as given in the error of a write.
+
+    Args:
+        prefix: The prefix of an Azure name.
+    """
+    raster = terrio.Raster.from_array(
+        np.zeros((1, 1), dtype="uint8"), transform=(0, 1, 0, 1, 0, -1), crs="EPSG:4326"
+    )
+    with pytest.raises(terrio.UnsupportedError) as caught:
+        terrio.write_raster(raster, f"{prefix}logo@2x.png")
+    assert f"'{prefix}logo@2x.png'" in str(caught.value)
+
+
 @pytest.mark.parametrize(
     "case",
     [
