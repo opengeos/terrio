@@ -1041,7 +1041,7 @@ mod tests {
         };
         let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
         let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
-        crate::par::alone(120, move || {
+        crate::par::alone_on(4, 120, move || {
             let write = |path: &str| -> Result<()> {
                 let before = crate::par::threads();
                 let mut out = StripWriter::create(&header, path, &options)?;
