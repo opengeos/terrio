@@ -570,6 +570,51 @@ impl PyLayer {
         Ok(Self::from(crate::arrow::layer_from_object(data, name, crs)?))
     }
 
+    /// Creates a layer from arrays: the coordinates of every geometry, one after another, and the
+    /// offsets that part them.
+    ///
+    /// Args:
+    ///     coords: The coordinates: shape `(n, 2)`, or `(n, 3)` with heights, parted by `offsets`;
+    ///         or `(n, k, 2)` or `(n, k, 3)` for `n` geometries of `k` vertices each, such as
+    ///         triangles (a LineString, Polygon or MultiPoint each).
+    ///     offsets: Integers from 0 to the number of coordinates: ring `i` of a Polygon holds the
+    ///         coordinates `offsets[i]:offsets[i + 1]`, and is a polygon of its own. A tuple gives
+    ///         one array a level, from the coordinates outwards, as `shapely.from_ragged_array`
+    ///         takes them: rings then polygons for polygons with holes, rings, polygons then
+    ///         geometries for a MultiPolygon, lines then geometries for a MultiLineString. None
+    ///         for a Point.
+    ///     fields: The attributes: one value a geometry by field name, as integers, reals,
+    ///         booleans or text. Masked values and None in text become null.
+    ///     geometry_type: `"Point"`, `"LineString"`, `"Polygon"`, `"MultiPoint"`,
+    ///         `"MultiLineString"` or `"MultiPolygon"`.
+    ///     name: The layer name.
+    ///     crs: The coordinates' CRS: `"EPSG:3857"`, WKT or a PROJ string. None by default.
+    ///
+    /// Returns:
+    ///     Layer: The layer, its features numbered from 0. Rings may be closed or not.
+    ///         Points with both X and Y set to NaN are stored as null geometries.
+    ///
+    /// Raises:
+    ///     InvalidArgumentError: If the offsets do not part the coordinates, a field does not have
+    ///         one value a geometry, or an array has another shape or type.
+    #[staticmethod]
+    #[pyo3(signature = (coords, offsets=None, fields=None, *, geometry_type="Polygon", name="layer", crs=None))]
+    fn from_arrays(
+        coords: &Bound<'_, PyAny>,
+        offsets: Option<&Bound<'_, PyAny>>,
+        fields: Option<&Bound<'_, PyDict>>,
+        geometry_type: &str,
+        name: &str,
+        crs: Option<&str>,
+    ) -> PyResult<Self> {
+        let crs = crs.map(SpatialRef::parse_literal).transpose().py()?;
+        let mut layer = crate::layer_arrays::layer_from_arrays(coords, offsets, fields, geometry_type, name)?;
+        if let Some(crs) = crs {
+            crs.apply_to_layer(&mut layer);
+        }
+        Ok(Self::from(layer))
+    }
+
     /// Reprojects the layer.
     ///
     /// Args:

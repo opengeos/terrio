@@ -170,6 +170,9 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
         raster: A raster to polygonize.
     """
     layer = terrio.Layer.from_geojson(POLYGONS, name="parcels", crs="EPSG:32610")
+    kind_name: str = "POINT"
+    array_layer: terrio.Layer = terrio.Layer.from_arrays([[0.0, 0.0]], geometry_type=kind_name)
+    assert array_layer.geometry_type == "Point"
     simplified: terrio.Layer = terrio.simplify_coverage(layer, 1.0, preserve_boundary=True)
     simplified.to_bytes("coverage.gpkg", preserve_declared_geometry_type=True)
     copied: terrio.VectorDataset = terrio.simplify_coverage([layer], 1.0, active_layer="parcels")

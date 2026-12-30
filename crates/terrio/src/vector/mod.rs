@@ -6,6 +6,7 @@ pub mod curve;
 pub mod error;
 pub mod feature;
 pub mod geometry;
+pub mod ragged;
 pub mod schema;
 
 pub use crate::drivers::vector::geojson::to_feature_collection_string as to_geojson_string;
