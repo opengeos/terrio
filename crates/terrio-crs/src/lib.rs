@@ -106,6 +106,13 @@ pub(crate) mod wkt1;
 mod wkt1_write;
 mod wkt2;
 
+/// Whether a PROJ string is a coordinate operation (a pipeline of several steps, or an inverted
+/// operation), which [`SpatialRef::parse`] refuses.
+#[doc(hidden)]
+pub fn is_proj_operation(definition: &str) -> bool {
+    params::Params::parse(definition).validate_not_operation(definition).is_err()
+}
+
 /// Recognized boolean PROJ parameters with their normalized values, in definition order.
 /// Numeric and other non-boolean parameters are omitted. Invalid quoting and unknown
 /// values on recognized switches are refused, using the same rules as the CRS parser.
@@ -619,8 +626,20 @@ impl SpatialRef {
     /// registry identifies ESRI's 54008, 54009 and 54030 as EPSG codes), or identified from the
     /// WKT when there is no EPSG code: the ESRI code it declares, or that of the ESRI CRS of the
     /// same name whose definition converts coordinates as the WKT does, as GDAL identifies them.
+    /// An operation has neither code, not even one stored beside it: only the PROJ string or the WKT
+    /// that gives it is kept, as the other describes something else.
     #[doc(hidden)]
     pub fn with_esri(mut self) -> Self {
+        if self.is_operation() {
+            self.epsg = None;
+            self.esri = None;
+            if self.proj4.as_deref().is_some_and(is_proj_operation) {
+                self.wkt = None;
+            } else {
+                self.proj4 = None;
+            }
+            return self;
+        }
         // A declared ESRI code wins over an identified EPSG code (ESRI:102100 is EPSG:3857's
         // definition), as GDAL keeps it.
         if let Some(code) = self.wkt.as_deref().and_then(|w| declared_code(w, "ESRI").filter(|c| esri_fits(w, *c))) {
@@ -643,6 +662,12 @@ impl SpatialRef {
             self.esri = identify_esri(w);
         }
         self
+    }
+
+    /// Whether its PROJ string is a coordinate operation, or its WKT extended with one: it is no
+    /// CRS, whatever code is stored beside them.
+    pub(crate) fn is_operation(&self) -> bool {
+        self.proj4.as_deref().is_some_and(is_proj_operation) || self.wkt.as_deref().is_some_and(has_operation_extension)
     }
 
     /// The ESRI code only when its registered conversion, datum and ellipsoid match.
@@ -685,6 +710,7 @@ impl SpatialRef {
     pub fn from_proj4(proj4: &str) -> Result<Self> {
         let p = params::Params::parse(proj4);
         p.validate_quoting()?;
+        p.validate_not_operation(proj4)?;
         p.validate_flags()?;
         if let Some(code) = p.str("init").and_then(|i| i.to_ascii_lowercase().strip_prefix("epsg:").and_then(|c| c.parse().ok())) {
             return Self::from_epsg(code);
@@ -1517,6 +1543,10 @@ impl SpatialRef {
     #[doc(hidden)]
     #[cfg(feature = "wbprojection-fallback")]
     pub fn to_wbp(&self) -> Result<wbp::Crs> {
+        // wbprojection would read one step, or the forward projection, as a CRS.
+        if self.is_operation() {
+            return Err(Error::Crs("a coordinate operation is not a CRS".into()));
+        }
         // wbprojection reads Polar Stereographic (variant C) as variant B, with the false origin
         // at the pole: a CRS on it (by its EPSG code's WKT, else its own) is given to it as the
         // PROJ string terrio reads, or not at all.
@@ -1754,10 +1784,24 @@ pub fn has_proj4_extension(wkt: &str) -> bool {
     proj4_extension(wkt).is_some()
 }
 
+/// Whether the `EXTENSION["PROJ4", ...]` of a WKT 1, or of a compound CRS's horizontal CRS, is a
+/// coordinate operation ([`is_proj_operation`]): such a WKT has no code, declared or not, which
+/// would transform as its nodes do. PROJ 9.9.1 refuses to transform with it.
+#[doc(hidden)]
+pub fn has_operation_extension(wkt: &str) -> bool {
+    let Some(root) = crate::parsed::tree(wkt) else { return false };
+    let horizontal = if root.is(keywords::HORIZONTAL_CRS) { None } else { root.first_in(keywords::HORIZONTAL_CRS) };
+    node_proj4_extension(horizontal.unwrap_or(&root)).is_some_and(|proj4| is_proj_operation(&proj4))
+}
+
 /// The PROJ string of a WKT 1's root `EXTENSION["PROJ4", ...]`.
 pub(crate) fn proj4_extension(wkt: &str) -> Option<String> {
-    let root = crate::parsed::tree(wkt)?;
-    let ext = root.children("EXTENSION").find(|n| n.name().is_some_and(|k| k.eq_ignore_ascii_case("PROJ4")))?;
+    node_proj4_extension(&*crate::parsed::tree(wkt)?)
+}
+
+/// The PROJ string of a WKT 1 node's own `EXTENSION["PROJ4", ...]`.
+fn node_proj4_extension(node: &wkt1::Node) -> Option<String> {
+    let ext = node.children("EXTENSION").find(|n| n.name().is_some_and(|k| k.eq_ignore_ascii_case("PROJ4")))?;
     match ext.args.get(1)? {
         wkt1::Arg::Str(p) if p.trim_start().starts_with('+') => Some(p.trim().to_string()),
         _ => None,
@@ -1858,6 +1902,9 @@ pub fn compound_code(horizontal: u32, vertical: u32, name: Option<&str>) -> Opti
 pub fn identify_epsg(wkt: &str) -> Option<u32> {
     if let Some(compound) = esri_compound_wkt(wkt) {
         return identify_epsg(&compound);
+    }
+    if has_operation_extension(wkt) {
+        return None;
     }
     // A declared code only when the WKT's own content is that CRS, as PROJ 9.8.1 keeps the
     // content of a WKT whose root `ID` or `AUTHORITY` is wrong (a geographic code on a projected

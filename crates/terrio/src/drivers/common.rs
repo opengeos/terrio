@@ -548,6 +548,10 @@ pub(crate) fn read_prj(path: &Path) -> Option<CrsInfo> {
 /// Dataset text must not name a local file to read for a definition.
 pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
     let text = text.trim();
+    // Kept without a code, as its transformations are refused.
+    if terrio_crs::has_operation_extension(text) {
+        return Some(CrsInfo { epsg: None, wkt: Some(text.to_string()), proj4: None });
+    }
     // A WKT whose outermost node carries an EPSG identifier (WKT2 `ID`, WKT1 `AUTHORITY`).
     if let Some(code) = root_epsg(text) {
         // The registry's WKT for the code when the stored text is wbraster's or the registry's;
