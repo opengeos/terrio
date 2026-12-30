@@ -68,6 +68,41 @@ fn an_operation_in_a_wkt_extension_transforms_nothing() {
     }
 }
 
+/// Nor is an ESRI code found for such a WKT, or a code stored beside it used.
+#[test]
+fn an_operation_in_a_wkt_extension_has_no_esri_or_stored_code() {
+    let mollweide = |extension: &str| {
+        format!(
+            "PROJCS[\"World_Mollweide\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],\
+             PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Mollweide\"],PARAMETER[\"False_Easting\",0.0],\
+             PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",0.0],UNIT[\"Meter\",1.0]{extension}]"
+        )
+    };
+    let proj4 = |proj4: &str| format!(",EXTENSION[\"PROJ4\",\"{proj4}\"]");
+    let esri = ",AUTHORITY[\"ESRI\",\"54009\"]";
+    let height = "VERT_CS[\"EGM96 height\",VERT_DATUM[\"EGM96 geoid\",2005],UNIT[\"metre\",1],AXIS[\"Up\",UP]]";
+    let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+    let transform = |crs: &SpatialRef| Transformer::new(&wgs84, crs)?.transform(10.0, 45.0);
+
+    let valid = mollweide(&format!("{}{esri}", proj4("+proj=moll +datum=WGS84")));
+    assert_eq!(SpatialRef::from_wkt(&valid).esri, Some(54009));
+    let inverse = proj4("+proj=moll +datum=WGS84 +inv");
+    for text in [
+        mollweide(&inverse),
+        mollweide(&format!("{inverse}{esri}")),
+        format!("COMPD_CS[\"World_Mollweide + EGM96 height\",{},{height}{esri}]", mollweide(&inverse)),
+    ] {
+        let crs = SpatialRef::from_wkt(&text);
+        assert_eq!((crs.epsg, crs.esri, crs.wkt.as_deref()), (None, None, Some(text.as_str())));
+        let stored = [(None, None), (Some(3857), None), (None, Some(54009))];
+        for (epsg, esri) in stored {
+            let crs = SpatialRef { epsg, esri, ..crs.clone() };
+            let error = transform(&crs).unwrap_err().to_string();
+            assert!(error.contains("is a coordinate operation, not a CRS"), "{error}");
+        }
+    }
+}
+
 /// These are still CRSs: `+step` outside a pipeline and `+inv` with a value change nothing.
 #[test]
 fn definitions_with_stray_step_or_inv_values_are_crs() {

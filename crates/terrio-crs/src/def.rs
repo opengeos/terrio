@@ -620,9 +620,10 @@ impl Def {
     fn build(s: &SpatialRef) -> Result<Self> {
         // A retained engineering definition must not become an Earth CRS just because
         // its root carries a registered identifier. Keep explicit PROJ extensions handled
-        // by the WKT path, before considering the authority registry.
+        // by the WKT path, before considering the authority registry. Nor must a code given with a
+        // WKT whose extension is an operation, which that path refuses.
         if let Some(wkt) = &s.wkt
-            && keywords::is(keywords::root_key(wkt), keywords::ENGINEERING_CRS)
+            && (keywords::is(keywords::root_key(wkt), keywords::ENGINEERING_CRS) || super::has_operation_extension(wkt))
         {
             if let Some(proj) = &s.proj4 {
                 let mut definition = Self::from_proj(proj)?;

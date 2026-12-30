@@ -58,17 +58,56 @@ fn an_operation_in_a_wkt_extension_gives_a_raster_no_code() {
                 let error = to_wgs84(&raster(info).crs()).unwrap_err().to_string();
                 assert!(error.contains("is a coordinate operation, not a CRS"), "{error}");
             }
+            // Nor with a code stored beside it.
+            let crs = raster(CrsInfo { epsg: Some(25832), wkt: Some(wkt), proj4: None }).crs();
+            assert_eq!(crs.epsg, None);
+            assert!(to_wgs84(&crs).is_err());
         }
+    }
+}
+
+/// A `.prj` file beside a raster keeps the WKT, without its root's code.
+#[test]
+fn an_operation_in_a_sidecar_file_gives_a_raster_no_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = dir.path().join("grid.asc");
+    std::fs::write(&grid, "ncols 2\nnrows 2\nxllcorner 578000\nyllcorner 4983000\ncellsize 500\n1 2\n3 4\n").unwrap();
+    // The identifier last, as a WKT 1 has it.
+    let code = "AUTHORITY[\"EPSG\",\"25832\"]";
+    let coded = |proj4: &str| {
+        let [plain, ..] = wkts(proj4);
+        format!("{},{code}]", plain.strip_suffix(']').unwrap())
+    };
+    let open = |wkt: &str| {
+        std::fs::write(grid.with_extension("prj"), wkt).unwrap();
+        terrio::open_raster(grid.to_str().unwrap()).unwrap()
+    };
+    assert_eq!(open(&coded(UTM)).crs().epsg, Some(25832));
+    let [plain, _, compound] = wkts(&format!("{UTM} +inv"));
+    for wkt in [plain, coded(&format!("{UTM} +inv")), compound] {
+        let ds = open(&wkt);
+        assert_eq!((ds.raster.crs.epsg, ds.raster.crs.wkt.as_deref()), (None, Some(wkt.as_str())));
+        let error = to_wgs84(&ds.crs()).unwrap_err().to_string();
+        assert!(error.contains("is a coordinate operation, not a CRS"), "{error}");
     }
 }
 
 #[test]
 fn an_operation_in_a_wkt_extension_gives_a_layer_no_code() {
-    for wkt in wkts(&format!("{UTM} +inv")) {
-        let mut layer = Layer::new("points");
-        layer.set_crs_wkt(Some(wkt));
-        let crs = SpatialRef::from_layer(&layer);
-        assert_eq!(crs.epsg, None);
-        assert!(to_wgs84(&crs).unwrap_err().to_string().contains("is a coordinate operation, not a CRS"));
+    let mollweide = "PROJCS[\"World_Mollweide\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",\
+                     SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],\
+                     PROJECTION[\"Mollweide\"],PARAMETER[\"False_Easting\",0.0],PARAMETER[\"False_Northing\",0.0],\
+                     PARAMETER[\"Central_Meridian\",0.0],UNIT[\"Meter\",1.0],\
+                     EXTENSION[\"PROJ4\",\"+proj=moll +datum=WGS84 +inv\"],AUTHORITY[\"ESRI\",\"54009\"]]";
+    let [plain, coded, compound] = wkts(&format!("{UTM} +inv"));
+    for (wkt, stored) in [(plain, 25832), (coded, 25832), (compound, 5555), (mollweide.to_string(), 54009)] {
+        for epsg in [None, Some(stored)] {
+            let mut layer = Layer::new("points");
+            layer.set_crs_wkt(Some(wkt.clone()));
+            layer.set_crs_epsg(epsg);
+            let crs = SpatialRef::from_layer(&layer);
+            assert_eq!((crs.epsg, crs.esri), (None, None));
+            assert!(to_wgs84(&crs).unwrap_err().to_string().contains("is a coordinate operation, not a CRS"));
+        }
     }
 }

@@ -626,8 +626,15 @@ impl SpatialRef {
     /// registry identifies ESRI's 54008, 54009 and 54030 as EPSG codes), or identified from the
     /// WKT when there is no EPSG code: the ESRI code it declares, or that of the ESRI CRS of the
     /// same name whose definition converts coordinates as the WKT does, as GDAL identifies them.
+    /// A WKT extended with an operation ([`has_operation_extension`]) has neither code, not even one
+    /// stored beside it.
     #[doc(hidden)]
     pub fn with_esri(mut self) -> Self {
+        if self.wkt.as_deref().is_some_and(has_operation_extension) {
+            self.epsg = None;
+            self.esri = None;
+            return self;
+        }
         // A declared ESRI code wins over an identified EPSG code (ESRI:102100 is EPSG:3857's
         // definition), as GDAL keeps it.
         if let Some(code) = self.wkt.as_deref().and_then(|w| declared_code(w, "ESRI").filter(|c| esri_fits(w, *c))) {
@@ -1763,7 +1770,7 @@ pub fn has_proj4_extension(wkt: &str) -> bool {
 }
 
 /// Whether the `EXTENSION["PROJ4", ...]` of a WKT 1, or of a compound CRS's horizontal CRS, is a
-/// coordinate operation ([`is_proj_operation`]): such a WKT has no EPSG code, declared or not, which
+/// coordinate operation ([`is_proj_operation`]): such a WKT has no code, declared or not, which
 /// would transform as its nodes do. PROJ 9.9.1 refuses to transform with it.
 #[doc(hidden)]
 pub fn has_operation_extension(wkt: &str) -> bool {
