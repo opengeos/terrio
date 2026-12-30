@@ -1001,7 +1001,7 @@ impl ParquetStream {
         if let Some(arr) = col["bbox"].as_array() {
             let bounds = match arr.as_slice() {
                 [x0, y0, x1, y1] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
-                [x0, y0, _, x1, y1, _] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
+                [x0, y0, _, x1, y1, _] | [x0, y0, _, _, x1, y1, _, _] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
                 _ => None,
             };
             if let Some((Some(x0), Some(y0), Some(x1), Some(y1))) = bounds
@@ -1851,8 +1851,7 @@ pub fn to_bytes_with(layer: &Layer, options: &ParquetOptions) -> Result<Vec<u8>>
         if enc.native.is_none() {
             let mut names = Vec::new();
             for g in layer.features.iter().filter_map(|f| f.geometry.as_ref()) {
-                let (z, m) = crate::vector::geometry_dims(g);
-                super::profile::add_type_name(&mut names, g.geom_type(), z, m);
+                options.add_listed_type(&mut names, g);
             }
             writer.geo.type_names = names;
         }
@@ -2073,6 +2072,27 @@ fn parquet_schema_with_geometry(
     Ok(parquet::schema::types::SchemaDescriptor::new(Arc::new(new_root)))
 }
 
+impl ParquetOptions {
+    /// The geometry written for `g`: `g`, or its linear form in GeoParquet 2.0, which takes no curves.
+    fn written<'g>(&self, g: &'g Geometry) -> Cow<'g, Geometry> {
+        match self.geoparquet_version {
+            GeoParquetVersion::V1_1 => Cow::Borrowed(g),
+            GeoParquetVersion::V2_0 => g.as_linear(),
+        }
+    }
+
+    /// Adds the type of a geometry of the input to those that the `geo` metadata lists. GeoParquet
+    /// 2.0 lists the types of the statistics, which leave out an empty geometry, written as null.
+    pub(crate) fn add_listed_type(&self, names: &mut Vec<String>, g: &Geometry) {
+        let (z, m) = crate::vector::geometry_dims(g);
+        match self.geoparquet_version {
+            GeoParquetVersion::V1_1 => super::profile::add_type_name(names, g.geom_type(), z, m),
+            GeoParquetVersion::V2_0 if g.bbox().is_none() => {}
+            GeoParquetVersion::V2_0 => super::profile::add_type_name(names, g.geom_type().to_linear(), z, m),
+        }
+    }
+}
+
 /// The geometry types and extent of the features written, for the `geo` metadata.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GeoStats {
@@ -2080,6 +2100,10 @@ pub(crate) struct GeoStats {
     type_names: Vec<String>,
     /// The extent `[min_x, min_y, max_x, max_y]`.
     bbox: Option<[f64; 4]>,
+    /// The ranges of the Z and M values, for GeoParquet 2.0.
+    zm: [Option<[f64; 2]>; 2],
+    /// Some geometry has Z or M values without a range (not finite).
+    unbounded_zm: bool,
 }
 
 impl GeoStats {
@@ -2093,6 +2117,24 @@ impl GeoStats {
         if let Some(b) = o.bbox {
             self.add_bbox(b);
         }
+        for (range, more) in self.zm.iter_mut().zip(o.zm) {
+            if let Some(r) = more {
+                GroupGeoStats::extend_range(range, r);
+            }
+        }
+        self.unbounded_zm |= o.unbounded_zm;
+    }
+
+    /// The `bbox` of the `geo` metadata: GeoParquet 2.0 asks for the range of each dimension (M only
+    /// beside Z), and 1.1 files keep those of X and Y.
+    fn listed_bbox(&self, version: GeoParquetVersion) -> Option<Vec<f64>> {
+        let [min_x, min_y, max_x, max_y] = self.bbox?;
+        let ([Some(z), m], GeoParquetVersion::V2_0) = (self.zm, version) else {
+            return (version == GeoParquetVersion::V1_1 || !self.unbounded_zm).then(|| vec![min_x, min_y, max_x, max_y]);
+        };
+        let ends = |i: usize| [Some(z), m].into_iter().flatten().map(move |r| r[i]);
+        let bounds = [min_x, min_y].into_iter().chain(ends(0)).chain([max_x, max_y]).chain(ends(1));
+        (!self.unbounded_zm).then(|| bounds.collect())
     }
 
     /// Extends the extent to a geometry's bounds.
@@ -2275,7 +2317,7 @@ impl ParquetEncoder {
             geometry_name: self.options.geometry_name.clone(),
             covering_name: self.options.covering_name(),
             crs: self.crs.clone(),
-            geo: GeoStats { type_names: self.stored.as_ref().map(|s| s.type_names.clone()).unwrap_or_default(), bbox: None },
+            geo: GeoStats { type_names: self.stored.as_ref().map(|s| s.type_names.clone()).unwrap_or_default(), ..GeoStats::default() },
             geo_types: self.options.geo_types(),
             version: self.options.geoparquet_version,
             geometry_leaf,
@@ -2321,7 +2363,8 @@ impl ParquetEncoder {
         let mut row_stats = if collect_geo_stats { Vec::with_capacity(chunk.len()) } else { Vec::new() };
         // Each geometry's bounds, ISO WKB, type and Z/M dimensions, computed in parallel.
         let encoded = crate::par::map_range(chunk.len(), |j| {
-            let g = chunk[j].geometry.as_ref();
+            let g = chunk[j].geometry.as_ref().map(|g| self.options.written(g));
+            let g = g.as_deref();
             let bb = g.and_then(|g| g.bbox());
             let t = g.map(|g| {
                 let (z, m) = crate::vector::geometry_dims(g);
@@ -2343,12 +2386,21 @@ impl ParquetEncoder {
             };
             (wkb_bytes, bb, t, row_stat)
         });
+        let v2 = self.options.geoparquet_version == GeoParquetVersion::V2_0;
         for (geometry, bb, t, row_stat) in encoded {
+            if let (true, Some(s), Some((_, z, m))) = (v2, &row_stat, t) {
+                for (range, (has, r)) in geo.zm.iter_mut().zip([(z, s.z), (m, s.m)]) {
+                    geo.unbounded_zm |= has && !r.is_some_and(|r| GroupGeoStats::extend_range(range, r));
+                }
+            }
             if collect_geo_stats {
                 row_stats.push(row_stat);
             }
-            // A native column stores one type, which is the one listed (see below).
-            if let (Some((t, z, m)), None) = (t, self.native) {
+            // A native column stores one type, which is the one listed (see below). GeoParquet 2.0
+            // lists the types of the statistics: not that of an empty geometry, written as null.
+            if let (Some((t, z, m)), None) = (t, self.native)
+                && (bb.is_some() || !v2)
+            {
                 super::profile::add_type_name(&mut geo.type_names, t, z, m);
             }
             if let Some(b) = &bb {
@@ -2551,7 +2603,6 @@ fn geo_metadata(
     geo: &GeoStats,
 ) -> Value {
     let types = &geo.type_names;
-    let bounds = geo.bbox;
     let mut col = json!({"encoding": encoding, "geometry_types": types});
     if let Some(c) = covering {
         col["covering"] = json!({"bbox": {
@@ -2559,7 +2610,7 @@ fn geo_metadata(
             "xmax": [c, "xmax"], "ymax": [c, "ymax"],
         }});
     }
-    if let Some(b) = bounds {
+    if let Some(b) = geo.listed_bbox(version) {
         col["bbox"] = json!(b);
     }
     if let Some(crs) = crs {
@@ -4982,10 +5033,53 @@ mod tests {
                 listed.sort_unstable();
                 assert_eq!(listed, types);
                 assert_eq!(listed, ["Point M", "Point ZM", "Polygon"]);
+                assert_eq!(column["bbox"], json!([7.0, 46.0, 3.0, 1.0, 8.0, 47.0, 3.0, 2.0]));
                 let back = parse(bytes, "t").unwrap();
                 assert_eq!(back.crs_epsg(), epsg);
                 assert!(back.features.iter().map(|f| &f.geometry).eq(&mixed));
             }
+        }
+    }
+
+    /// A GeoParquet 2.0 file holds the linear form of curves, does not list the type of an empty
+    /// geometry, and gives the range of Z beside those of X and Y, in the input's order and sorted.
+    #[test]
+    fn geoparquet_2_lists_the_types_and_ranges_of_its_statistics() {
+        let z = |x: f64, y: f64, z: f64| Coord { x, y, z: Some(z), m: None };
+        let arc = Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)]);
+        let empty = Geometry::polygon(vec![], vec![]);
+        let layer = |geometries: &[Geometry]| {
+            let mut layer = Layer::new("t");
+            layer.set_crs_epsg(Some(4326));
+            for (fid, g) in geometries.iter().enumerate() {
+                layer.push(Feature { fid: fid as u64, geometry: Some(g.clone()), attributes: vec![] });
+            }
+            layer
+        };
+        let column = |geometries: &[Geometry], version: &str, sort: &str| {
+            let mut o = ParquetOptions::default();
+            o.set("GEOPARQUET_VERSION", version).unwrap();
+            o.set("SORT_BY_BBOX", sort).unwrap();
+            let bytes = to_bytes_with(&layer(geometries), &o).unwrap();
+            let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+            (file_geo(&meta)["columns"]["geometry"].clone(), parse(bytes, "t").unwrap())
+        };
+        for sort in ["NO", "YES"] {
+            let mixed = [arc.clone(), Geometry::GeometryCollection(vec![arc.clone()]), empty.clone(), Geometry::Point(Coord::xy(1.0, 0.5))];
+            let (geo, back) = column(&mixed, "2.0", sort);
+            assert_eq!(geo["geometry_types"], json!(["LineString", "GeometryCollection", "Point"]), "{sort}");
+            assert!(back.features.iter().filter_map(|f| f.geometry.as_ref()).all(|g| !g.is_curved()), "{sort}");
+            assert!(back.features.iter().any(|f| f.geometry == Some(arc.to_linear())), "{sort}");
+            let (geo, back) = column(&mixed, "1.1", sort);
+            assert_eq!(geo["geometry_types"], json!(["CircularString", "GeometryCollection", "Polygon", "Point"]), "{sort}");
+            assert!(back.features.iter().any(|f| f.geometry.as_ref() == Some(&arc)), "{sort}");
+            let points = [Geometry::Point(z(1.0, 2.0, 3.0)), Geometry::Point(z(4.0, 5.0, -6.0)), Geometry::Point(Coord::xy(0.0, 9.0))];
+            assert_eq!(column(&points, "2.0", sort).0["bbox"], json!([0.0, 2.0, -6.0, 4.0, 9.0, 3.0]), "{sort}");
+            assert_eq!(column(&points, "1.1", sort).0["bbox"], json!([0.0, 2.0, 4.0, 9.0]), "{sort}");
+            let measured = [Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) })];
+            assert_eq!(column(&measured, "2.0", sort).0["bbox"], json!([1.0, 2.0, 1.0, 2.0]), "{sort}");
+            let unbounded = [Geometry::Point(z(1.0, 2.0, f64::NAN)), Geometry::Point(z(1.0, 2.0, 3.0))];
+            assert!(column(&unbounded, "2.0", sort).0.get("bbox").is_none(), "{sort}");
         }
     }
 

@@ -98,7 +98,7 @@ pub struct ParquetOptions {
     pub geometry_name: String,
     /// Whether the covering bounding-box column and its `geo` metadata are written
     /// (`WRITE_COVERING_BBOX`): `None` (`AUTO`, default) writes it except with
-    /// [`ParquetGeoTypes::Only`], `Some(true)` (`YES`) always writes it, and `Some(false)` (`NO`)
+    /// [`ParquetGeoTypes::Only`] or GeoParquet 2.0, `Some(true)` (`YES`) always writes it, and `Some(false)` (`NO`)
     /// omits it. Without a covering column or native geospatial statistics, a bounding-box read
     /// still returns the same features but cannot skip row groups.
     pub write_covering_bbox: Option<bool>,
