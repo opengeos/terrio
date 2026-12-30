@@ -27,11 +27,11 @@ This package is experimental and its API may change before the first release.
 - Exchange vector layers via GeoArrow C Data Streams and Arrow IPC
   (`tr_to_arrow()`, `tr_from_arrow()`, `nanoarrow::as_nanoarrow_array_stream()`).
 - Reproject (`tr_warp()`, `tr_transform_points()`), clip and mask
-  (`tr_clip()`, with `snap = c("out", "in", "near")`), sample pixel values
-  (`tr_sample()`), generate contours and isobands (`tr_contour()`), rasterize
-  vectors (`tr_rasterize()`), polygonize rasters (`tr_polygonize()`), fill
-  nodata (`tr_fill_nodata()`, `tr_interpolate_na()`), compute zonal statistics
-  (`tr_zonal_stats()`), and derive terrain products (`tr_dem()`).
+  (`tr_clip()`, with `snap = c("out", "in", "near")`, `tr_clip_vector()`),
+  sample pixel values (`tr_sample()`), generate contours and isobands
+  (`tr_contour()`), rasterize vectors (`tr_rasterize()`), polygonize rasters
+  (`tr_polygonize()`), fill nodata (`tr_fill_nodata()`, `tr_interpolate_na()`),
+  compute zonal statistics (`tr_zonal_stats()`), and derive terrain products (`tr_dem()`).
 - Convert to and from `terra`, `sf`, `wk`, and `nanoarrow` (`as_terra()`,
   `as_sf()`, `as_terrio()`, `wk::wk_handle()`).
 

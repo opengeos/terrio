@@ -214,4 +214,24 @@ test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   poly_cli <- tr_vector(cli_poly_fgb)
   expect_identical(nrow(as.data.frame(poly_r)), nrow(as.data.frame(poly_cli)))
   expect_identical(sort(as.data.frame(poly_r)$v), sort(as.data.frame(poly_cli)$v))
+
+  # 9. tr_clip_vector vs terrio vector-clip
+  vc_src_fgb <- tempfile(fileext = ".fgb")
+  cli_vc_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(c(vc_src_fgb, cli_vc_fgb)), add = TRUE)
+  v_src <- tr_vector(
+    c("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", "POLYGON ((20 20, 25 20, 25 25, 20 25, 20 20))"),
+    attrs = data.frame(id = c(1L, 2L)),
+    crs = "EPSG:4326"
+  )
+  tr_write(v_src, vc_src_fgb)
+  expect_identical(
+    system2(cli, c("vector-clip", shQuote(vc_src_fgb), shQuote(cli_vc_fgb), "--bbox", "2,2,8,8")),
+    0L
+  )
+  vc_r <- tr_clip_vector(v_src, ext = c(xmin = 2, ymin = 2, xmax = 8, ymax = 8))
+  vc_cli <- tr_vector(cli_vc_fgb)
+  expect_identical(dim(vc_r), dim(vc_cli))
+  expect_identical(as.data.frame(vc_r)$id, as.data.frame(vc_cli)$id)
+  expect_equal(as.numeric(tr_bounds(vc_r)), as.numeric(tr_bounds(vc_cli)), tolerance = 1e-9)
 })

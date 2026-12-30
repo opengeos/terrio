@@ -48,6 +48,15 @@ NULL
 }
 
 
+`tr_clip_vector_impl` <- function(`src_str`, `ext`, `geometry_text`, `like_str`, `like_vect_active_only`, `crs`, `layer`, `like_layer`, `like_where`, `like_sql`, `src_vect` = NULL, `geometry_vect` = NULL, `like_vect` = NULL, `like_rast` = NULL) {
+  `src_vect` <- .savvy_extract_ptr(`src_vect`, "terrio::TrVect")
+  `geometry_vect` <- .savvy_extract_ptr(`geometry_vect`, "terrio::TrVect")
+  `like_vect` <- .savvy_extract_ptr(`like_vect`, "terrio::TrVect")
+  `like_rast` <- .savvy_extract_ptr(`like_rast`, "terrio::TrRast")
+  .savvy_wrap_TrVect(.Call(savvy_tr_clip_vector_impl__impl, `src_str`, `ext`, `geometry_text`, `like_str`, `like_vect_active_only`, `crs`, `layer`, `like_layer`, `like_where`, `like_sql`, `src_vect`, `geometry_vect`, `like_vect`, `like_rast`))
+}
+
+
 `tr_contour_impl` <- function(`r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   .savvy_wrap_TrVect(.Call(savvy_tr_contour_impl__impl, `r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`))
@@ -182,6 +191,11 @@ NULL
 
 `tr_set_path_specific_option_impl` <- function(`prefix`, `key`, `value`, `clear`) {
   invisible(.Call(savvy_tr_set_path_specific_option_impl__impl, `prefix`, `key`, `value`, `clear`))
+}
+
+
+`tr_take_warnings_impl` <- function() {
+  .Call(savvy_tr_take_warnings_impl__impl)
 }
 
 
