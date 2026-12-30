@@ -319,6 +319,33 @@ The pyogrio adapter prefers standard metadata, then this key, then the registere
 type's serializer. Consumers that save the stream schema may retain the key in their
 output. Ordinary `Layer` and `Layer.to_arrow()` exports do not add it.
 
+### NumPy arrays
+
+`Layer.from_arrays` makes a layer from coordinates and offsets in NumPy arrays, without Arrow, GeoPandas
+or Shapely. Every function that takes vector data takes the layer:
+
+```python
+# Triangles: coordinates of shape (n, 3, 2), and a value for each.
+layer = terrio.Layer.from_arrays(triangles, fields={"k": np.arange(len(triangles))}, crs="EPSG:2056")
+top = terrio.rasterize(layer, attribute="k", te=bounds, ts=(1250, 1250), ot="Int32", nodata=-1)
+
+# Polygons of any size: coordinates of shape (n, 2); ring i is coords[offsets[i]:offsets[i + 1]].
+layer = terrio.Layer.from_arrays(coords, offsets, fields={"name": names, "height": heights})
+
+# With holes: polygon i has the rings polygons[i]:polygons[i + 1], its exterior first.
+layer = terrio.Layer.from_arrays(coords, (rings, polygons))
+
+# What shapely.to_ragged_array returns.
+kind, coords, offsets = shapely.to_ragged_array(geometries)
+layer = terrio.Layer.from_arrays(coords, offsets, geometry_type=kind.name)
+```
+
+The offsets start at 0 and end at the number of coordinates (or rings, or polygons), so `n` parts take
+`n + 1` of them; others are refused. `geometry_type` also takes `"Point"`, `"LineString"`,
+`"MultiPoint"` and `"MultiLineString"`. Rings may be closed or not, and a third column gives heights.
+Fields are arrays of integers, reals, booleans or text; masked values become null. In Rust,
+`terrio::vector::ragged::geometries_from_ragged` makes the geometries.
+
 ### Arrow
 
 Layers convert to and from [Apache Arrow](https://arrow.apache.org) through the
