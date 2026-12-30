@@ -560,6 +560,39 @@ fn sheets_shifted_by_a_grid_are_read_where_the_output_takes_them() {
     }
 }
 
+#[test]
+fn sparse_grid_shifted_warp_reads_narrow_windows() {
+    let grid = "terrio_test_mosaic_sparse_read.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let crs = SpatialRef::from_proj4(&src_proj).unwrap();
+    let size = 256;
+    let step = 0.012 / size as f64;
+    let sources = [(0.388, 0.448), (0.8, 0.8)].map(|(x, y)| {
+        let mut s = sheet(DataType::U16, (size, size), [x, step, 0.0, y, 0.0, -step], &crs, |r, c| (1 + r + c) as f64);
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+        s
+    });
+    let options = WarpOptions {
+        dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+        extent: Some((0.0, 0.0, 1.0, 1.0)),
+        size: Some((128, 128)),
+        resampling: Resampling::Nearest,
+        error_threshold: 0.0,
+        ..Default::default()
+    };
+    let expected = whole_output(|| warp(&[&sources[0], &sources[1]], &options)).unwrap();
+    let [mut west, mut east] = sources.each_ref().map(watched);
+    let actual = warp_sources(&mut [&mut west, &mut east], &options).unwrap();
+    let actual = bits(&actual);
+    assert_eq!(actual, bits(&expected));
+    assert_eq!(actual.into_iter().filter(|&v| v != 0).count(), 4);
+    for reader in [west, east] {
+        let read: usize = reader.read.iter().map(|w| w.width * w.height).sum();
+        assert!(read > 0 && read < size * size / 2, "read {read} pixels in {:?}", reader.read);
+    }
+}
+
 /// Around a pole, the footprints have vertices on the meridians of their sides' middles, which a
 /// grid can shift alone.
 #[test]

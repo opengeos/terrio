@@ -2373,11 +2373,9 @@ impl<'a> Plan<'a> {
                 }
             }
         }
-        // The lattice's window can miss pixels where the datum operation changes: a source that is
-        // still to be read takes its window from the points that the warp samples, unless the
-        // lattice's is the whole source already.
-        let whole = reach.flatten().is_some_and(|r| r.source == (0, 0, ctx.src_w, ctx.src_h));
-        if read && t.position_dependent() && ctx.takes_whole_source() && !whole {
+        // For a position-dependent datum operation, the lattice can miss samples or span the whole
+        // source even when the warp samples only a small window. Read from the exact window.
+        if read && t.position_dependent() && ctx.takes_whole_source() {
             ctx.share_exact_window(&mut chunks);
         }
         chunks.sort_by_key(|c| (c.dy, c.dx));
