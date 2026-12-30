@@ -73,6 +73,19 @@ pub(crate) fn names_a_container(path: &str) -> bool {
     if path[end..].starts_with('/') { !name.contains(NOT_IN_STORE_NAMES) } else { password_end(name).is_none() }
 }
 
+/// Whether the name that starts at `authority` in `text` is a blob of Azure's root container that
+/// holds an `@` (`/vsiaz/logo@2x.png`), as [`names_a_container`] reads it: its first component,
+/// which ends at `end`, is also its last and holds no `user:password@`. The name can stand in a
+/// message, so a `/` after a character that ends a name there does not continue it.
+fn names_a_root_blob(text: &str, authority: usize, end: usize) -> bool {
+    let (before, component) = (&text[..authority], &text[authority..end]);
+    let azure = before.ends_with("/vsiaz/")
+        || before.ends_with("/vsiaz_streaming/")
+        || before.strip_suffix("az://").is_some_and(|b| !b.ends_with(|c: char| c.is_ascii_alphanumeric() || "+-.".contains(c)));
+    let Some(after) = userinfo_end(component).filter(|_| azure && password_end(component).is_none()) else { return false };
+    !text[end..].starts_with('/') || component[after..].contains(|c: char| c.is_whitespace() || "\"'`}".contains(c))
+}
+
 /// The offset after the `user:password@` that starts `component`, if one does.
 fn password_end(component: &str) -> Option<usize> {
     let end = userinfo_end(component)?;
@@ -90,7 +103,8 @@ fn userinfo_end(component: &str) -> Option<usize> {
 /// schemeless locations such as `/vsiaz/…?sig=`. Raw whitespace in malformed userinfo is retained
 /// through the `@` for conservative redaction, avoiding password fragments. An unencoded
 /// `/`, `?` or `#` ends the authority; percent-encode those characters in passwords. An `@`
-/// in a path is not userinfo.
+/// in a path is not userinfo, nor is one in a blob of Azure's root container
+/// (`/vsiaz/logo@2x.png`), unless it is written as `user:password@`.
 pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
     // The routing marker of Azure bearer-token URLs is removed wherever a URL appears in the text.
     #[cfg(remote)]
@@ -111,7 +125,9 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
         // Raw spaces can occur in malformed userinfo in an error; stopping there would
         // retain password fragments. Prefer conservative redaction until a URL delimiter.
         let end = url[authority..].find(['/', '?', '#']).map_or(url.len(), |end| authority + end);
-        if let Some(after) = userinfo_end(&url[authority..end]) {
+        if let Some(after) = userinfo_end(&url[authority..end])
+            && !names_a_root_blob(url, authority, end)
+        {
             redacted.push_str(&url[copied..authority]);
             copied = authority + after;
         }
@@ -1055,6 +1071,46 @@ mod tests {
         assert_eq!(super::redact_url(r"\\?\C:\data\a.tif?sig=PRIVATE"), r"\\?\C:\data\a.tif?<redacted>");
         // A `?` inside a URL fragment never shortens the URL rule's redaction.
         assert_eq!(super::redact_url("https://h/a#frag?sig=PRIVATE"), "https://h/a#<redacted>");
+    }
+
+    #[test]
+    fn a_root_container_blob_is_named_with_its_at_sign() {
+        for prefix in ["/vsiaz/", "/vsiaz_streaming/", "az://"] {
+            for name in [
+                format!("{prefix}logo@2x.png"),
+                format!("{prefix}logo%402x.png"),
+                format!("cannot write to '{prefix}logo@2x.png': only local outputs are supported"),
+                format!("'{prefix}a@2x.png' and '{prefix}b@2x.png' are the same"),
+                format!("{prefix}logo@2x.png: HTTP: http://h/account/logo@2x.png: status 404"),
+                format!("'{prefix}logo@2x.png': HTTP: http://h/account/logo@2x.png: status 404"),
+                format!("NETCDF:\"{prefix}a@2x.nc\":/group/v"),
+                format!("/vsizip/{{{prefix}a@2x.zip}}/a.tif"),
+            ] {
+                assert_eq!(super::redact_url(&name), name);
+            }
+            for (name, shown) in [
+                ("logo@2x.png?sig=FAKE", "logo@2x.png?<redacted>"),
+                ("user:FAKE@c", "c"),
+                ("user%3AFAKE%40c", "c"),
+                ("user:FA@KE@c", "c"),
+                ("user:FA KE@c", "c"),
+                ("user:FA'KE@c/a.tif", "c/a.tif"),
+                ("FAKE@c/a.tif", "c/a.tif"),
+                ("FAKE%40c/a@b.tif", "c/a@b.tif"),
+            ] {
+                assert_eq!(super::redact_url(&format!("{prefix}{name}")), format!("{prefix}{shown}"));
+            }
+        }
+        // Only Azure has a root container, and `baz` is another scheme.
+        for (name, shown) in [
+            ("/vsis3/FAKE@b", "/vsis3/b"),
+            ("gs://FAKE@b", "gs://b"),
+            ("/vsiadls/FAKE@c", "/vsiadls/c"),
+            ("https://FAKE@h", "https://h"),
+            ("baz://FAKE@h", "baz://h"),
+        ] {
+            assert_eq!(super::redact_url(name), shown);
+        }
     }
 
     #[test]
