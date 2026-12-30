@@ -37,6 +37,8 @@ impl Kind {
 pub(super) struct Plan {
     pub kinds: Vec<Kind>,
     pub parents: Vec<Option<usize>>,
+    /// For a `newClass` that sits under abstract classes that have no table, below one that has: the class with that table. Its `T_Id` refers to it.
+    pub links: Vec<Option<usize>>,
     /// For a class that extends one of another topic or model: that base as `Model.Topic.Class`, and its table.
     pub foreign: Vec<Option<(String, String)>>,
 }
@@ -46,6 +48,8 @@ pub(super) struct Plan {
 pub(super) struct Group {
     pub abstracts: Vec<usize>,
     pub merged: Vec<usize>,
+    /// The classes held in tables that refer to this one (see `Plan::links`).
+    pub linked: Vec<usize>,
 }
 
 impl Plan {
@@ -96,31 +100,40 @@ impl Plan {
                 return Err(unsupported(format_args!("an attribute that extends another ({}.{name})", class.name)));
             }
         }
+        // The class above `i` (or `i` itself) that has the table of the abstract classes: the highest one that a role points to.
+        let table_of_chain =
+            |i: usize| std::iter::successors(Some(i), |&c| parents[c]).filter(|&c| classes[c].is_abstract && referenced[c]).last();
         let mut kinds = Vec::new();
+        let mut links = Vec::new();
         for (i, class) in classes.iter().enumerate() {
             let concrete_above = std::iter::successors(parents[i], |&p| parents[p]).any(|p| !classes[p].is_abstract);
+            let mut link = None;
             kinds.push(match parents[i] {
                 // `ili2gpkg` writes a table without the columns of the classes above it when a concrete one is
                 // under an abstract one that extends a concrete one; this does not copy that.
                 _ if class.is_abstract && concrete_above => {
                     return Err(unsupported(format_args!("an abstract class that extends a concrete one ({})", class.name)));
                 }
-                // Not compared with `ili2gpkg`: a class that gets a table under an abstract class that has one.
-                Some(p) if class.is_abstract && classes[p].is_abstract && referenced[p] => {
-                    return Err(unsupported(format_args!(
-                        "an abstract class under an abstract class that an association points to ({})",
-                        class.name
-                    )));
-                }
+                // An abstract class under the one that has the table has none.
+                Some(p) if class.is_abstract && table_of_chain(p).is_some() => Kind::Sub,
                 _ if class.is_abstract && referenced[i] => Kind::New,
                 _ if class.is_abstract => Kind::Sub,
                 None if foreign[i].is_some() => Kind::Super,
                 None => Kind::New,
-                Some(p) if classes[p].is_abstract && !referenced[p] => Kind::New,
+                Some(p) if classes[p].is_abstract => match table_of_chain(p) {
+                    None => Kind::New,
+                    Some(t) if t == p => Kind::Super,
+                    // Under abstract classes with no table, below one that has: a table of its own that refers to that one.
+                    Some(t) => {
+                        link = Some(t);
+                        Kind::New
+                    }
+                },
                 Some(_) => Kind::Super,
             });
+            links.push(link);
         }
-        let plan = Plan { kinds, parents, foreign };
+        let plan = Plan { kinds, parents, links, foreign };
         // `ili2c` refuses an abstract class that nothing concrete extends, in a topic that is not abstract.
         for (i, class) in classes.iter().enumerate().filter(|(_, c)| c.is_abstract && !topic.is_abstract) {
             if !(0..classes.len()).any(|j| !classes[j].is_abstract && plan.descends(j, i)) {
@@ -135,7 +148,8 @@ impl Plan {
         let abstracts =
             std::iter::successors(self.parents[root], |&p| self.parents[p]).take_while(|&p| self.kinds[p] == Kind::Sub).collect();
         let merged = (0..self.kinds.len()).filter(|&j| self.kinds[j] == Kind::Super && self.root_of(j) == root).collect();
-        Group { abstracts, merged }
+        let linked = (0..self.kinds.len()).filter(|&j| self.links[self.root_of(j)] == Some(root)).collect();
+        Group { abstracts, merged, linked }
     }
 
     /// The table that holds the objects of `class`, given the names of the tables of the classes of the topic.
