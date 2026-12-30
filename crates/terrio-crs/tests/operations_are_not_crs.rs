@@ -103,6 +103,20 @@ fn an_operation_in_a_wkt_extension_has_no_esri_or_stored_code() {
     }
 }
 
+/// Nor does wbprojection read one, from a PROJ string or a WKT, with a code or without.
+#[cfg(feature = "wbprojection-fallback")]
+#[test]
+fn an_operation_has_no_wbprojection_equivalent() {
+    let crs = |proj4: &str, epsg| SpatialRef { proj4: Some(proj4.into()), epsg, ..Default::default() };
+    assert!(crs(UTM, None).to_wbp().is_ok());
+    for operation in [format!("{UTM} +inv"), format!("+proj=pipeline +step {UTM} +step +proj=noop")] {
+        for epsg in [None, Some(25832)] {
+            assert!(crs(&operation, epsg).to_wbp().is_err());
+            assert!(Transformer::new(&crs(&operation, epsg), &SpatialRef::from_epsg(4326).unwrap()).is_err());
+        }
+    }
+}
+
 /// These are still CRSs: `+step` outside a pipeline and `+inv` with a value change nothing.
 #[test]
 fn definitions_with_stray_step_or_inv_values_are_crs() {

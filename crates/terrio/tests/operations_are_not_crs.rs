@@ -111,3 +111,35 @@ fn an_operation_in_a_wkt_extension_gives_a_layer_no_code() {
         }
     }
 }
+
+/// No raster driver writes a step of a pipeline, or the forward projection, as the CRS.
+#[test]
+fn an_operation_is_not_written_as_a_crs() {
+    let dir = tempfile::tempdir().unwrap();
+    let inverse = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs +inv".to_string();
+    let pipeline = format!("+proj=pipeline +step {UTM} +step +proj=noop");
+    let stored = |epsg, wkt| CrsInfo { epsg, wkt, proj4: Some(inverse.clone()) };
+    let utm = CrsInfo::from_epsg(32632).wkt;
+    let stored = [stored(Some(32632), None), stored(None, utm.clone()), stored(Some(32632), utm)];
+    let extended = wkts(&format!("{UTM} +inv")).map(CrsInfo::from_wkt);
+    let infos = [CrsInfo::from_proj4(&inverse), CrsInfo::from_proj4(&pipeline)].into_iter().chain(stored).chain(extended);
+    for (i, info) in infos.enumerate() {
+        let crs = raster(info.clone()).crs();
+        assert_eq!((crs.epsg, crs.esri), (None, None));
+        assert!(to_wgs84(&crs).unwrap_err().to_string().contains("is a coordinate operation, not a CRS"));
+        for extension in ["asc", "tif", "nc", "bil", "zarr", "gpkg", "png", "ers", "sdat"] {
+            let path = dir.path().join(format!("{i}.{extension}"));
+            let path = path.to_str().unwrap();
+            let written = terrio::write_raster_dataset(&raster(info.clone()), path, &Default::default());
+            // A GeoTIFF needs a WKT.
+            if extension == "tif" && crs.wkt.is_none() {
+                assert!(written.is_err());
+                continue;
+            }
+            written.unwrap();
+            let crs = terrio::open_raster(path).unwrap().crs();
+            assert_eq!((crs.epsg, crs.esri), (None, None), "{path}");
+            assert!(to_wgs84(&crs).is_err(), "{path}: {crs:?}");
+        }
+    }
+}

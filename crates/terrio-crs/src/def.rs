@@ -620,10 +620,9 @@ impl Def {
     fn build(s: &SpatialRef) -> Result<Self> {
         // A retained engineering definition must not become an Earth CRS just because
         // its root carries a registered identifier. Keep explicit PROJ extensions handled
-        // by the WKT path, before considering the authority registry. Nor must a code given with a
-        // WKT whose extension is an operation, which that path refuses.
+        // by the WKT path, before considering the authority registry.
         if let Some(wkt) = &s.wkt
-            && (keywords::is(keywords::root_key(wkt), keywords::ENGINEERING_CRS) || super::has_operation_extension(wkt))
+            && keywords::is(keywords::root_key(wkt), keywords::ENGINEERING_CRS)
         {
             if let Some(proj) = &s.proj4 {
                 let mut definition = Self::from_proj(proj)?;
@@ -631,6 +630,14 @@ impl Def {
                 return Ok(definition);
             }
             return Self::from_wkt(wkt);
+        }
+        // Nor must a code given with an operation, which these paths refuse.
+        if s.is_operation() {
+            return match (&s.proj4, &s.wkt) {
+                (Some(proj), _) if super::is_proj_operation(proj) => Self::from_proj(proj),
+                (_, Some(wkt)) => Self::from_wkt(wkt),
+                _ => Err(Error::Crs("the CRS is unknown".into())),
+            };
         }
         // A compound CRS identified by its code, but not one whose WKT gives its horizontal CRS a
         // shift of its own, a WKT 1 `TOWGS84` or a WKT 2 `BOUNDCRS` (a zero one too), which PROJ

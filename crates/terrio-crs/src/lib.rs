@@ -626,13 +626,16 @@ impl SpatialRef {
     /// registry identifies ESRI's 54008, 54009 and 54030 as EPSG codes), or identified from the
     /// WKT when there is no EPSG code: the ESRI code it declares, or that of the ESRI CRS of the
     /// same name whose definition converts coordinates as the WKT does, as GDAL identifies them.
-    /// A WKT extended with an operation ([`has_operation_extension`]) has neither code, not even one
-    /// stored beside it.
+    /// An operation has neither code, not even one stored beside its PROJ string or WKT, and a PROJ
+    /// string that is one no WKT, which describes something else.
     #[doc(hidden)]
     pub fn with_esri(mut self) -> Self {
-        if self.wkt.as_deref().is_some_and(has_operation_extension) {
+        if self.is_operation() {
             self.epsg = None;
             self.esri = None;
+            if self.proj4.as_deref().is_some_and(is_proj_operation) {
+                self.wkt = None;
+            }
             return self;
         }
         // A declared ESRI code wins over an identified EPSG code (ESRI:102100 is EPSG:3857's
@@ -657,6 +660,12 @@ impl SpatialRef {
             self.esri = identify_esri(w);
         }
         self
+    }
+
+    /// Whether its PROJ string is a coordinate operation, or its WKT extended with one: it is no
+    /// CRS, whatever code is stored beside them.
+    pub(crate) fn is_operation(&self) -> bool {
+        self.proj4.as_deref().is_some_and(is_proj_operation) || self.wkt.as_deref().is_some_and(has_operation_extension)
     }
 
     /// The ESRI code only when its registered conversion, datum and ellipsoid match.
@@ -1532,6 +1541,10 @@ impl SpatialRef {
     #[doc(hidden)]
     #[cfg(feature = "wbprojection-fallback")]
     pub fn to_wbp(&self) -> Result<wbp::Crs> {
+        // wbprojection would read one step, or the forward projection, as a CRS.
+        if self.is_operation() {
+            return Err(Error::Crs("a coordinate operation is not a CRS".into()));
+        }
         // wbprojection reads Polar Stereographic (variant C) as variant B, with the false origin
         // at the pole: a CRS on it (by its EPSG code's WKT, else its own) is given to it as the
         // PROJ string terrio reads, or not at all.
