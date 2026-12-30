@@ -454,9 +454,17 @@ fn narrow_grid_shifts_away_from_every_lattice_node() {
     same_as_over_the_whole_output(&sources, &o, "grid narrower than the lattice");
 
     // A crop still reads only the part needed from a lazy source using the grid.
-    let mut larger = sheet(DataType::F64, (200, 200), [0.2, 0.003, 0.0, 0.7, 0.0, -0.003], &shifted, |y, x| (x + 200 * y) as f64);
+    let mut larger =
+        sheet(DataType::F64, (200, 200), [0.2, 0.003, 0.0, 0.7, 0.0, -0.003], &shifted, |y, x| ((x + 200 * y) % 250 + 1) as f64);
     larger.raster.crs = sources[0].raster.crs.clone();
-    let crop = WarpOptions { extent: Some((0.438, 0.438, 0.450, 0.450)), size: Some((16, 16)), ..o };
+    let crop = WarpOptions {
+        extent: Some((0.438, 0.438, 0.450, 0.450)),
+        size: Some((16, 16)),
+        output_type: Some(DataType::U8),
+        dst_nodata: Nodata::Values(vec![0.0]),
+        memory_limit: 256.0,
+        ..o
+    };
     let expected = whole_output(|| warp(&[&larger, &sources[1]], &crop)).unwrap();
     let mut readers = [watched(&larger), watched(&sources[1])];
     let actual = warp_sources(&mut readers.iter_mut().map(|r| r as &mut dyn WarpSource).collect::<Vec<_>>(), &crop).unwrap();

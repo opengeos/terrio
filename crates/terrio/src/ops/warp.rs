@@ -2599,8 +2599,11 @@ fn warp_data_masked(
         }
         // A lazy source with a position-dependent datum operation still needs only the source
         // windows found from the actual samples in each output chunk.
-        let source_bytes = (o.grid_invariant && matches!(sources, Pixels::Readers(..)) && t.requires_pointwise_source_bounds())
-            .then_some(p.out_type.size_bytes() * p.bands);
+        let source_bytes =
+            (o.grid_invariant && matches!(sources, Pixels::Readers(..)) && t.requires_pointwise_source_bounds()).then(|| {
+                let raster = &p.srcs[k].ds.raster;
+                raster.data_type.size_bytes() * raster.bands
+            });
         let (ctx, chunks, storage) = p.context(k, t, o, source_bytes, &mut lattices);
         t.check_policy()?;
         if o.resampling == Resampling::Sum && !chunks.is_empty() && matches!(sources, Pixels::Readers(..)) {

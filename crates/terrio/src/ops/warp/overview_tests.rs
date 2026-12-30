@@ -1320,6 +1320,13 @@ fn warp_lazy_cutline_with_mask_and_multi_chunk_matches_warp() {
         assert_eq!(actual.raster.rows, expected.raster.rows, "all_touched={all_touched}");
         assert_eq!(actual.geo_transform(), expected.geo_transform(), "all_touched={all_touched}");
         assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "all_touched={all_touched}");
+        let output_to_pixel = invert_gt(&actual.geo_transform()).unwrap();
+        let alpha_at = |x| {
+            let (column, row) = apply_gt(&output_to_pixel, x, 25.5);
+            actual.raster.get(1, row.floor() as isize, column.floor() as isize)
+        };
+        assert_eq!(alpha_at(28.5), 0.0, "masked pixel inside cutline");
+        assert_eq!(alpha_at(33.5), 255.0, "valid pixel inside cutline");
     }
 }
 
