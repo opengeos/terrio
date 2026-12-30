@@ -129,7 +129,7 @@ fn declares_only_the_extensions_it_uses() {
         assert_eq!((v["stac_extensions"].as_array().unwrap().len(), prefixes(&v)), (1, vec![prefix.to_string()]), "{flag}");
     }
     let v = item(d, &["scaled.tif", WHEN[0], WHEN[1], "-p", "proj:code=EPSG:1"]);
-    assert_eq!((&v["stac_extensions"], &v["properties"]["proj:code"]), (&json!([]), &json!("EPSG:1")));
+    assert_eq!((v["stac_extensions"].as_array().unwrap().len(), &v["properties"]["proj:code"]), (1, &json!("EPSG:1")));
     let v = item(d, &["scaled.tif", WHEN[0], WHEN[1]]);
     assert_eq!((&v["stac_extensions"], prefixes(&v)), (&json!([]), vec![]));
     let band = &v["assets"]["data"]["bands"][0];
@@ -184,6 +184,10 @@ fn collections_and_properties() {
     assert_eq!((&v["id"], &v["collection"]), (&json!("x"), &json!("c1")));
     assert_eq!(v["links"], json!([{ "rel": "collection", "href": "../c.json", "type": "application/json" }]));
     assert_eq!((&v["properties"]["gsd"], &v["properties"]["platform"]), (&json!(10), &json!("s2a")));
+    // A property of an extension declares it, whether or not its other fields are asked for.
+    let v = item(d, &["a.tif", WHEN[0], WHEN[1], "-p", "eo:cloud_cover=12"]);
+    assert_eq!(v["properties"]["eo:cloud_cover"], 12);
+    assert_eq!(v["stac_extensions"], json!(["https://stac-extensions.github.io/eo/v2.0.0/schema.json"]));
 }
 
 #[test]
@@ -229,6 +233,15 @@ fn densified_footprints_keep_their_corners() {
     let (plain, dense) = (ring("0"), ring("4"));
     assert_eq!((plain.len(), dense.len()), (5, 21));
     assert_eq!(dense.iter().step_by(5).copied().collect::<Vec<_>>(), plain);
+}
+
+#[test]
+fn rounded_footprints_stay_counterclockwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write(d, "a.tif", Some(4326), (1, 1), [5.99, 0.55, -1.16, 4.12, 0.47, -1.94], |_| {});
+    let v = item(d, &["a.tif", WHEN[0], WHEN[1], "--geom-precision", "0"]);
+    exterior_is_closed_and_counterclockwise(&v["geometry"]["coordinates"]);
 }
 
 #[test]
@@ -289,6 +302,17 @@ fn written_items_link_and_open_their_raster() {
     assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("--overwrite"));
     ok(d, &[&args[..], &["--overwrite"]].concat());
     fails(d, &["data/a.tif", WHEN[0], WHEN[1], "-o", "data/a.tif", "--overwrite"], "overwrite the input");
+    // Nor under the name of a part of it.
+    let before = std::fs::read(d.join("data/a.tif")).unwrap();
+    let part = "/vsisubfile/0,data/a.tif";
+    fails(d, &[part, WHEN[0], WHEN[1], "-o", "data/a.tif", "--overwrite"], "overwrite the input");
+    assert_eq!(std::fs::read(d.join("data/a.tif")).unwrap(), before);
+    #[cfg(unix)]
+    {
+        let v: Value =
+            serde_json::from_str(&ok(d, &["stac", "raster", "data/a.tif", WHEN[0], WHEN[1], "-o", "/dev/stdout", "--overwrite"])).unwrap();
+        assert_eq!(v["type"], "Feature");
+    }
 }
 
 #[test]
@@ -308,6 +332,25 @@ fn cogs_have_their_media_type() {
     let small = terrio::LazyRaster::open(d.join("small.tif").to_str().unwrap()).unwrap().read().unwrap();
     terrio::write_raster_dataset(&small, d.join("small-cog.tif").to_str().unwrap(), &options).unwrap();
     assert_eq!(media("small-cog.tif"), "image/tiff; application=geotiff; profile=cloud-optimized");
+    // One tile as large as the image is a tile, not a strip.
+    std::fs::write(d.join("tile.tif"), one_tile_tiff()).unwrap();
+    assert_eq!(media("tile.tif"), "image/tiff; application=geotiff; profile=cloud-optimized");
+}
+
+/// A 16 x 16 Byte TIFF of one tile, after its IFD as in a COG.
+fn one_tile_tiff() -> Vec<u8> {
+    const LONG: u16 = 4;
+    let data = 8 + 2 + 10 * 12 + 4;
+    let tags: [(u16, u32); 10] =
+        [(256, 16), (257, 16), (258, 8), (259, 1), (262, 1), (277, 1), (322, 16), (323, 16), (324, data), (325, 256)];
+    let mut out = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+    for (tag, value) in tags {
+        out.extend([tag.to_le_bytes(), LONG.to_le_bytes()].concat());
+        out.extend([1u32.to_le_bytes(), value.to_le_bytes()].concat());
+    }
+    out.extend([0; 4]);
+    out.extend([7; 256]);
+    out
 }
 
 /// Ten points from (500000, 4000000, 100), a meter and `step` seconds apart from GPS time `start`.
@@ -416,7 +459,34 @@ fn describes_point_clouds() {
     let share: f64 = classes.iter().map(|c| c["percentage"].as_f64().unwrap()).sum();
     assert!(total > 0 && (share - 100.0).abs() < 1e-9, "{classes:?}");
     assert_eq!(classified["stac_extensions"], json!(["https://stac-extensions.github.io/classification/v2.0.0/schema.json"]));
+    let exact = points_item(d, &["a.laz", WHEN[0], WHEN[1], "--with-classification", "--stats", "exact"]);
+    assert_eq!(exact, classified);
     refused(d, "pointcloud", &["a.laz", "--with-eo"], "unexpected argument");
+}
+
+#[test]
+fn point_dimensions_are_those_of_the_format_in_its_units() {
+    use terrio::pointcloud::{Dimension, Values, from_dimensions, write_points};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let xyz = || ["x", "y", "z"].map(|n| Dimension::new(n, Values::F64(vec![1.0, 2.0]))).to_vec();
+    let statistics = |name: &str| {
+        let v = points_item(d, &[name, WHEN[0], WHEN[1], "--with-pointcloud"]);
+        v["properties"]["pc:statistics"].as_array().unwrap().clone()
+    };
+    // The overlap flag is of LAS files.
+    write_points(&from_dimensions(xyz(), utm17()), d.join("a.ply").to_str().unwrap(), &Default::default()).unwrap();
+    assert!(statistics("a.ply").iter().all(|s| s["name"] != "Overlap"));
+    // LAS 1.4 stores angles in steps of 0.006 degrees.
+    let mut dims = xyz();
+    dims.push(Dimension::new("scan_angle", Values::I16(vec![1000, 2000])));
+    write_points(&from_dimensions(dims, utm17()), d.join("a.las").to_str().unwrap(), &Default::default()).unwrap();
+    let all = statistics("a.las");
+    assert!(all.iter().any(|s| s["name"] == "Overlap"));
+    let angle = all.iter().find(|s| s["name"] == "ScanAngleRank").unwrap();
+    for (key, degrees) in [("minimum", 6.0), ("maximum", 12.0), ("average", 9.0), ("variance", 18.0), ("stddev", 18f64.sqrt())] {
+        assert!((angle[key].as_f64().unwrap() - degrees).abs() < 1e-9, "{key}: {angle}");
+    }
 }
 
 #[test]

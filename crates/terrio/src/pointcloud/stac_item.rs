@@ -128,6 +128,8 @@ fn statistics_of(statistics: &PointStatistics, schemas: &[Value], points: u64) -
         };
         let found = statistics.dimensions.iter().find(|d| same(&d.name)).cloned();
         let unset = || DimensionStatistics { name: name.into(), min: 0.0, max: 0.0, mean: 0.0, count: points, variance: 0.0 };
+        // Point formats 6 to 10 store the angle in steps of 0.006 degrees.
+        let found = found.map(|d| if d.name == "scan_angle" { scaled(d, 0.006) } else { d });
         let Some(d) = found.or_else(|| (name == "Overlap" && points > 0).then(unset)) else { continue };
         let mut entry = Map::new();
         entry.insert("name".into(), json!(name));
@@ -143,6 +145,11 @@ fn statistics_of(statistics: &PointStatistics, schemas: &[Value], points: u64) -
         out.push(Value::Object(entry));
     }
     out
+}
+
+/// The statistics of the values multiplied by a positive `factor`.
+fn scaled(d: DimensionStatistics, factor: f64) -> DimensionStatistics {
+    DimensionStatistics { min: d.min * factor, max: d.max * factor, mean: d.mean * factor, variance: d.variance * factor * factor, ..d }
 }
 
 /// The times of the first and last points, in milliseconds since the Unix epoch, when they are

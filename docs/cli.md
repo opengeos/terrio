@@ -579,7 +579,8 @@ does not say which was used. A raster of at most 1024 x 1024 pixels is always re
 
 A footprint that crosses the antimeridian is a MultiPolygon cut there, and one around a pole reaches
 it. A raster without a CRS or geotransform (one with only ground control points included) gets a null
-geometry and a warning, where `rio stac` gives the whole world: give the CRS with `--a-srs`. Histograms are not written.
+geometry and a warning, where `rio stac` gives the whole world. `--a-srs` gives a missing CRS; a missing
+geotransform must first be set in the file. Histograms are not written.
 
 ## validate-cog
 

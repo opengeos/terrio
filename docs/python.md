@@ -1248,7 +1248,7 @@ each value in its SQLite storage class. Going past a limit raises `ResourceLimit
 
 ```python
 item = terrio.create_stac_raster("scene.tif", datetime="2024-06-01T10:30:00Z")  # a dict
-terrio.create_stac_raster("scene.tif", "items/scene.json", with_proj=True, with_eo=True)  # also written
+terrio.create_stac_raster("scene.tif", "items/scene.json", datetime="2024-06-01T10:30:00Z", with_proj=True)  # also written
 terrio.create_stac_pointcloud("tile.copc.laz", "items/tile.json", with_pointcloud=True)
 ```
 

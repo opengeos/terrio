@@ -62,7 +62,7 @@ fn schema_type(kind: ValueType) -> (&'static str, usize) {
 /// original names. Extra dimensions with a non-unit scale or non-zero offset are advertised as
 /// 8-byte `floating` (`Double`), matching PDAL 2.10.2 (`LasReader::addDimensions`).
 pub(super) fn schemas(reader: &PointCloudReader) -> Vec<Value> {
-    let las = reader.format_name() != "EPT";
+    let las = matches!(reader.format_name(), "LAS" | "LAZ" | "COPC");
     let mut out: Vec<(String, &str, usize)> = if let Some(layout) = reader.layout() {
         layout
             .fields

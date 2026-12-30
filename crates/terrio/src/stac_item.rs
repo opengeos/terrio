@@ -179,7 +179,7 @@ pub fn create_stac_raster(path: &str, options: &StacItemOptions) -> Result<Value
     }
     let mut raster = LazyRaster::open(path)?;
     let mut options = options.clone();
-    if options.asset_media_type.is_none() && raster.driver() == RasterDriver::GTiff && is_cog(&raster, path) {
+    if options.asset_media_type.is_none() && raster.driver() == RasterDriver::GTiff && is_cog(&mut raster, path) {
         options.asset_media_type = Some("image/tiff; application=geotiff; profile=cloud-optimized".into());
     }
     stac_item(&mut raster, path, &options)
@@ -219,9 +219,9 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
     };
     let output_path = crate::relative_link::resolve_output(&output_path)?;
     let mut options = options.clone();
-    if let Location::Local(input) = Location::parse(&asset_location(path))
-        && let Ok(input) = std::fs::canonicalize(&input)
-        && (input == output_path || crate::ops::same_file(&input, &output_path))
+    // The file itself, also of a name for a part of it (`/vsisubfile/`, `/vsizip/`, a subdataset).
+    if let Location::Local(input) = Location::parse(&asset_location(path)).backing()
+        && crate::ops::same_file(input, &output_path)
     {
         return Err(Error::InvalidArgument(format!("'{shown}': the output would overwrite the input")));
     }
@@ -240,14 +240,14 @@ fn link_from(folder: &std::path::Path, path: &str, options: &mut StacItemOptions
         && let Location::Local(input) = Location::parse(&asset_location(path))
         && let Ok(input) = std::fs::canonicalize(input)
     {
-        options.asset_href = Some(crate::relative_link::relative(&input, folder));
+        options.asset_href = Some(forward_slashes(crate::relative_link::relative(&input, folder)));
     }
 }
 
 /// Whether a GeoTIFF is a valid COG. The validator also accepts small images in strips, which are
 /// not called COGs here unless they declare the layout.
-fn is_cog(raster: &LazyRaster, path: &str) -> bool {
-    let tiled = raster.block_size().is_some_and(|(width, _)| width != raster.width());
+fn is_cog(raster: &mut LazyRaster, path: &str) -> bool {
+    let tiled = raster.block_alignment().is_some();
     crate::validate_cog_with_options(path, &Default::default()).is_ok_and(|v| v.is_valid && (tiled || v.structural_metadata.is_some()))
 }
 
@@ -366,7 +366,8 @@ fn assemble(described: Described, location: &str, options: &StacItemOptions) -> 
     ];
     let mut extensions = Vec::new();
     for (prefix, url, wanted) in known {
-        let mut used = false;
+        // A property given by the user is kept, so its extension is declared.
+        let mut used = options.properties.keys().any(|key| key.starts_with(prefix));
         let fields = bands.iter_mut().flatten().filter_map(Value::as_object_mut);
         for map in std::iter::once(&mut properties).chain(fields) {
             map.retain(|key, _| !key.starts_with(prefix) || wanted);
@@ -527,8 +528,28 @@ pub(crate) fn instant(text: &str) -> Option<i64> {
         if time.get(3) != Some(&b':') || time.get(6) != Some(&b':') || pair(1)? > 23 || pair(4)? > 59 || pair(7)? > 59 {
             return None;
         }
+        if !is_offset(after_fraction(time.get(9..)?)?) {
+            return None;
+        }
     }
     parse_datetime(&text)
+}
+
+/// What follows the fraction of a second, if there is one. `None` for a fraction without digits.
+fn after_fraction(time: &[u8]) -> Option<&[u8]> {
+    let Some(fraction) = time.strip_prefix(b".") else { return Some(time) };
+    let digits = fraction.iter().take_while(|b| b.is_ascii_digit()).count();
+    (digits > 0).then(|| &fraction[digits..])
+}
+
+/// Whether `text` is a whole UTC offset: none, `Z`, `+hh:mm` or `+hhmm`.
+fn is_offset(text: &[u8]) -> bool {
+    let below = |tens: u8, ones: u8, limit: u8| tens.is_ascii_digit() && ones.is_ascii_digit() && (tens - b'0') * 10 + ones - b'0' < limit;
+    match *text {
+        [] | [b'Z'] => true,
+        [b'+' | b'-', h, i, b':', m, n] | [b'+' | b'-', h, i, m, n] => below(h, i, 24) && below(m, n, 60),
+        _ => false,
+    }
 }
 
 /// The CRS in the projection extension's fields: `proj:code`, or `proj:projjson` for one without a
@@ -676,7 +697,14 @@ fn footprint(gt: &[f64; 6], [cols, rows]: [usize; 2], crs: &SpatialRef, options:
     let polygons = cut_at_antimeridian(ring);
     let polygons: Vec<Vec<(f64, f64)>> = polygons
         .into_iter()
-        .map(|ring| ring.into_iter().map(|(x, y)| (round(x, options.precision), round(y, options.precision))).collect())
+        .map(|ring| {
+            let mut ring: Vec<_> = ring.into_iter().map(|(x, y)| (round(x, options.precision), round(y, options.precision))).collect();
+            // Rounding can turn a small outline over.
+            if signed_area(&ring) < 0.0 {
+                ring.reverse();
+            }
+            ring
+        })
         .collect();
     let lats = || polygons.iter().flatten().map(|p| p.1);
     let (south, north) = (lats().fold(f64::INFINITY, f64::min), lats().fold(f64::NEG_INFINITY, f64::max));
@@ -769,5 +797,23 @@ mod tests {
         let link = |location: &str| super::forward_slashes(location.into());
         assert_eq!(link(r"C:\a\b.tif"), if cfg!(windows) { "C:/a/b.tif" } else { r"C:\a\b.tif" });
         assert_eq!(link(r"https://example.com/a\b.tif"), r"https://example.com/a\b.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_to_another_drive_or_share_have_forward_slashes() {
+        let link = |path: &str| super::forward_slashes(crate::relative_link::relative(path.as_ref(), r"\\?\D:\items".as_ref()));
+        assert_eq!(link(r"\\?\C:\a\b.tif"), "C:/a/b.tif");
+        assert_eq!(link(r"\\?\UNC\server\share\b.tif"), "//server/share/b.tif");
+    }
+
+    #[test]
+    fn times_have_whole_offsets() {
+        for time in ["2024-06-01T10:30:00Z", "2024-06-01T12:30:00+02:00", "2024-06-01T08:00:00.000-0230", "2024:06:01 10:30:00"] {
+            assert_eq!(super::instant(time), Some(1_717_237_800_000), "{time}");
+        }
+        for offset in ["+02:99", "+24:00", "+02:00junk", "+02", "+0:200", ".Z", "Zjunk", "junk"] {
+            assert_eq!(super::instant(&format!("2024-06-01T10:30:00{offset}")), None, "{offset}");
+        }
     }
 }

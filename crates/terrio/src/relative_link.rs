@@ -46,6 +46,9 @@ pub(crate) fn relative(path: &Path, folder: &Path) -> String {
     let shared = to.iter().zip(&from).take_while(|(a, b)| same_name(a, b)).count();
     if shared == 0 {
         let s = path.to_string_lossy();
+        if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{share}");
+        }
         return s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
     }
     // QGIS resolves only the links that start with `./`, those that go up included.

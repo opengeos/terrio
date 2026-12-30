@@ -31,7 +31,7 @@ enum Command {
     ///
     /// Describes its footprint, date and bands, with their statistics, in STAC 1.1. `--with-proj`,
     /// `--with-raster` and `--with-eo` add extensions. `--stats sample` estimates the statistics from
-    /// a small part of the pixels, `--stats none` reads only the header. Prints the item, or writes it
+    /// the smallest overview or some of the pixels, `--stats none` reads only the header. Prints the item, or writes it
     /// with `-o`.
     Raster(RasterArgs),
 }
@@ -170,7 +170,8 @@ struct ItemArgs {
     /// The key of the dataset's asset.
     #[arg(long, short = 'n', default_value = "data")]
     asset_name: String,
-    /// The asset's link. By default, the dataset's location.
+    /// The asset's link. By default, the dataset's location, the query of a signed URL (its token)
+    /// included.
     #[arg(long, value_name = "HREF")]
     asset_href: Option<String>,
     /// The asset's media type. By default, that of the dataset's format.
@@ -198,7 +199,7 @@ fn run_raster(a: RasterArgs) -> Result<()> {
 }
 
 fn run_pointcloud(a: PointCloudArgs) -> Result<()> {
-    if matches!(a.stats, Some(PointStats::Exact)) && !a.with_pointcloud {
+    if matches!(a.stats, Some(PointStats::Exact)) && !a.with_pointcloud && !a.with_classification {
         return Err(Error::InvalidArgument("--stats exact is of the pointcloud extension: add --with-pointcloud".into()));
     }
     let options = StacItemOptions {
@@ -248,7 +249,9 @@ fn create_item(input: &str, kind: StacItemOptions, a: ItemArgs, create: Create, 
         let shown = terrio::vfs::shown_local_path(&output);
         return Err(Error::InvalidArgument(format!("'{shown}' already exists: give --overwrite to replace it")));
     }
-    super::quiet(|| write(input, &output, &options))?;
-    println!("wrote {output}");
+    super::quiet_write(&output, || write(input, &output, &options))?;
+    if !super::writes_stdout(&output) {
+        println!("wrote {output}");
+    }
     Ok(())
 }
