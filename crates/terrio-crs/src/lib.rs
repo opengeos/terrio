@@ -1762,10 +1762,24 @@ pub fn has_proj4_extension(wkt: &str) -> bool {
     proj4_extension(wkt).is_some()
 }
 
+/// Whether the `EXTENSION["PROJ4", ...]` of a WKT 1, or of a compound CRS's horizontal CRS, is a
+/// coordinate operation ([`is_proj_operation`]): such a WKT has no EPSG code, declared or not, which
+/// would transform as its nodes do. PROJ 9.9.1 refuses to transform with it.
+#[doc(hidden)]
+pub fn has_operation_extension(wkt: &str) -> bool {
+    let Some(root) = crate::parsed::tree(wkt) else { return false };
+    let horizontal = if root.is(keywords::HORIZONTAL_CRS) { None } else { root.first_in(keywords::HORIZONTAL_CRS) };
+    node_proj4_extension(horizontal.unwrap_or(&root)).is_some_and(|proj4| is_proj_operation(&proj4))
+}
+
 /// The PROJ string of a WKT 1's root `EXTENSION["PROJ4", ...]`.
 pub(crate) fn proj4_extension(wkt: &str) -> Option<String> {
-    let root = crate::parsed::tree(wkt)?;
-    let ext = root.children("EXTENSION").find(|n| n.name().is_some_and(|k| k.eq_ignore_ascii_case("PROJ4")))?;
+    node_proj4_extension(&*crate::parsed::tree(wkt)?)
+}
+
+/// The PROJ string of a WKT 1 node's own `EXTENSION["PROJ4", ...]`.
+fn node_proj4_extension(node: &wkt1::Node) -> Option<String> {
+    let ext = node.children("EXTENSION").find(|n| n.name().is_some_and(|k| k.eq_ignore_ascii_case("PROJ4")))?;
     match ext.args.get(1)? {
         wkt1::Arg::Str(p) if p.trim_start().starts_with('+') => Some(p.trim().to_string()),
         _ => None,
@@ -1866,6 +1880,9 @@ pub fn compound_code(horizontal: u32, vertical: u32, name: Option<&str>) -> Opti
 pub fn identify_epsg(wkt: &str) -> Option<u32> {
     if let Some(compound) = esri_compound_wkt(wkt) {
         return identify_epsg(&compound);
+    }
+    if has_operation_extension(wkt) {
+        return None;
     }
     // A declared code only when the WKT's own content is that CRS, as PROJ 9.8.1 keeps the
     // content of a WKT whose root `ID` or `AUTHORITY` is wrong (a geographic code on a projected

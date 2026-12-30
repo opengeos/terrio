@@ -59,6 +59,7 @@ fn an_operation_in_a_wkt_extension_transforms_nothing() {
     assert!(transform(&SpatialRef::parse(&wkt(UTM)).unwrap()).is_ok());
     for operation in [format!("{UTM} +inv"), format!("+proj=pipeline +step +inv {UTM} +step +proj=merc")] {
         for text in [wkt(&operation), coded(wkt(&operation))] {
+            assert_eq!(terrio_crs::identify_epsg(&text), None);
             let crs = SpatialRef::parse(&text).unwrap();
             assert_eq!((crs.epsg, crs.wkt.as_deref()), (None, Some(text.as_str())));
             let error = transform(&crs).unwrap_err().to_string();

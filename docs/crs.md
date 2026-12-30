@@ -649,7 +649,8 @@ A PROJ string that is a coordinate operation is refused as a CRS, as PROJ 9.9.1 
 pipeline whose only step defines a CRS is that CRS; `terrio-crs` reads one only with its
 `wbprojection-fallback` feature (which `terrio` enables by default), unless the step is
 `+init=epsg:`: without it, give the step's definition alone. A WKT whose `PROJ4` extension is an
-operation still opens, with no EPSG or ESRI code, and is refused when transforming.
+operation still opens, as the CRS of a raster or a layer too, with no EPSG or ESRI code even when it
+declares one, and is refused when transforming.
 
 PROJ parameter exports preserve projection-specific standard parallels, the
 validated PROJ4 extension of a WKT definition (including Web Mercator), named

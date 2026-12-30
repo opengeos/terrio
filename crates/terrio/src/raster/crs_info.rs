@@ -83,10 +83,10 @@ mod tests {
     }
 
     /// A PROJ operation is no CRS, though wbprojection reads one step of it as one.
-    #[cfg(feature = "crs-fallback")]
     #[test]
     fn from_proj4_gives_an_operation_no_code() {
         let utm = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs";
+        #[cfg(feature = "crs-fallback")]
         assert_eq!(CrsInfo::from_proj4(utm).epsg, Some(32632));
         for operation in [format!("+proj=pipeline +step {utm} +step +proj=axisswap +order=2,1"), format!("{utm} +inv")] {
             let crs = CrsInfo::from_proj4(operation.as_str());
