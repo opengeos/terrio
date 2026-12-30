@@ -1879,9 +1879,30 @@ impl TrMosaicPlan {
         }
 
         let drv_opt = crate::adapter::parse_raster_driver(format)?;
+        let has_vrt_suffix = {
+            let check = |s: &str| {
+                let trimmed = s.trim_end_matches(['/', '\\']);
+                trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".vrt")
+            };
+            has_dst && (check(dst) || check(dst.split(['?', '#']).next().unwrap_or(dst)))
+        };
+        if let Some(d) = drv_opt
+            && has_dst
+        {
+            if has_vrt_suffix && d != RasterDriver::VRT {
+                return Err(savvy::Error::new(
+                    "incompatible `dst` extension and `format`: a `.vrt` destination requires `format = \"VRT\"` (or `format = NULL`)",
+                ));
+            }
+            if d == RasterDriver::VRT && RasterDriver::for_extension(dst).is_some_and(|ext_d| ext_d != RasterDriver::VRT) {
+                return Err(savvy::Error::new(
+                    "incompatible `dst` extension and `format`: `format = \"VRT\"` requires a `.vrt` destination",
+                ));
+            }
+        }
         let is_vrt = match drv_opt {
             Some(d) => d == RasterDriver::VRT,
-            None => has_dst && dst.to_ascii_lowercase().ends_with(".vrt"),
+            None => has_vrt_suffix,
         };
 
         let check_ext_against_first = |first_crs: &SpatialRef| -> savvy::Result<()> {

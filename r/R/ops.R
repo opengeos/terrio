@@ -496,7 +496,7 @@ tr_warp <- function(
     if (!is.numeric(v) || !length(v) || any(is.na(v) & !is.nan(v))) {
       stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
     }
-    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE))
+    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE, decimal.mark = "."))
     paste(vals, collapse = " ")
   }
   if (!is.numeric(error_threshold) || length(error_threshold) != 1L || !is.finite(error_threshold) || error_threshold < 0) {
@@ -635,18 +635,20 @@ tr_warp <- function(
 #' Mosaic Multiple Rasters into One Raster or Virtual Mosaic (VRT)
 #'
 #' Mosaics two or more (or one) rasters into a single `terrio_rast`
-#' (`terrio::ops::mosaic`, matching `terrio mosaic`, `gdalbuildvrt`, and
-#' Python's `terrio.mosaic()`). When sources have different CRSs, they are
+#' (`terrio::ops::mosaic`, matching `terrio mosaic`, GDAL 3.13.3 `gdalbuildvrt`,
+#' and Python's `terrio.mosaic()`). When sources have different CRSs, they are
 #' reprojected into `dst_crs` (or the first source's CRS).
 #'
 #' @details
 #' When `dst` ends with `".vrt"` (or `format = "VRT"`), `tr_mosaic()` reads
 #' only source headers, writes a local virtual mosaic VRT referencing the
 #' sources (which must be file paths/URLs or path-backed `terrio_rast`s in the
-#' same CRS), and returns it opened lazily. When `dst` is a lossless GeoTIFF or
-#' COG and all sources are path-backed, pixels are streamed in row strips
-#' rather than loaded whole; sources reprojected into `dst_crs` (mixed CRSs),
-#' and any source that `dst` overwrites, are read whole.
+#' same CRS), and returns it opened lazily. When `dst` is a lossless `.tif`/`.tiff`
+#' GeoTIFF or COG and all sources are path-backed, pixels are streamed in row
+#' strips when sources are pixel-aligned or support compatible windowed
+#' resampling, no reprojection (`dst_crs`) or source overwrite is needed, and
+#' any existing `dst` can be replaced atomically (for example, not hard-linked);
+#' otherwise sources are read whole.
 #'
 #' @param x A non-empty `list` of `terrio_rast` objects (or objects accepted by
 #'   [tr_raster()]) and/or raster paths/URLs, a character vector of raster
@@ -746,7 +748,7 @@ tr_mosaic <- function(
   }
   res_vec <- if (is.null(res) || length(res) == 1L) {
     if (!is.null(res) && (!is.numeric(res) || is.logical(res))) {
-      stop("`res` must be finite and strictly positive.", call. = FALSE)
+      stop("`res` must be numeric (`NULL`, one positive number, or named `c(x = , y = )`).", call. = FALSE)
     }
     as.double(res)
   } else {
@@ -796,7 +798,7 @@ tr_mosaic <- function(
     if (!is.numeric(v) || is.logical(v) || !length(v) || any(is.na(v) & !is.nan(v))) {
       stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
     }
-    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE))
+    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE, decimal.mark = "."))
     paste(vals, collapse = " ")
   }
   nd_str <- nodata_str(nodata, "nodata")

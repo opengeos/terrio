@@ -53,7 +53,18 @@ test_that("tr_mosaic() supports VRT output, strip-streamed GeoTIFF/COG, and over
   expect_error(tr_mosaic(c(t1, t2), dst = tempfile(fileext = ".vrt"), dst_crs = "EPSG:4326"), "another CRS")
   mv_same_crs <- tr_mosaic(c(t1, t2), dst = vrt, dst_crs = "EPSG:32610", overwrite = TRUE)
   expect_identical(tr_crs(mv_same_crs)$epsg, 32610L)
-  expect_error(tr_mosaic(c(t1, t2), dst = t1, format = "VRT", overwrite = TRUE), "overwrite")
+  expect_error(tr_mosaic(c(vrt, t2), dst = vrt, overwrite = TRUE), "overwrite")
+
+  # Incompatible .vrt suffix and explicit format fail before creating or overwriting dst
+  no_create_vrt <- tempfile(fileext = ".vrt")
+  existing_vrt <- tempfile(fileext = ".vrt")
+  on.exit(unlink(c(no_create_vrt, existing_vrt)), add = TRUE)
+  writeLines("<sentinel/>", existing_vrt)
+  expect_error(tr_mosaic(c(t1, t2), dst = no_create_vrt, format = "GTiff"), "incompatible")
+  expect_false(file.exists(no_create_vrt))
+  expect_error(tr_mosaic(c(t1, t2), dst = existing_vrt, format = "GTiff", overwrite = TRUE), "incompatible")
+  expect_identical(readLines(existing_vrt), "<sentinel/>")
+  expect_error(tr_mosaic(c(t1, t2), dst = out_tif, format = "VRT", overwrite = TRUE), "incompatible")
 
   # VRT separate + nodata + streamed GeoTIFF with creation options + overwrite guard
   vrt_sep <- tempfile(fileext = ".vrt")
@@ -94,6 +105,21 @@ test_that("tr_mosaic() preserves dst_crs on unknown-CRS sources and retains band
   m_vrt <- tr_mosaic(c(t_u1, t_u2), dst = t_vrt, separate = TRUE, bands = 2L, dst_crs = "EPSG:32610")
   expect_identical(tr_crs(m_vrt)$epsg, 32610L)
   expect_identical(names(m_vrt), c("slope", "aspect"))
+
+  # Unknown-CRS first source keeps unknown default when dst_crs is NULL
+  known_second <- tr_raster(matrix(5:8, 2, 2), ext = c(xmin = 2, ymin = 0, xmax = 4, ymax = 2), crs = "EPSG:32610")
+  m_default_unk <- tr_mosaic(list(u1, known_second))
+  expect_true(tr_crs(m_default_unk)$is_empty)
+
+  # Locale-independent fractional nodata formatting under options(OutDec = ",")
+  old_dec <- options(OutDec = ",")
+  on.exit(options(old_dec), add = TRUE)
+  r_dec <- tr_raster(matrix(c(0, -0.5, 1.25, 2.5), 2, 2, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:32610")
+  m_dec <- tr_mosaic(r_dec, src_nodata = -0.5, dst_nodata = -0.5)
+  mat_dec <- as.matrix(m_dec)
+  expect_identical(mat_dec[1L, 1L], 0)
+  expect_true(is.na(mat_dec[1L, 2L]))
+  expect_identical(mat_dec[2L, 1L], 1.25)
 })
 
 test_that("tr_mosaic() supports resolution, res, ext, tap, separate, bands, and cross-CRS", {
@@ -133,7 +159,7 @@ test_that("tr_mosaic() expands tilde paths, preserves tr_assign_crs(), and valid
   expect_error(tr_mosaic(list()), "at least one")
   expect_error(tr_mosaic("does_not_exist.tif", format = "GTiff"), "when `dst` is given")
   expect_error(tr_mosaic("does_not_exist.tif", resolution = "bogus"), "resolution")
-  expect_error(tr_mosaic("does_not_exist.tif", res = TRUE), "strictly positive")
+  expect_error(tr_mosaic("does_not_exist.tif", res = TRUE), "numeric")
   expect_error(tr_mosaic("does_not_exist.tif", res = c(1, 2)), "named")
   expect_error(tr_mosaic("does_not_exist.tif", dst_crs = "   "), "dst_crs")
   expect_error(tr_mosaic(list(NULL)), "`x` elements")

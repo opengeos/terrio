@@ -84,18 +84,21 @@ from \code{dst}.
 }
 \description{
 Mosaics two or more (or one) rasters into a single \code{terrio_rast}
-(\verb{terrio::ops::mosaic}, matching \verb{terrio mosaic}, \code{gdalbuildvrt}, and
-Python's \code{terrio.mosaic()}). When sources have different CRSs, they are
-reprojected into \code{dst_crs} (or the first source's CRS).
+(\verb{terrio::ops::mosaic}, matching \verb{terrio mosaic}, GDAL 3.13.3
+\code{gdalbuildvrt}, and Python's \code{terrio.mosaic()}). When sources have
+different CRSs, they are reprojected into \code{dst_crs} (or the first source's
+CRS).
 }
 \details{
 When \code{dst} ends with \code{".vrt"} (or \code{format = "VRT"}), \code{tr_mosaic()} reads
 only source headers, writes a local virtual mosaic VRT referencing the
 sources (which must be file paths/URLs or path-backed \code{terrio_rast}s in the
-same CRS), and returns it opened lazily. When \code{dst} is a lossless GeoTIFF or
-COG and all sources are path-backed, pixels are streamed in row strips
-rather than loaded whole; sources reprojected into \code{dst_crs} (mixed CRSs),
-and any source that \code{dst} overwrites, are read whole.
+same CRS), and returns it opened lazily. When \code{dst} is a lossless
+\code{.tif}/\code{.tiff} GeoTIFF or COG and all sources are path-backed, pixels
+are streamed in row strips when sources are pixel-aligned or support compatible
+windowed resampling, no reprojection (\code{dst_crs}) or source overwrite is
+needed, and any existing \code{dst} can be replaced atomically (for example, not
+hard-linked); otherwise sources are read whole.
 }
 \examples{
 r1 <- tr_raster(matrix(1, 2, 2),

@@ -90,23 +90,20 @@ fn build_vrt_impl(
     vrt_dir: Option<&Path>,
     allow_empty: bool,
 ) -> Result<(VrtDataset, Vec<Vec<usize>>)> {
-    if sources.is_empty() {
-        return Err(Error::InvalidArgument("no source rasters".into()));
-    }
-    let first = &sources[0];
-    let srs = sources.iter().map(|s| s.ds.crs()).find(|c| !c.is_unknown()).unwrap_or_default();
+    let first = sources.first().ok_or_else(|| Error::InvalidArgument("no source rasters".into()))?;
+    let srs = first.ds.crs();
     for s in sources {
         if !s.ds.crs().is_unknown() && !srs.is_unknown() && !s.ds.crs().same_as(&srs) {
             return Err(Error::InvalidArgument(format!(
                 "'{}' is in another CRS ({}, not {}): reproject it, or write a raster instead of a VRT",
-                s.path,
+                crate::vsi::redact_diagnostic_location(&s.path),
                 s.ds.crs(),
                 srs
             )));
         }
         let gt = s.ds.geo_transform();
         if gt[2] != 0.0 || gt[4] != 0.0 || gt[5] >= 0.0 {
-            return Err(Error::Unsupported(format!("'{}' is not north-up", s.path)));
+            return Err(Error::Unsupported(format!("'{}' is not north-up", crate::vsi::redact_diagnostic_location(&s.path))));
         }
     }
     // Resolution and extent.
@@ -230,7 +227,7 @@ fn build_vrt_impl(
         let (path, relative) = source_path(&s.path, vrt_dir);
         for (k, &b) in band_list(s.ds).iter().enumerate() {
             if b == 0 || b > s.ds.raster.bands {
-                return Err(Error::InvalidArgument(format!("'{}' has no band {b}", s.path)));
+                return Err(Error::InvalidArgument(format!("'{}' has no band {b}", crate::vsi::redact_diagnostic_location(&s.path))));
             }
             let target = if o.separate { bands.len() } else { k };
             let nd = src_nodata(s, target, b);
