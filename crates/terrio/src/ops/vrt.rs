@@ -1057,15 +1057,42 @@ impl SourceRead<'_> {
         // Rows past `out` are not read.
         let rows = rows.start..rows.end.min(rows.start + out.len() / dw.max(1));
         let Some((w, ra, rb)) = self.rows_window(dw, dh, &rows) else { return Ok(()) };
-        let ow = w.out_size.0;
-        let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
         let output_bytes = std::mem::size_of_val(out);
-        // The destination rows the source covers, among those read: window rows `ra..rb`.
         let first = w.out_off.1 + ra - rows.start;
         let lines = &mut out[first * dw..(first + rb - ra) * dw];
-        let x0 = w.out_off.0;
-        if self.copies(&w) {
-            let [c0, r0, c1, r1] = self.copy_span(&w);
+        self.read_planned_rows(&w, ra..rb, (lines, dw, w.out_off.0), output_bytes, retained, f)
+    }
+
+    /// Reads only the planned footprint, keeping the source and destination coordinates of the
+    /// original full-window request for edge decisions and resampling.
+    pub(super) fn read_footprint<T: Send>(
+        &self,
+        window: &Window,
+        out: &mut [T],
+        retained: usize,
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        let (width, height) = window.out_size;
+        let output_bytes = std::mem::size_of_val(out);
+        self.read_planned_rows(window, 0..height, (out, width, 0), output_bytes, retained, f)
+    }
+
+    /// Reads only the specified output rows of a plan into a possibly wider destination.
+    fn read_planned_rows<T: Send>(
+        &self,
+        w: &Window,
+        rows: std::ops::Range<usize>,
+        destination: (&mut [T], usize, usize),
+        output_bytes: usize,
+        retained: usize,
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        let (ra, rb) = (rows.start, rows.end);
+        let (lines, dw, x0) = destination;
+        let ow = w.out_size.0;
+        let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
+        if self.copies(w) {
+            let [c0, r0, c1, r1] = self.copy_span(w);
             let (a, b) = (ra.max(r0), rb.min(r1));
             if c0 >= c1 || a >= b {
                 return Ok(());
@@ -1089,7 +1116,7 @@ impl SourceRead<'_> {
             return Ok(());
         }
         // The destination pixels written, relative to the window, and the source pixels read.
-        let [c0, r0, c1, r1] = self.written(&w);
+        let [c0, r0, c1, r1] = self.written(w);
         let [sx0, sy0, sx1, sy1] = self.cover();
         if sx1 <= sx0 || sy1 <= sy0 {
             return Ok(());
@@ -1112,13 +1139,13 @@ impl SourceRead<'_> {
                 .collect();
             let written = &xs[c0..c1];
             let cols = written.iter().min().copied().unwrap_or(0)..written.iter().max().map_or(0, |&x| x + 1);
-            self.check_reach(cols, self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1)?;
+            self.check_reach(cols, self.nearest_row(w, a)..self.nearest_row(w, b - 1) + 1)?;
             crate::par::chunks_mut(lines, dw, |k, line| {
                 let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let sy = self.nearest_row(&w, r);
+                let sy = self.nearest_row(w, r);
                 for (c, &sx) in xs.iter().enumerate().take(c1).skip(c0) {
                     let i = self.at(sx, sy);
                     if is_valid(i) {
