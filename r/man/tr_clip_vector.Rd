@@ -38,9 +38,10 @@ features are skipped with a warning); raster templates use their bounds from
 metadata without reading pixels.}
 
 \item{crs}{Optional CRS string for \code{ext} or \code{geometry}, transforming
-the clip region into the CRS of \code{x}. Cannot be combined with \code{like},
-and raises an error if \code{ext} or \code{geometry} already carries a
-different CRS.}
+the clip region into the CRS of \code{x} (and overriding any embedded CRS in
+GeoJSON \code{geometry} text). Cannot be combined with \code{like}, and raises
+an error if a CRS-bearing \code{ext} or \code{geometry} object already carries
+a different CRS.}
 
 \item{layer}{Optional input layer name when \code{x} has multiple layers.}
 

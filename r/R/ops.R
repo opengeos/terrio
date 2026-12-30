@@ -114,8 +114,10 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   with a warning); raster templates use their bounds from metadata without
 #'   reading pixels.
 #' @param crs Optional CRS string for `ext` or `geometry`, transforming the
-#'   clip region into the CRS of `x`. Cannot be combined with `like`, and raises
-#'   an error if `ext` or `geometry` already carries a different CRS.
+#'   clip region into the CRS of `x` (and overriding any embedded CRS in
+#'   GeoJSON `geometry` text). Cannot be combined with `like`, and raises an
+#'   error if a CRS-bearing `ext` or `geometry` object already carries a
+#'   different CRS.
 #' @param layer Optional input layer name when `x` has multiple layers.
 #' @param like_layer Optional layer name in a vector `like` template.
 #' @param like_where Optional OGR SQL `WHERE` filter for a vector `like`
@@ -173,11 +175,16 @@ tr_clip_vector <- function(
     if (nzchar(ext_crs)) {
       if (is.null(crs)) {
         crs_str <- ext_crs
-      } else if (!.same_crs(tr_crs(ext_crs), tr_crs(crs_str))) {
-        stop(
-          "`ext` already carries a different CRS than `crs`; omit `crs` or transform `ext` first.",
-          call. = FALSE
-        )
+      } else {
+        ext_ci <- tr_crs(ext_crs)
+        given_ci <- tr_crs(crs_str)
+        if (!.same_crs(ext_ci, given_ci) &&
+            !(nzchar(ext_ci$wkt) && identical(ext_ci$wkt, given_ci$wkt))) {
+          stop(
+            "`ext` already carries a different CRS than `crs`; omit `crs` or transform `ext` first.",
+            call. = FALSE
+          )
+        }
       }
     }
   }
@@ -185,10 +192,18 @@ tr_clip_vector <- function(
   geom_text <- ""
   geom_h <- NULL
   if (!is.null(geometry)) {
-    if (is_plain_str(geometry)) {
+    geom_path_candidate <- if (is_plain_str(geometry)) {
+      if (startsWith(geometry, "~")) path.expand(geometry) else geometry
+    } else {
+      NULL
+    }
+    if (!is.null(geom_path_candidate) &&
+        (startsWith(trimws(geom_path_candidate), "{") ||
+         (!file.exists(geom_path_candidate) && !grepl("^(/vsi|https?://|s3://|gs://|az://)", geom_path_candidate)))) {
       geom_text <- geometry
     } else {
-      gv <- if (inherits(geometry, "terrio_vect")) geometry else tr_vector(geometry)
+      geom_src <- if (!is.null(geom_path_candidate)) geom_path_candidate else geometry
+      gv <- if (inherits(geom_src, "terrio_vect")) geom_src else tr_vector(geom_src)
       gv_layers <- .vect_handle(gv)$layer_names()
       if (!.vect_layer_selected(gv) && length(gv_layers) > 1L) {
         stop(

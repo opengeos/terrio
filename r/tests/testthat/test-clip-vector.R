@@ -73,6 +73,17 @@ test_that("tr_clip_vector() supports geometry, raster/vector like templates, and
   expect_equal(as.numeric(tr_bounds(tr_clip_vector(utm_fgb, ext = wgs_rast))), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
   expect_equal(as.numeric(tr_bounds(tr_clip_vector(utm_fgb, ext = sf_bbox))), c(500200, 4000200, 500800, 4000800), tolerance = 1.0)
   expect_error(tr_clip_vector(utm_box, ext = wgs_rast, crs = "EPSG:3857"), "different CRS")
+
+  # WKT-only engineering CRS on ext passes when crs supplies the same WKT, and file-path geometry works
+  eng_wkt <- 'LOCAL_CS["Local",UNIT["metre",1]]'
+  eng_v <- tr_vector("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", crs = eng_wkt)
+  eng_ext_r <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 2, ymin = 2, xmax = 6, ymax = 6), crs = eng_wkt)
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(eng_v, ext = eng_ext_r, crs = eng_wkt))), c(2, 2, 6, 6), tolerance = 1e-9)
+
+  geom_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(geom_fgb), add = TRUE)
+  tr_write(tmpl_poly, geom_fgb)
+  expect_equal(as.numeric(tr_bounds(tr_clip_vector(v, geometry = geom_fgb))), c(2, 3, 6, 7), tolerance = 1e-9)
 })
 
 test_that("tr_clip_vector() handles like_layer, like_where, like_sql, warnings, and spatial filter", {
