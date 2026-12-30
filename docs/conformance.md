@@ -1,5 +1,9 @@
 # Conformance
 
+<!-- Published CI snapshot with editorial notes.
+When refreshing this page, update the introduction above the generated report
+and replace the report below with output from scripts/conformance.py. -->
+
 On 30 December 2026, the suites classified **63,351 of 65,371 cases** as identical
 under their own criteria. For example, the EPSG accuracy tests count differences of up
 to 1 mm as identical. Another 1,668 cases fell in the “within tolerance” category.
