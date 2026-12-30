@@ -73,7 +73,10 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   `transform.xy`/`rowcol` with RPCs, `xy`/`index` with `TransformMethod.rpcs`, and
   `warp.reproject(..., rpcs=...)`, `calculate_default_transform(..., rpcs=...)` and `WarpedVRT`
   (a dataset without a transform is warped by its GCPs, else its RPCs, or by its RPCs with
-  `SRC_METHOD="RPC"`), with the same coordinates and pixels as rasterio.
+  `SRC_METHOD="RPC"`), with the same coordinates and pixels as rasterio. `ALLOW_BALLPARK`,
+  `ONLY_BEST` and `PROMOTE_TO_3D` reach the warp and `calculate_default_transform` too; as in
+  rasterio, an option GDAL does not know is ignored. `COORDINATE_OPERATION` is refused: terrio has no
+  equivalent of it.
 - **Metadata.** Profiles, tags, band descriptions, scales, offsets, units, color interpretation,
   color tables, block shapes, overviews and mask flags are read from the TIFF tags as GDAL reads
   them (`GDAL_METADATA`, `GDAL_NODATA`, `TIFFTAG_*` items, the `IMAGE_STRUCTURE` domain), and from

@@ -19,6 +19,7 @@ SEXP savvy_tr_mdim_reopen_path_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_network_stats_impl__ffi(void);
 SEXP savvy_tr_open_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__filename, SEXP c_arg__lazy);
 SEXP savvy_tr_parse_crs_impl__ffi(SEXP c_arg__crs);
+SEXP savvy_tr_polygonize_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst, SEXP c_arg__band, SEXP c_arg__field_name, SEXP c_arg__layer_name, SEXP c_arg__connectedness, SEXP c_arg__ignore_nodata, SEXP c_arg__format, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__append, SEXP c_arg__overwrite, SEXP c_arg__mask);
 SEXP savvy_tr_project_xy_impl__ffi(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__z, SEXP c_arg__has_z, SEXP c_arg__from_crs, SEXP c_arg__to_crs, SEXP c_arg__src_epoch, SEXP c_arg__dst_epoch, SEXP c_arg__allow_ballpark, SEXP c_arg__only_best, SEXP c_arg__promote_to_3d);
 SEXP savvy_tr_rasterize_impl__ffi(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__attribute, SEXP c_arg__where_clause, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__target_aligned_pixels, SEXP c_arg__datatype, SEXP c_arg__init, SEXP c_arg__nodata, SEXP c_arg__all_touched, SEXP c_arg__add, SEXP c_arg__crs, SEXP c_arg__layers, SEXP c_arg__like, SEXP c_arg__background);
 SEXP savvy_tr_reset_network_stats_impl__ffi(void);

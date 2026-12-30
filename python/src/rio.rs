@@ -465,6 +465,8 @@ fn crs_equals(a: &str, b: &str, ignore_axis_order: bool) -> PyResult<bool> {
 ///     gcp_method: `"auto"`, `"polynomial"`, `"tps"` or `"homography"`.
 ///     rpc: GDAL's `RPC` metadata items georeferencing the source instead (its CRS then WGS 84).
 ///     rpc_options: The RPC transformer's options, GDAL's `RPC_*` transformer options.
+///     transform_options: The coordinate operation options (`ALLOW_BALLPARK`, `ONLY_BEST`,
+///         `PROMOTE_TO_3D`).
 ///
 /// Returns:
 ///     tuple: The output geotransform (6 floats), width and height.
@@ -472,7 +474,7 @@ fn crs_equals(a: &str, b: &str, ignore_axis_order: bool) -> PyResult<bool> {
 /// Raises:
 ///     CRSError: If a CRS cannot be parsed or the transformation fails.
 #[pyfunction]
-#[pyo3(signature = (width, height, transform, src_crs, dst_crs, gcps=None, order=0, gcp_method="auto", rpc=None, rpc_options=None))]
+#[pyo3(signature = (width, height, transform, src_crs, dst_crs, gcps=None, order=0, gcp_method="auto", rpc=None, rpc_options=None, transform_options=None))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn suggested_grid(
     py: Python<'_>,
@@ -486,12 +488,17 @@ fn suggested_grid(
     gcp_method: &str,
     rpc: Option<std::collections::HashMap<String, String>>,
     rpc_options: Option<std::collections::HashMap<String, String>>,
+    transform_options: Option<std::collections::HashMap<String, String>>,
 ) -> PyResult<((f64, f64, f64, f64, f64, f64), usize, usize)> {
+    use terrio::ops::warp::{GridSource, suggested_grid_with_options};
     let dst = SpatialRef::parse_literal(dst_crs).py()?;
+    let operation = parse_transform_options(transform_options)?;
     if let Some(items) = rpc {
         let rpc = parse_rpc(items)?;
         let opts = parse_rpc_options(rpc_options)?;
-        let (g, w, h) = py.detach_result(|| terrio::ops::warp::suggested_grid_rpc(width, height, &rpc, &opts, &dst)).py()?;
+        let src = SpatialRef::from_epsg(4326).py()?;
+        let source = GridSource::Rpc(&rpc, &opts);
+        let (g, w, h) = py.detach_result(|| suggested_grid_with_options(width, height, source, &src, &dst, &operation)).py()?;
         return Ok(((g[0], g[1], g[2], g[3], g[4], g[5]), w, h));
     }
     let src = SpatialRef::parse_literal(src_crs).py()?;
@@ -500,16 +507,16 @@ fn suggested_grid(
     if gcps.is_empty() && transform[1] * transform[5] - transform[2] * transform[4] == 0.0 {
         return Err(invalid("the source transform is degenerate"));
     }
-    let (g, w, h) = py
-        .detach_result(|| {
-            if gcps.is_empty() {
-                terrio::ops::warp::suggested_grid(width, height, transform, &src, &dst)
-            } else {
-                terrio::ops::warp::suggested_grid_gcps(width, height, &gcps, method, order, &src, &dst)
-            }
-        })
-        .py()?;
+    let source = if gcps.is_empty() { GridSource::GeoTransform(transform) } else { GridSource::Gcps(&gcps, method, order) };
+    let (g, w, h) = py.detach_result(|| suggested_grid_with_options(width, height, source, &src, &dst, &operation)).py()?;
     Ok(((g[0], g[1], g[2], g[3], g[4], g[5]), w, h))
+}
+
+/// The coordinate operation options of a dict, which holds no others.
+pub(crate) fn parse_transform_options(
+    options: Option<std::collections::HashMap<String, String>>,
+) -> PyResult<terrio::crs::TransformOptions> {
+    terrio::crs::TransformOptions::from_strict_options(&options.unwrap_or_default().into_iter().collect::<Vec<_>>()).py()
 }
 
 /// The data type of the bands of a warped VRT created without one, and the source nodata values

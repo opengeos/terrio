@@ -579,6 +579,21 @@ pub(crate) fn extension(path: &str) -> Option<String> {
     Path::new(path.trim_end_matches(['/', '\\'])).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
+/// What to add to the refusal of a file named for a proprietary raster format that only its vendor's
+/// SDK reads (`.ecw`, `.sid`), which terrio does not include: how to convert it. Empty for any
+/// other name.
+pub(crate) fn vendor_sdk_note(path: &str) -> String {
+    let format = match extension(path).as_deref() {
+        Some("ecw") => "ECW",
+        Some("sid") => "MrSID",
+        _ => return String::new(),
+    };
+    format!(
+        ": {format} is a proprietary format that needs its vendor's SDK; convert the file to GeoTIFF with software that \
+         includes it, such as a GDAL build with the {format} driver"
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // Which drivers may open a dataset: GDAL's driver de-registration (`GDALDeregisterDriver`) and the
 // allowed drivers of `GDALOpenEx`, for code that opens untrusted files.

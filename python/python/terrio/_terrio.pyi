@@ -2117,6 +2117,7 @@ def suggested_grid(
     gcp_method: str = "auto",
     rpc: Mapping[str, str] | None = None,
     rpc_options: Mapping[str, str] | None = None,
+    transform_options: Mapping[str, str] | None = None,
 ) -> tuple[tuple[float, float, float, float, float, float], int, int]: ...
 def warped_vrt_type(
     src_type: str,
@@ -2170,6 +2171,7 @@ class RegionWarp:
         source_extra: int | None = None,
         sample_steps_all: bool = False,
         resolve_working_type: bool = False,
+        transform_options: Mapping[str, str] | None = None,
     ) -> RegionWarp: ...
     def source_window(self, region: _Window) -> _Window | None: ...
     def warp(

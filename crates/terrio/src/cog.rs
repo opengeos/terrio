@@ -9681,7 +9681,7 @@ mod tests {
         let src = src.to_str().unwrap().to_string();
         let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
         let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
-        crate::par::alone(120, move || {
+        crate::par::alone_on(4, 120, move || {
             LazyRaster::open(&src).unwrap().write(&free_path, &options).unwrap();
             let written = {
                 let _limit = crate::vsi::tests::RssLimit::set(64 << 20);

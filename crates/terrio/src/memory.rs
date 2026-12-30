@@ -958,7 +958,8 @@ pub(crate) mod codec {
             let (raster, has_nodata) = crate::drivers::esri_ascii_legacy::parse_with_nodata(Cursor::new(&bytes), "")?;
             return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, has_nodata)));
         }
-        let driver = vector_driver(&bytes, name).ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized")))?;
+        let driver = vector_driver(&bytes, name)
+            .ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized{}", crate::formats::vendor_sdk_note(name))))?;
         // The content may have chosen the driver from past the bytes the allow-list judged.
         crate::formats::check_driver_allowed(driver.name(), name, Kind::Vector)?;
         if matches!(driver, VectorDriver::KML | VectorDriver::KMZ) {

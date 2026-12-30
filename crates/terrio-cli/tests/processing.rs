@@ -1212,3 +1212,83 @@ fn a_sort_between_geoparquet_files_keeps_the_types_of_the_columns() {
         assert_eq!(got.list_types.len(), 1, "{name}");
     }
 }
+
+/// Issue 2482: a transformer option that `warp` does not read was ignored, a misspelt safeguard too.
+#[test]
+fn warp_refuses_transformer_options_it_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("dem.asc"), "ncols 3\nnrows 3\nxllcorner 10\nyllcorner 45\ncellsize 1\n1 2 3\n4 5 6\n7 8 9\n").unwrap();
+    let warp = |to: &str| run(&["warp", "dem.asc", "out.tif", "--s-srs", "EPSG:4326", "--t-srs", "EPSG:3857", "--to", to], d);
+    for to in ["COORDINATE_OPERATION=+proj=noop", "ONLYBEST=YES", "NOT_AN_OPTION=1"] {
+        let output = warp(to);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && stderr.contains("unsupported transformer option"), "{to}: {stderr}");
+        assert!(!d.join("out.tif").exists(), "{to}");
+    }
+    for to in ["only_best=YES", "ALLOW_BALLPARK=NO", "method=geotransform", "RPC_HEIGHT=100"] {
+        let output = warp(to);
+        assert!(output.status.success(), "{to}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// A misspelt `METHOD`, or one the source has no georeferencing for, was ignored, and so were the GCP
+/// methods.
+#[test]
+fn warp_method_picks_the_georeferencing_of_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("dem.asc"), "ncols 3\nnrows 3\nxllcorner 10\nyllcorner 45\ncellsize 1\n1 2 3\n4 5 6\n7 8 9\n").unwrap();
+    // Five GCPs no affine transformation fits.
+    let points =
+        [(0.0, 0.0, 10.0, 45.0), (60.0, 0.0, 10.6, 45.02), (60.0, 50.0, 10.62, 44.5), (0.0, 50.0, 9.98, 44.51), (30.0, 25.0, 10.33, 44.77)];
+    let config = terrio::raster::RasterConfig {
+        cols: 60,
+        rows: 50,
+        bands: 1,
+        data_type: terrio::DataType::F32,
+        crs: terrio::raster::CrsInfo::from_epsg(4326),
+        ..Default::default()
+    };
+    let raster = terrio::raster::Raster::from_data(config, (0..3000).map(f64::from).collect()).unwrap();
+    let options = terrio::RasterWriteOptions {
+        gcps: points.map(|(pixel, line, x, y)| terrio::Gcp { pixel, line, x, y, ..Default::default() }).to_vec(),
+        ..Default::default()
+    };
+    terrio::write_raster_dataset(&terrio::RasterDataset::new(raster, false), d.join("gcp.tif").to_str().unwrap(), &options).unwrap();
+    let warp = |input: &str, out: &str, options: &[&str]| {
+        run(&[&["warp", input, out, "--s-srs", "EPSG:4326", "--t-srs", "EPSG:3857"], options].concat(), d)
+    };
+    let refused = |input: &str, options: &[&str], message: &str| {
+        let output = warp(input, "refused.tif", options);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && stderr.contains(message), "{input} {options:?}: {stderr}");
+        assert!(!d.join("refused.tif").exists(), "{input} {options:?}");
+    };
+    refused("dem.asc", &["--to", "METHOD=RPCC"], "unsupported METHOD 'RPCC' (supported: GEOTRANSFORM, ");
+    refused("dem.asc", &["--to", "SRC_METHOD=NO_GEOTRANSFORM"], "unsupported METHOD");
+    refused("dem.asc", &["--to", "METHOD=GCP_TPS"], "has no GCPs");
+    refused("gcp.tif", &["--to", "METHOD=GEOTRANSFORM"], "has no geotransform");
+    refused("gcp.tif", &["--tps", "--to", "METHOD=GCP_POLYNOMIAL"], "excludes");
+    // Every source is placed by its own geotransform.
+    let two = |second: &str| {
+        run(&["warp", "dem.asc", second, "two.tif", "--s-srs", "EPSG:4326", "--t-srs", "EPSG:4326", "--to", "METHOD=GEOTRANSFORM"], d)
+    };
+    assert!(String::from_utf8_lossy(&two("gcp.tif").stderr).contains("gcp.tif has no geotransform") && !d.join("two.tif").exists());
+    std::fs::write(d.join("east.asc"), "ncols 3\nnrows 3\nxllcorner 13\nyllcorner 45\ncellsize 1\n1 2 3\n4 5 6\n7 8 9\n").unwrap();
+    assert!(two("east.asc").status.success());
+    assert_eq!(terrio::open_raster(d.join("two.tif").to_str().unwrap()).unwrap().raster.cols, 6);
+
+    let warped = |out: &str, options: &[&str]| {
+        let output = warp("gcp.tif", out, options);
+        assert!(output.status.success(), "{options:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let ds = terrio::open_raster(d.join(out).to_str().unwrap()).unwrap();
+        format!("{:?} {:?}", ds.geo_transform(), ds.raster.data)
+    };
+    let default = warped("default.tif", &[]);
+    let tps = warped("tps.tif", &["--to", "METHOD=GCP_TPS"]);
+    assert!(tps == warped("flag.tif", &["--tps"]) && tps != default);
+    // GDAL's choice for 5 GCPs is the homography.
+    assert!(default == warped("homography.tif", &["--to", "METHOD=GCP_HOMOGRAPHY"]));
+    assert!(default != warped("polynomial.tif", &["--to", "METHOD=GCP_POLYNOMIAL"]));
+}

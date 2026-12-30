@@ -2245,10 +2245,11 @@ mod tests {
     /// The tunnels a [`serve_connect_proxy`] proxy saw: target, method and body length.
     type Tunnels = Arc<Mutex<Vec<(String, String, usize)>>>;
 
-    /// A loopback HTTP proxy standing in for Amazon's endpoints: for each tunnel a client opens
-    /// (`CONNECT host:port`), it reads the request inside it with its body, records the target, the
-    /// method and the body's length, and answers `answer(target)`, a whole response. No name is
-    /// resolved and the machine is not left.
+    /// A loopback HTTP proxy standing in for Amazon's endpoints: it handles both `CONNECT` tunnels
+    /// and forwarded plain-HTTP requests (absolute-form, as ureq 3.6.1+ sends per RFC 9112 section
+    /// 3.2.2), reads the request with its body, records the target (`host:port`), the method and
+    /// the body's length, and answers `answer(target)`, a whole response. No name is resolved and
+    /// the machine is not left.
     fn serve_connect_proxy(answer: impl Fn(&str) -> String + Send + 'static) -> (String, Tunnels) {
         fn head(reader: &mut impl BufRead) -> Vec<String> {
             let mut lines = Vec::new();
@@ -2269,10 +2270,25 @@ mod tests {
                 let Ok(mut stream) = stream else { continue };
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let connect = head(&mut reader);
-                let target = connect.first().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
-                let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
-                let request = head(&mut reader);
+                let first = head(&mut reader);
+                let mut parts = first.first().map(String::as_str).unwrap_or("").split_whitespace();
+                let first_method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("");
+                let (target, request) = if first_method == "CONNECT" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    (raw_target.to_string(), head(&mut reader))
+                } else {
+                    let target = raw_target
+                        .parse::<ureq::http::Uri>()
+                        .ok()
+                        .and_then(|uri| {
+                            let host = uri.host()?;
+                            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+                            Some(format!("{host}:{port}"))
+                        })
+                        .unwrap_or_else(|| raw_target.to_string());
+                    (target, first)
+                };
                 let method = request.first().and_then(|l| l.split_whitespace().next()).unwrap_or("").to_string();
                 let length = request
                     .iter()

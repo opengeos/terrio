@@ -421,6 +421,24 @@ def _gcp_args(gcps: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# The RPC options terrio's warp takes. GDAL, and so rasterio, ignores the others.
+_RPC_OPTION_NAMES = frozenset(
+    "RPC_" + name
+    for name in (
+        "HEIGHT",
+        "HEIGHT_SCALE",
+        "DEM",
+        "DEMINTERPOLATION",
+        "DEM_MISSING_VALUE",
+        "DEM_SRS",
+        "DEM_APPLY_VDATUM_SHIFT",
+        "PIXEL_ERROR_THRESHOLD",
+        "MAX_ITERATIONS",
+        "FOOTPRINT",
+    )
+)
+
+
 def _rpc_args(rpcs: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     """The RPC arguments of terrio's warp: GDAL's RPC items and the RPC transformer options.
 
@@ -434,8 +452,35 @@ def _rpc_args(rpcs: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     from terrio.rio.transform import _rpc_items, _rpc_options
 
-    opts = {k: v for k, v in kwargs.items() if str(k).upper().startswith("RPC_")}
+    opts = {k: v for k, v in kwargs.items() if str(k).upper() in _RPC_OPTION_NAMES}
     return {"rpc": _rpc_items(rpcs), "to": _rpc_options(opts)}
+
+
+def _operation_args(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The coordinate operation options (`ALLOW_BALLPARK`, `ONLY_BEST`, `PROMOTE_TO_3D`).
+
+    Args:
+        kwargs: GDAL transformer and warp options.
+
+    Returns:
+        dict: The options. The warp refuses a value that is not a boolean, which GDAL reads as
+            true, so that a misspelt one is not lost.
+
+    Raises:
+        ValueError: For `COORDINATE_OPERATION`, which GDAL applies and terrio has no equivalent of.
+    """
+    out = {}
+    for k, v in kwargs.items():
+        key, value = str(k).upper(), str(v).strip().upper()
+        if key == "COORDINATE_OPERATION":
+            raise ValueError("terrio.rio does not support COORDINATE_OPERATION")
+        # ONLY_BEST=AUTO is GDAL's default.
+        if key in ("ALLOW_BALLPARK", "ONLY_BEST", "PROMOTE_TO_3D") and (key, value) != (
+            "ONLY_BEST",
+            "AUTO",
+        ):
+            out[key] = value
+    return out
 
 
 def _warp_extras(kwargs: dict[str, Any]) -> dict[str, str]:
@@ -497,7 +542,7 @@ def calculate_default_transform(
         src_geoloc_array: Unsupported.
         **kwargs: Transformer options: `MAX_GCP_ORDER`, `SRC_METHOD` (`GCP_POLYNOMIAL`, `GCP_TPS` or
             `GCP_HOMOGRAPHY`) with GCPs; GDAL's `RPC_*` options (`RPC_HEIGHT`, `RPC_DEM`...)
-            with RPCs.
+            with RPCs; `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
 
     Returns:
         tuple: `(transform, width, height)`.
@@ -533,6 +578,7 @@ def calculate_default_transform(
         # GDAL does not reproject a source with no CRS: its geotransform is in the target CRS.
         # Bounds of pixels and lines (no geotransform) place nothing, and a CRS stays required.
         src_crs = dst_crs
+    operation = _operation_args(kwargs)
     if rpcs is not None:
         rpc_kw = _rpc_args(rpcs, kwargs)
         gt, w, h = _terrio.suggested_grid(
@@ -543,10 +589,17 @@ def calculate_default_transform(
             _crs_text(dst_crs),
             rpc=rpc_kw["rpc"],
             rpc_options=rpc_kw["to"],
+            transform_options=operation,
         )
     else:
         gt, w, h = _terrio.suggested_grid(
-            int(width), int(height), t.to_gdal(), _crs_text(src_crs), _crs_text(dst_crs), **gcp_kw
+            int(width),
+            int(height),
+            t.to_gdal(),
+            _crs_text(src_crs),
+            _crs_text(dst_crs),
+            transform_options=operation,
+            **gcp_kw,
         )
     aff = Affine.from_gdal(*gt)
     out_w, out_h = int(w), int(h)
@@ -1127,6 +1180,8 @@ def _reproject_band(
         )
     if rpc_kw:
         rw_extra.update(rpc=rpc_kw["rpc"], rpc_options=rpc_kw["to"])
+    if operation := _operation_args(kwargs):
+        rw_extra["transform_options"] = operation
     rw = _terrio.RegionWarp(
         (src_w, src_h),
         src_transform.to_gdal(),
@@ -1360,7 +1415,8 @@ def reproject(
         **kwargs: GDAL transformer options: `MAX_GCP_ORDER` and `SRC_METHOD` (`GCP_POLYNOMIAL`,
             `GCP_TPS` or `GCP_HOMOGRAPHY`) with GCPs; `RPC_HEIGHT`, `RPC_HEIGHT_SCALE`, `RPC_DEM`
             (warped with exact transformations, as rasterio), `RPC_DEMINTERPOLATION`,
-            `RPC_DEM_MISSING_VALUE` and the other `RPC_*` options with RPCs; the warp options
+            `RPC_DEM_MISSING_VALUE` and the other `RPC_*` options with RPCs; `ALLOW_BALLPARK`,
+            `ONLY_BEST` and `PROMOTE_TO_3D`; the warp options
             `SOURCE_EXTRA` and `SAMPLE_STEPS`. Other options are unused.
 
     Returns:
@@ -1614,6 +1670,7 @@ def reproject(
         **gcp_kw,
         **rpc_kw,
     )
+    common["to"] = {**_operation_args(kwargs), **rpc_kw.get("to", {})}
     tracker = (
         _ProgressTracker(progress) if (progress is not None and (dst_alpha or dst_masked)) else None
     )

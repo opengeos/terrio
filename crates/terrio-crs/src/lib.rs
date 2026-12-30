@@ -4524,6 +4524,17 @@ impl Transformer {
     /// `min_x > max_x` are not produced.
     /// Counts above 65,536 interior points per edge are refused to bound computation time.
     pub fn transform_bounds_densified(&self, b: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
+        self.transform_bounds_inner(b, densify, false)
+    }
+
+    /// Transform bounds with `densify` interior points per edge, propagating failures of strict
+    /// coordinate-operation policy at the sampled points. Projection-domain misses are omitted.
+    /// Synthetic pole and antimeridian probes do not report failures.
+    pub fn transform_bounds_densified_checked(&self, b: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
+        self.transform_bounds_inner(b, densify, true)
+    }
+
+    fn transform_bounds_inner(&self, b: (f64, f64, f64, f64), densify: usize, checked: bool) -> Result<(f64, f64, f64, f64)> {
         let steps = densify.checked_add(1).ok_or_else(|| Error::Crs("densify count is too large".into()))?;
         if densify > 65_536 {
             return Err(Error::Crs("densify count must not exceed 65536 interior points per edge".into()));
@@ -4538,7 +4549,11 @@ impl Transformer {
             let x = b.0 + (b.2 - b.0) * t;
             let y = b.1 + (b.3 - b.1) * t;
             for (edge, (px, py)) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)].into_iter().enumerate() {
-                if let Ok((tx, ty)) = self.transform(px, py)
+                let point = match self.transform(px, py) {
+                    Err(err) if checked && !matches!(err, Error::Crs(_)) => return Err(err),
+                    point => point,
+                };
+                if let Ok((tx, ty)) = point
                     && tx.is_finite()
                     && ty.is_finite()
                 {
@@ -4844,6 +4859,7 @@ mod tests {
         assert!(t.bounds_probe_forward(0.0, 0.0, p).is_some());
         t.policy.only_best = true;
         assert!(matches!(t.transform(0.0, 0.0), Err(Error::MissingGrid(_))));
+        assert!(matches!(t.transform_bounds_densified_checked((-1e4, -1e4, 1e4, 1e4), 2), Err(Error::MissingGrid(_))));
         assert_ne!(t.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & 2, 0);
     }
 

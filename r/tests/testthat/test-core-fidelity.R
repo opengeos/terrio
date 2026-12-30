@@ -197,4 +197,21 @@ test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   fill_r <- tr_fill_nodata(r_fill, max_distance = 1)
   fill_cli <- tr_raster(cli_fill_tif)
   expect_equal(tr_read(fill_r), tr_read(fill_cli), tolerance = 1e-6)
+
+  # 8. tr_polygonize vs terrio polygonize
+  poly_src_tif <- tempfile(fileext = ".tif")
+  cli_poly_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(c(poly_src_tif, cli_poly_fgb)), add = TRUE)
+  r_poly <- tr_raster(
+    matrix(c(1, 1, 2, 1, 1, 2, 3, 3, 3), 3, 3, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 3),
+    crs = "EPSG:32610",
+    datatype = "int16"
+  )
+  tr_write(r_poly, poly_src_tif)
+  expect_identical(system2(cli, c("polygonize", shQuote(poly_src_tif), shQuote(cli_poly_fgb), "--field", "v")), 0L)
+  poly_r <- tr_polygonize(r_poly, field_name = "v")
+  poly_cli <- tr_vector(cli_poly_fgb)
+  expect_identical(nrow(as.data.frame(poly_r)), nrow(as.data.frame(poly_cli)))
+  expect_identical(sort(as.data.frame(poly_r)$v), sort(as.data.frame(poly_cli)$v))
 })

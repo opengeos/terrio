@@ -367,6 +367,19 @@ impl Default for RpcOptions {
 }
 
 impl RpcOptions {
+    /// The options [`Self::from_options`] reads.
+    pub(crate) const NAMES: [&'static str; 9] = [
+        "RPC_HEIGHT",
+        "RPC_HEIGHT_SCALE",
+        "RPC_DEM",
+        "RPC_DEMINTERPOLATION",
+        "RPC_DEM_MISSING_VALUE",
+        "RPC_DEM_SRS",
+        "RPC_DEM_APPLY_VDATUM_SHIFT",
+        "RPC_PIXEL_ERROR_THRESHOLD",
+        "RPC_MAX_ITERATIONS",
+    ];
+
     /// Options from GDAL's transformer options (`RPC_HEIGHT=...`, as `gdalwarp -to` takes them).
     /// Options not about RPCs are ignored.
     ///
@@ -1592,6 +1605,18 @@ pub(crate) mod tests {
         let (h_plain, _) = t.height_at(-179.5, 0.0);
         assert_eq!(h_wrapped, h_plain, "180.5 wraps to -179.5 in the DEM");
         assert!(h_wrapped.is_some());
+    }
+
+    /// `NAMES` are the options `from_options` reads: one of two values of each is refused or
+    /// changes the defaults.
+    #[test]
+    fn option_names_are_those_read() {
+        let defaults = format!("{:?}", RpcOptions::default());
+        for name in RpcOptions::NAMES {
+            let ignored =
+                |value: &str| RpcOptions::from_options(&[(name.to_string(), value.into())]).is_ok_and(|o| format!("{o:?}") == defaults);
+            assert!(!ignored("no") || !ignored("cubic"), "{name} is ignored");
+        }
     }
 
     #[test]

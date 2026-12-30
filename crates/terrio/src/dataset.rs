@@ -2156,6 +2156,8 @@ fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback
     let shown = vfs::shown_local_path(path);
     let message = raster_err.to_string();
     let already_named = message.contains(&format!("'{shown}': format not recognized"));
+    // No fallback reads a format that needs a vendor's SDK.
+    let with_fallback_hint = with_fallback_hint && crate::formats::vendor_sdk_note(path).is_empty();
     Error::Unsupported(match (with_fallback_hint, already_named) {
         (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection"),
         (true, false) => format!(
@@ -2315,6 +2317,10 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
     if RasterDriver::for_extension(path) == Some(RasterDriver::GTiff) {
         return crate::geotiff::read_geotiff(Path::new(path));
     }
+    let unrecognized = || {
+        let (shown, note) = (vfs::shown_local_path(path), crate::formats::vendor_sdk_note(path));
+        Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers{note}"))
+    };
     let ((raster, declared), driver) = match RasterDriver::for_extension(path) {
         Some(driver)
             if matches!(
@@ -2331,17 +2337,17 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
         }
         None if wbraster_fallback_allowed() => {
             let driver = crate::drivers::declared_header::detect_legacy(path)?.ok_or_else(|| {
-                crate::raster::RasterError::UnknownFormat(format!(".{}", crate::formats::extension(path).unwrap_or_default()))
+                if !crate::formats::vendor_sdk_note(path).is_empty() {
+                    return unrecognized();
+                }
+                crate::raster::RasterError::UnknownFormat(format!(".{}", crate::formats::extension(path).unwrap_or_default())).into()
             })?;
             // Found by its content or the files beside it: read only if its driver is allowed.
             crate::drivers::check_recognised(driver, path)?;
             crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
             (read_legacy_raster(path, driver, true)?, driver)
         }
-        None => {
-            let shown = vfs::shown_local_path(path);
-            return Err(Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers")));
-        }
+        None => return Err(unrecognized()),
     };
     let mut ds = crate::drivers::nodata::finish(path, driver, raster, declared);
     crate::drivers::nodata::apply_pam(path, &mut ds);
@@ -4792,6 +4798,47 @@ mod tests {
         std::fs::write(&vrt, format!(r#"<VRTDataset rasterXSize="4" rasterYSize="4">{band}</VRTDataset>"#)).unwrap();
         let error = crate::open_raster(vrt.to_str().unwrap()).err().unwrap().to_string();
         assert!(error.contains("absent.tif") && !error.contains("source.vrt"), "{error}");
+    }
+
+    /// A file of a format only a vendor's SDK reads is refused with what to do instead, and not with
+    /// an option that would not help.
+    // Without the GDAL backend: with it, what terrio refuses goes on to GDAL (gdal_fallback).
+    #[cfg(not(feature = "gdal"))]
+    #[test]
+    fn formats_that_need_a_vendor_sdk_are_refused_with_a_way_to_convert_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = |name: &str, any: bool| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"\x65\x02\x01\x01 not a dataset").unwrap();
+            let path = path.to_str().unwrap();
+            let error = if any { crate::open(path).err() } else { crate::open_raster(path).err() };
+            let error = error.unwrap();
+            assert!(matches!(error, crate::Error::Unsupported(_)), "{error}");
+            error.to_string()
+        };
+        for any in [true, false] {
+            for (name, format) in [("a.ecw", "ECW"), ("A.ECW", "ECW"), ("a.sid", "MrSID")] {
+                let shown = message(name, any);
+                assert!(
+                    shown.contains(&format!("{name}': format not recognized by terrio's drivers: {format} is a proprietary")),
+                    "{shown}"
+                );
+                assert!(shown.ends_with(&format!("a GDAL build with the {format} driver")), "{shown}");
+                assert_eq!(shown.matches("not recognized").count(), 1, "{shown}");
+            }
+            assert!(!message("a.unknown", any).contains("proprietary"));
+            // The fallbacks that detect a format by its content do not find one either.
+            for option in ["TERRIO_WBRASTER_FALLBACK", "TERRIO_WBVECTOR_FALLBACK"] {
+                for name in ["a.ecw", "a.sid"] {
+                    let expected = message(name, any);
+                    crate::config::push_scope([(option.to_string(), Some("YES".to_string()))].into());
+                    let shown = message(name, any);
+                    crate::config::pop_scope();
+                    assert_eq!(shown, expected, "{option}");
+                }
+            }
+        }
+        assert!(message("a.unknown", true).contains("TERRIO_WBVECTOR_FALLBACK"));
     }
 
     /// Catches an unrecognized local file whose name matches a location spelling with userinfo

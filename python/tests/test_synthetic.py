@@ -586,6 +586,20 @@ def test_warp_refuses_unsupported_warp_options():
             terrio.warp(r, wo=wo)
 
 
+def test_warp_refuses_transformer_options_it_does_not_read():
+    """An unknown key of `to` is an error, like one of `wo`, not a lost safeguard."""
+    r = terrio.Raster.from_array(
+        np.ones((6, 8), dtype="float32"), (0.0, 30.0, 0.0, 180.0, 0.0, -30.0), crs="EPSG:32610"
+    )
+    for name in ["COORDINATE_OPERATION", "NOT_AN_OPTION", "ONLYBEST"]:
+        with pytest.raises(
+            terrio.InvalidArgumentError, match=f"unsupported transformer option '{name}'"
+        ):
+            terrio.warp(r, t_srs="EPSG:4326", to={name: "YES"})
+    for to in [{"only_best": "YES"}, {"ALLOW_BALLPARK": "NO"}, {"RPC_HEIGHT": "10"}, {}]:
+        assert terrio.warp(r, t_srs="EPSG:4326", to=to).read(1).size
+
+
 def test_warp_option_cutline_all_touched_is_the_keyword():
     """`wo={"CUTLINE_ALL_TOUCHED": ...}` sets what `cutline_all_touched` does."""
     r = terrio.Raster.from_array(
