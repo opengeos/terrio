@@ -73,6 +73,50 @@ pub(crate) fn names_a_container(path: &str) -> bool {
     if path[end..].starts_with('/') { !name.contains(NOT_IN_STORE_NAMES) } else { password_end(name).is_none() }
 }
 
+/// The prefixes of Azure Blob Storage names, whose first component can be a blob of the root container.
+const AZURE_BLOB_PREFIXES: [&str; 4] = ["az://", "azure://", "/vsiaz/", "/vsiaz_streaming/"];
+
+/// Whether the name that starts at `authority` in `text` is a blob of Azure's root container that
+/// holds an `@` (`/vsiaz/logo@2x.png`), as [`names_a_container`] reads it: its first component,
+/// which ends at `end`, is also its last and holds no `user:password@`.
+///
+/// The name can stand in a message or a subdataset name, where a `/` after its end does not continue
+/// it: it ends at the quote or brace that closes the one before it, at a `: `, or at a `:` before the
+/// `/` (`HDF5:/vsiaz/logo@2x.h5://group`), which no container name holds.
+fn names_a_root_blob(text: &str, authority: usize, end: usize) -> bool {
+    let component = &text[authority..end];
+    let Some(before) = AZURE_BLOB_PREFIXES.iter().find_map(|prefix| text[..authority].strip_suffix(prefix)) else { return false };
+    let previous = before.chars().next_back();
+    // `baz://` is another scheme.
+    if text[..authority].ends_with("://") && previous.is_some_and(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return false;
+    }
+    let Some(after) = userinfo_end(component).filter(|_| password_end(component).is_none()) else { return false };
+    let rest = &component[after..];
+    // Walk back past VSI wrappers (`/vsicurl/`, `/vsicache/`, `/vsigzip/`, `/vsisubfile/...,`)
+    // so `/vsizip/{/vsicurl//vsiaz/logo@2x.zip}/a.tif` still sees its opening `{` or quote.
+    let mut enclosing = before;
+    loop {
+        if let Some(prefix) = ["/vsicurl/", "/vsicache/", "/vsigzip/"].iter().find_map(|w| enclosing.strip_suffix(w)) {
+            enclosing = prefix;
+        } else if let Some(prefix) = enclosing.strip_suffix(',')
+            && let Some((head, spec)) = prefix.rsplit_once("/vsisubfile/")
+            && !spec.is_empty()
+            && spec.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        {
+            enclosing = head;
+        } else {
+            break;
+        }
+    }
+    let closed = match enclosing.chars().next_back() {
+        Some(quote @ ('"' | '\'' | '`')) => rest.contains(quote),
+        Some('{') => rest.contains('}'),
+        _ => false,
+    };
+    !text[end..].starts_with('/') || closed || rest.contains(": ") || rest.ends_with(':')
+}
+
 /// The offset after the `user:password@` that starts `component`, if one does.
 fn password_end(component: &str) -> Option<usize> {
     let end = userinfo_end(component)?;
@@ -90,7 +134,8 @@ fn userinfo_end(component: &str) -> Option<usize> {
 /// schemeless locations such as `/vsiaz/…?sig=`. Raw whitespace in malformed userinfo is retained
 /// through the `@` for conservative redaction, avoiding password fragments. An unencoded
 /// `/`, `?` or `#` ends the authority; percent-encode those characters in passwords. An `@`
-/// in a path is not userinfo.
+/// in a path is not userinfo, nor is one in a blob of Azure's root container
+/// (`/vsiaz/logo@2x.png`), unless it is written as `user:password@`.
 pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
     // The routing marker of Azure bearer-token URLs is removed wherever a URL appears in the text.
     #[cfg(remote)]
@@ -111,14 +156,16 @@ pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
         // Raw spaces can occur in malformed userinfo in an error; stopping there would
         // retain password fragments. Prefer conservative redaction until a URL delimiter.
         let end = url[authority..].find(['/', '?', '#']).map_or(url.len(), |end| authority + end);
-        if let Some(after) = userinfo_end(&url[authority..end]) {
+        if let Some(after) = userinfo_end(&url[authority..end])
+            && !names_a_root_blob(url, authority, end)
+        {
             redacted.push_str(&url[copied..authority]);
             copied = authority + after;
         }
         // The first component of an Azure name can be the account, and the next one the container.
         // It can be a directory of a blob too, whose `@` is kept unless a `user:password@` is written.
-        let azure = ["az://", "azure://", "/vsiaz/", "/vsiaz_streaming/", "/vsiadls/", "/vsiadls_streaming/"];
-        if url[end..].starts_with('/') && azure.iter().any(|prefix| url[..authority].ends_with(prefix)) {
+        let mut azure = AZURE_BLOB_PREFIXES.iter().chain(&["/vsiadls/", "/vsiadls_streaming/"]);
+        if url[end..].starts_with('/') && azure.any(|prefix| url[..authority].ends_with(prefix)) {
             let next = end + 1;
             let end = url[next..].find(['/', '?', '#', '\'', '"', '`']).map_or(url.len(), |end| next + end);
             if let Some(after) = password_end(&url[next..end]) {
@@ -1055,6 +1102,63 @@ mod tests {
         assert_eq!(super::redact_url(r"\\?\C:\data\a.tif?sig=PRIVATE"), r"\\?\C:\data\a.tif?<redacted>");
         // A `?` inside a URL fragment never shortens the URL rule's redaction.
         assert_eq!(super::redact_url("https://h/a#frag?sig=PRIVATE"), "https://h/a#<redacted>");
+    }
+
+    #[test]
+    fn a_root_container_blob_is_named_with_its_at_sign() {
+        for prefix in super::AZURE_BLOB_PREFIXES {
+            for name in [
+                format!("{prefix}logo@2x.png"),
+                format!("{prefix}logo%402x.png"),
+                format!("cannot write to '{prefix}logo@2x.png': only local outputs are supported"),
+                format!("'{prefix}a@2x.png' and '{prefix}b@2x.png' are the same"),
+                format!("{prefix}logo@2x.png: HTTP: http://h/account/logo@2x.png: status 404"),
+                format!("'{prefix}logo@2x.png': HTTP: http://h/account/logo@2x.png: status 404"),
+                format!("NETCDF:\"{prefix}a@2x.nc\":/group/v"),
+                format!("HDF5:{prefix}a@2x.h5://group/ds"),
+                format!("NETCDF:{prefix}a@2x.nc:/group/v"),
+                format!("/vsizip/{{{prefix}a@2x.zip}}/a.tif"),
+                format!("/vsizip/{{/vsicurl/{prefix}a@2x.zip}}/a.tif"),
+                format!("/vsizip/{{/vsisubfile/0_10,{prefix}a@2x.zip}}/a.tif"),
+                format!("'/vsicurl/{prefix}a@2x.png' and '/vsicurl/{prefix}b@2x.png'"),
+            ] {
+                assert_eq!(super::redact_url(&name), name);
+            }
+            for (name, shown) in [
+                ("logo@2x.png?sig=FAKE", "logo@2x.png?<redacted>"),
+                ("user:FAKE@c", "c"),
+                ("user%3AFAKE%40c", "c"),
+                ("user:FA@KE@c", "c"),
+                ("user:FA KE@c", "c"),
+                ("user:FA'KE@c/a.tif", "c/a.tif"),
+                ("FAKE@c/a.tif", "c/a.tif"),
+                ("FAKE@c d/a.tif", "c d/a.tif"),
+                ("FAKE@c'd/a.tif", "c'd/a.tif"),
+                ("FAKE@c:443/a.tif", "c:443/a.tif"),
+                ("FAKE%40c/a@b.tif", "c/a@b.tif"),
+            ] {
+                assert_eq!(super::redact_url(&format!("{prefix}{name}")), format!("{prefix}{shown}"));
+            }
+            assert_eq!(super::redact_url(&format!("/vsicurl/{prefix}FAKE@c d/a.tif")), format!("/vsicurl/{prefix}c d/a.tif"));
+            assert_eq!(
+                super::redact_url(&format!("/vsizip/{{/vsicurl/{prefix}FAKE@c/a.zip}}/a.tif")),
+                format!("/vsizip/{{/vsicurl/{prefix}c/a.zip}}/a.tif")
+            );
+            assert_eq!(
+                super::redact_url(&format!("/vsizip/{{/vsicurl/{prefix}user:FAKE@a.zip}}/a.tif")),
+                format!("/vsizip/{{/vsicurl/{prefix}a.zip}}/a.tif")
+            );
+        }
+        // Only Azure has a root container, and `baz` is another scheme.
+        for (name, shown) in [
+            ("/vsis3/FAKE@b", "/vsis3/b"),
+            ("gs://FAKE@b", "gs://b"),
+            ("/vsiadls/FAKE@c", "/vsiadls/c"),
+            ("https://FAKE@h", "https://h"),
+            ("baz://FAKE@h", "baz://h"),
+        ] {
+            assert_eq!(super::redact_url(name), shown);
+        }
     }
 
     #[test]
