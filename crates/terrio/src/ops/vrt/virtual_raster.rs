@@ -1289,7 +1289,8 @@ impl Reader {
     }
 
     /// The values of a source in a window of a level of the VRT, of size `level` (the VRT's own
-    /// size at full resolution). At an overview, the source's `DstRect` is scaled to the level,
+    /// size at full resolution): those of the part of the window it can reach, which comes first.
+    /// At an overview, the source's `DstRect` is scaled to the level,
     /// and the source is read from its own level of the same scale, or from the nearest finer one
     /// (full resolution at worst), its `SrcRect` scaled to it: the resampling below brings a
     /// finer level to the VRT's.
@@ -1300,38 +1301,55 @@ impl Reader {
         destination: BandWindow,
         retained: usize,
         batch: &mut BatchState<'_>,
-    ) -> Result<Vec<Option<f64>>> {
+    ) -> Result<(Window, Vec<Option<f64>>)> {
         let BandWindow { window, level, .. } = destination;
         if !valid_source_rect(src.dst_rect) || (!src.src_rect[0].is_nan() && !valid_source_rect(src.src_rect)) {
             return Err(invalid("invalid source/destination rectangle"));
         }
-        let mut retained_total = retained.checked_add(batch.cached_bytes).ok_or_else(working_overflow)?;
-        let mut out = match source_buffer(window, retained_total) {
-            Ok(out) => out,
-            Err(Error::ResourceLimit(_)) if batch.cached_bytes > 0 => {
-                batch.clear();
-                retained_total = retained;
-                source_buffer(window, retained_total)?
-            }
-            Err(e) => return Err(e),
-        };
         let full = (self.description.layout.width, self.description.layout.height);
         let dst = scaled_dst_rect(src.dst_rect, full, level);
         // GDAL's `VRTSimpleSource::GetSrcDstWindow()`: a request that misses the source's
         // destination rectangle leaves the source alone, unopened: a mosaic reads the windows
         // over its other sources when this one cannot be opened (a remote source that is down).
         if !dst_overlaps_window(dst, window) {
-            return Ok(out);
+            return Ok((Window::new(window.x, window.y, 0, 0), Vec::new()));
         }
         let source_key = self.source_key(&src.filename, src.relative_to_vrt);
         let source = self.source(&src.filename, src.relative_to_vrt)?;
         let orig_size = (source.width(), source.height());
         let overviews = if level != full { source.overviews() } else { Vec::new() };
+        let empty = || (Window::new(window.x, window.y, 0, 0), Vec::new());
         let Some(plan) = compute_source_area(src, element, full, level, dst, window, orig_size, &overviews)? else {
-            return Ok(out);
+            return Ok(empty());
+        };
+        let SourceAreaPlan { source_level, area, rect } = plan;
+        let src_rect = [rect[0] - area.x as f64, rect[1] - area.y as f64, rect[2], rect[3]];
+        let dst_rect = [dst[0] - window.x as f64, dst[1] - window.y as f64, dst[2], dst[3]];
+        let size = (window.width, window.height);
+        // Plan in the request's coordinates before narrowing the destination buffer. Rebasing
+        // the plan to a smaller window changes rounding at fractional source and destination edges.
+        let Some(footprint) = super::src_dst_window(
+            src_rect,
+            dst_rect,
+            (area.width, area.height),
+            src.resampling == Resampling::Nearest,
+            (0., 0., size.0 as f64, size.1 as f64),
+            size,
+        ) else {
+            return Ok(empty());
+        };
+        let part = Window::new(window.x + footprint.out_off.0, window.y + footprint.out_off.1, footprint.out_size.0, footprint.out_size.1);
+        let mut retained_total = retained.checked_add(batch.cached_bytes).ok_or_else(working_overflow)?;
+        let mut out = match source_buffer(part, retained_total) {
+            Ok(out) => out,
+            Err(Error::ResourceLimit(_)) if batch.cached_bytes > 0 => {
+                batch.clear();
+                retained_total = retained;
+                source_buffer(part, retained_total)?
+            }
+            Err(e) => return Err(e),
         };
         batch.prepare_source(&source_key, orig_size, &overviews, source);
-        let SourceAreaPlan { source_level, area, .. } = plan;
         let kernel = element.child("Kernel");
         let mask_band = reads_source_mask(element);
         let use_mask = uses_source_mask(element);
@@ -1419,7 +1437,7 @@ impl Reader {
             owned_ds = Some(source.read_window(area, &options)?);
         }
 
-        let ctx = SourceApply { src, element, destination, plan: &plan, dst, retained };
+        let ctx = SourceApply { src, element, destination, plan: &plan, footprint: &footprint, dst, retained };
         let res = match &owned_ds {
             Some(ds) => {
                 let ds_bytes = ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
@@ -1436,7 +1454,7 @@ impl Reader {
                 if owned_ds.is_none() {
                     batch.release(&batch_key);
                 }
-                Ok(out)
+                Ok((part, out))
             }
             Err(Error::ResourceLimit(_)) if batch.cached_bytes > 0 => {
                 // If resampling exceeded the working-set budget only while cached batch buffers
@@ -1451,7 +1469,7 @@ impl Reader {
                 let ds = owned_ds.as_ref().expect("single-band dataset exists");
                 let ds_bytes = ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
                 apply_source_dataset(source, ds, 0, Some(ds_bytes), &ctx, 0, &mut out)?;
-                Ok(out)
+                Ok((part, out))
             }
             Err(e) => {
                 if owned_ds.is_none() {
@@ -2056,6 +2074,7 @@ struct SourceApply<'a> {
     element: &'a xml::Element,
     destination: BandWindow,
     plan: &'a SourceAreaPlan,
+    footprint: &'a super::Window,
     dst: [f64; 4],
     retained: usize,
 }
@@ -2141,9 +2160,7 @@ fn apply_source_dataset(
     };
     let retained_for_read =
         retained_bytes_for_source_read(ctx.retained, cached_batch_bytes, owned_ds_bytes, data.is_some(), band_view.byte_len())?;
-    req.read_with_retained(window.width, window.height, out, retained_for_read, |v| {
-        Some(source_transform(src, v, ds.raster.data_type, output_type))
-    })
+    req.read_footprint(ctx.footprint, out, retained_for_read, |v| Some(source_transform(src, v, ds.raster.data_type, output_type)))
 }
 
 fn working_overflow() -> Error {
@@ -3032,7 +3049,7 @@ impl Reader {
             let destination = BandWindow { window, data_type: layout.data_type, level, resampled_composite };
             for (source, xml) in layout.sources.iter().zip(sources) {
                 let retained = self.retained_with_sources(&values, &out, &inputs)?;
-                let input = self.source_values(source, xml, destination, retained, &mut batch)?;
+                let (part, input) = self.source_values(source, xml, destination, retained, &mut batch)?;
                 if element.attr("subClass") == Some("VRTDerivedRasterBand") {
                     let transfer = element
                         .child("SourceTransferType")
@@ -3045,17 +3062,12 @@ impl Reader {
                         .and_then(|b| b.checked_add(retained))
                         .and_then(|b| n.checked_mul(std::mem::size_of::<f64>()).and_then(|n| b.checked_add(n)));
                     check_working_set_or_clear_batch(needed, &mut batch)?;
-                    let mut converted = Vec::new();
-                    fallible::reserve(&mut converted, n, "a VRT derived input")?;
-                    converted
-                        .extend(input.into_iter().map(|v| crate::ops::convert_value(v.unwrap_or(layout.nodata.unwrap_or(0.)), transfer)));
+                    let missing = crate::ops::convert_value(layout.nodata.unwrap_or(0.), transfer);
+                    let mut converted = fallible::filled(n, missing, "a VRT derived input")?;
+                    place(&input, part, window, &mut converted, |v| crate::ops::convert_value(v, transfer));
                     inputs.push(converted);
                 } else {
-                    for (dst, value) in out.iter_mut().zip(input) {
-                        if let Some(value) = value {
-                            *dst = value;
-                        }
-                    }
+                    place(&input, part, window, &mut out, |v| v);
                 }
             }
             if element.attr("subClass") == Some("VRTDerivedRasterBand") {
@@ -3071,6 +3083,21 @@ impl Reader {
             *value = crate::ops::convert_value(*value, data_type);
         }
         Ok(RasterData::from_f64_vec(data_type, values))
+    }
+}
+
+/// Places the values of `part` of `window` in the window's, `out`, but those a source leaves alone.
+fn place(values: &[Option<f64>], part: Window, window: Window, out: &mut [f64], value: impl Fn(f64) -> f64) {
+    if values.is_empty() {
+        return;
+    }
+    let first = (part.y - window.y) * window.width + part.x - window.x;
+    for (row, out) in values.chunks_exact(part.width).zip(out[first..].chunks_mut(window.width)) {
+        for (out, v) in out.iter_mut().zip(row) {
+            if let Some(v) = v {
+                *out = value(*v);
+            }
+        }
     }
 }
 
@@ -4599,6 +4626,108 @@ mod tests {
         let (doc, mut reader) = supplied_reader(&vrt(4, 4, &[band(1, "UInt16", "", &whole)]), vec![("a.tif", source)]);
         let _limit = TestWorkingSetLimit::set(40);
         assert!(plain(&mut reader, &doc).unwrap().is_none());
+    }
+
+    /// Of more sources than the reader keeps open, each is held where it lies, not over the whole
+    /// window: the values take the memory of one source's part, also where the sources overlap, lie
+    /// on part of a pixel, are scaled, or feed a function.
+    #[test]
+    fn sources_are_placed_where_they_lie() {
+        let (side, count) = (8, CACHED_SOURCES + 8);
+        let names = (0..count).map(|i| format!("{i}.tif")).collect::<Vec<_>>();
+        let tiles = || names.iter().map(|name| (name.as_str(), numbered_source(side, side, 1, DataType::U16, 0.).0)).collect::<Vec<_>>();
+        let value = |x: usize, y: usize| 1000. + (y * side + x) as f64;
+        let band =
+            |attributes: &str, sources: &str| format!(r#"<VRTRasterBand dataType="UInt16" band="1"{attributes}>{sources}</VRTRasterBand>"#);
+        let width = side * count;
+        let placed = |step: f64, size: f64| {
+            let rect = |i: usize| format!(r#"<DstRect xOff="{}" yOff="0" xSize="{size}" ySize="{side}"/>"#, i as f64 * step);
+            let source = |(i, name): (usize, &String)| {
+                format!(
+                    r#"<SimpleSource><SourceFilename>{name}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{side}" ySize="{side}"/>{}</SimpleSource>"#,
+                    rect(i)
+                )
+            };
+            names.iter().enumerate().map(source).collect::<String>()
+        };
+        let sheets = placed(side as f64, side as f64);
+        let (doc, mut reader) = supplied_reader(&vrt(width, side, &[band("", &sheets)]), tiles());
+        let expected = (0..width * side).map(|i| value(i % width % side, i / width)).collect::<Vec<_>>();
+        {
+            // The window's values twice over, and a few pixels of a source: a source's values over
+            // the whole window would take as much again.
+            let _limit = TestWorkingSetLimit::set(width * side * 20);
+            let read = reader.read_description(&doc, Window::full(width, side), &[1], (width, side), false).unwrap();
+            assert_eq!(read.to_f64_vec(), expected);
+        }
+
+        // Half over the source before, and squeezed to 5.5 pixels in steps of 6.25: a window's
+        // pixels are those of the whole.
+        for (step, size) in [(4., 8.), (6.25, 5.5)] {
+            for attributes in ["", r#" subClass="VRTDerivedRasterBand""#] {
+                let function = if attributes.is_empty() { "" } else { "<PixelFunctionType>sum</PixelFunctionType>" };
+                let sources = format!("{function}{}", placed(step, size));
+                let xml = vrt(width, side, &[band(attributes, &sources)]);
+                let (doc, mut reader) = supplied_reader(&xml, tiles());
+                let mut read = |x: usize, w: usize| {
+                    let window = Window::new(x, 0, w, side);
+                    reader.read_description(&doc, window, &[1], (width, side), false).unwrap().to_f64_vec()
+                };
+                let whole = read(0, width);
+                assert!(whole.iter().any(|v| *v >= 1000.));
+                for x in 0..width - 13 {
+                    let part = read(x, 13);
+                    assert!((0..13 * side).all(|i| part[i] == whole[i / 13 * width + x + i % 13]), "step {step}, from {x}");
+                }
+            }
+        }
+    }
+
+    /// GDAL 3.12.1 rounds the fractional average to 1140 before the scale and offset.
+    #[test]
+    fn a_fractional_average_keeps_the_request_rounding() {
+        let grid = Grid { width: 128, height: 128, geo_transform: [0., 1., 0., 128., 0., -1.] };
+        let mut data = vec![0u16; 128 * 128];
+        data[11 * 128 + 65..11 * 128 + 67].copy_from_slice(&[1496, 581]);
+        data[12 * 128 + 65..12 * 128 + 67].copy_from_slice(&[24, 232]);
+        let tile = crate::ops::build_raster_data(grid, RasterData::U16(data), 1, Some(0.), &Default::default()).unwrap();
+        let xml = r#"<VRTDataset rasterXSize="1024" rasterYSize="768">
+          <VRTRasterBand dataType="Float64" band="1"><NoDataValue>-9999</NoDataValue>
+            <ComplexSource resampling="average"><SourceFilename>tile.tif</SourceFilename><SourceBand>1</SourceBand>
+              <SrcRect xOff="0" yOff="0" xSize="128" ySize="128"/>
+              <DstRect xOff="114.25" yOff="420.5" xSize="116.5" ySize="130.75"/>
+              <NODATA>0</NODATA><ScaleRatio>0.75</ScaleRatio><ScaleOffset>1.25</ScaleOffset>
+            </ComplexSource>
+          </VRTRasterBand>
+        </VRTDataset>"#;
+        let (doc, mut reader) = supplied_reader(xml, vec![("tile.tif", tile.into())]);
+        let read = reader.read_description(&doc, Window::new(113, 121, 411, 345), &[1], (1024, 768), false).unwrap();
+        assert_eq!(read.to_f64_vec()[311 * 411 + 60], 856.25);
+    }
+
+    /// Preserve the whole-window nearest right edge when it falls on a pixel center.
+    #[test]
+    fn a_cropped_source_keeps_the_original_nearest_right_edge() {
+        let size = (4_546_128, 1);
+        let xml = r#"<VRTDataset rasterXSize="4546128" rasterYSize="1">
+          <VRTRasterBand dataType="Float64" band="1">
+            <ComplexSource><SourceFilename>tile.tif</SourceFilename><SourceBand>1</SourceBand>
+              <SrcRect xOff="0" yOff="0" xSize="53" ySize="1"/>
+              <DstRect xOff="4546064.4" yOff="0" xSize="53.1" ySize="1"/>
+              <ScaleRatio>2</ScaleRatio>
+            </ComplexSource>
+          </VRTRasterBand>
+        </VRTDataset>"#;
+        let (tile, _, _) = numbered_source(53, 1, 1, DataType::U16, 0.);
+        let (doc, mut reader) = supplied_reader(xml, vec![("tile.tif", tile)]);
+        let band = doc.root.child("VRTRasterBand").unwrap();
+        let source = band.child("ComplexSource").unwrap();
+        let window = Window::full(size.0, size.1);
+        let mut batch = BatchState::new(&reader, &doc, &[1], &[band], window, size);
+        let destination = BandWindow { window, data_type: DataType::F64, level: size, resampled_composite: false };
+        let (part, data) = reader.source_values(&doc.layout.bands[0].sources[0], source, destination, 0, &mut batch).unwrap();
+        assert_eq!(data.get(4_546_116 - part.x), Some(&Some(2104.)));
+        assert_eq!(data.get(4_546_117 - part.x).copied().flatten(), None);
     }
 
     /// A source refusing the plain copy's read of several bands leaves them to the composited
