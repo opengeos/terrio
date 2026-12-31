@@ -20,7 +20,8 @@ names to mosaic. Defaults to \code{NULL} (all arrays with at least two
 dimensions, plus their dimension indexing variables).}
 
 \item{overwrite}{Logical; when \code{FALSE} (default), refuse to replace an
-existing file or Zarr store at \code{dst}.}
+existing file or Zarr store at \code{dst}. Existing non-Zarr directories are
+never deleted even when \code{overwrite = TRUE}.}
 }
 \value{
 A lazy \code{terrio_mdim} dataset: in-process over \code{x} when \code{dst} is
@@ -43,8 +44,12 @@ snapshot is written to \code{dst} (staged beside \code{dst} when
 via \code{\link[=tr_multidim]{tr_multidim()}}.
 }
 \examples{
-z1 <- tempfile(fileext = ".zarr")
-z2 <- tempfile(fileext = ".zarr")
+d1 <- tempfile()
+d2 <- tempfile()
+dir.create(d1)
+dir.create(d2)
+z1 <- file.path(d1, "tile.zarr")
+z2 <- file.path(d2, "tile.zarr")
 r1 <- tr_raster(matrix(1:4, 2, 2),
                 ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
 r2 <- tr_raster(matrix(5:8, 2, 2),
@@ -52,6 +57,6 @@ r2 <- tr_raster(matrix(5:8, 2, 2),
 tr_write(r1, z1, driver = "Zarr")
 tr_write(r2, z2, driver = "Zarr")
 m <- tr_mosaic_multidim(c(z1, z2))
-dim(m[[tr_arrays(m)[1L]]])
-unlink(c(z1, z2), recursive = TRUE)
+dim(m[["/tile"]])
+unlink(c(d1, d2), recursive = TRUE)
 }

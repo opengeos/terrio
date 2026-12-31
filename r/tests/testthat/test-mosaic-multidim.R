@@ -58,6 +58,24 @@ test_that("tr_mosaic_multidim() mosaics coordinate-aligned tiles with last-wins 
   m_sub <- tr_mosaic_multidim(list(tr_multidim(s1), tr_multidim(s2)), arrays = "temp")
   expect_true("/temp" %in% tr_arrays(m_sub))
   expect_false("/extra" %in% tr_arrays(m_sub))
+
+  # Named list of raw NetCDF buffers must NOT be confused with a single Zarr store list
+  nc_raw1 <- tr_to_bytes(tr_multidim(s1))
+  nc_raw2 <- tr_to_bytes(tr_multidim(s2))
+  m_named_raw <- tr_mosaic_multidim(list(first = nc_raw1, second = nc_raw2))
+  expect_equal(unname(as.array(m_named_raw[["/temp"]])), expected, tolerance = 1e-12)
+
+  # Lazy hyperslab fetching: non-intersecting tile chunk is untouched until selected
+  s_clean <- .make_mdim_tile(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), x_coords = c(0, 1), y_coords = c(10, 11))
+  s_bad_chunk <- .make_mdim_tile(matrix(c(5, 6, 7, 8), 2, 2, byrow = TRUE), x_coords = c(2, 3), y_coords = c(10, 11))
+  s_bad_chunk[["temp/0.0"]] <- as.raw(0xFF)
+  m_lazy <- tr_mosaic_multidim(list(s_clean, s_bad_chunk))
+  expect_equal(
+    unname(as.array(tr_slice(m_lazy[["/temp"]], "x", 1L, 2L))),
+    matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE),
+    tolerance = 1e-12
+  )
+  expect_error(as.array(m_lazy[["/temp"]]))
 })
 
 test_that("tr_mosaic_multidim() writes .nc and .zarr dst with overwrite and saveRDS support", {
@@ -66,17 +84,29 @@ test_that("tr_mosaic_multidim() writes .nc and .zarr dst with overwrite and save
 
   out_nc <- tempfile(fileext = ".nc")
   out_zarr <- tempfile(fileext = ".zarr")
+  non_zarr_dir <- paste0(tempfile(), ".zarr")
   rds <- tempfile(fileext = ".rds")
   on.exit({
     unlink(c(out_nc, rds))
-    unlink(out_zarr, recursive = TRUE)
+    unlink(c(out_zarr, non_zarr_dir), recursive = TRUE)
   }, add = TRUE)
 
-  m_nc <- tr_mosaic_multidim(list(s1, s2), dst = out_nc)
+  m_nc_1 <- tr_mosaic_multidim(list(s1), dst = out_nc)
   expect_true(file.exists(out_nc))
+  expect_identical(dim(m_nc_1[["/temp"]]), c(2L, 2L))
+  expect_error(tr_mosaic_multidim(list(s1, s2), dst = out_nc), "already exists")
+  m_nc <- tr_mosaic_multidim(list(s1, s2), dst = out_nc, overwrite = TRUE)
+  expect_identical(dim(m_nc[["/temp"]]), c(2L, 4L))
+  expect_error(as.array(m_nc_1[["/temp"]]), "changed on disk")
   expect_equal(unname(as.array(m_nc[["/temp"]])), unname(as.array(tr_multidim(out_nc)[["/temp"]])))
   saveRDS(m_nc, rds)
   expect_equal(unname(as.array(readRDS(rds)[["/temp"]])), unname(as.array(m_nc[["/temp"]])))
+
+  # Non-Zarr directories are never deleted even with overwrite = TRUE
+  dir.create(non_zarr_dir)
+  writeLines("keep", file.path(non_zarr_dir, "keep.txt"))
+  expect_error(tr_mosaic_multidim(list(s1), dst = non_zarr_dir, overwrite = TRUE), "non-Zarr")
+  expect_identical(readLines(file.path(non_zarr_dir, "keep.txt")), "keep")
 
   m_z <- tr_mosaic_multidim(list(s1), dst = out_zarr)
   expect_true(dir.exists(out_zarr))
@@ -92,6 +122,38 @@ test_that("tr_mosaic_multidim() writes .nc and .zarr dst with overwrite and save
   expect_error(as.array(m_z[["/temp"]]), "changed on disk")
 })
 
+test_that("tr_mosaic_multidim() invalidates lazy mosaics and derived views when local sources change", {
+  s1 <- .make_mdim_tile(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), x_coords = c(0, 1), y_coords = c(10, 11))
+  s2 <- .make_mdim_tile(matrix(c(5, 6, 7, 8), 2, 2, byrow = TRUE), x_coords = c(2, 3), y_coords = c(10, 11))
+  s_rep <- .make_mdim_tile(matrix(c(91, 92, 93, 94), 2, 2, byrow = TRUE), x_coords = c(100, 101), y_coords = c(200, 201))
+
+  z1 <- tempfile(fileext = ".zarr")
+  z2 <- tempfile(fileext = ".zarr")
+  on.exit(unlink(c(z1, z2), recursive = TRUE), add = TRUE)
+  tr_write(tr_multidim(s1), z1)
+  tr_write(tr_multidim(s2), z2)
+
+  m1 <- tr_mosaic_multidim(list(z1))
+  v1 <- m1[["/temp"]]
+  v1_sliced <- tr_slice(v1, "x", 1L, 1L)
+  m_nested <- tr_mosaic_multidim(list(m1, z2))
+  v_nested <- m_nested[["/temp"]]
+
+  expect_equal(unname(as.array(v1)), matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), tolerance = 1e-12)
+  expect_identical(dim(v_nested), c(2L, 4L))
+
+  # Replace underlying Zarr store z1 on disk
+  tr_write(tr_multidim(s_rep), z1, overwrite = TRUE)
+
+  expect_error(as.array(v1), "changed on disk")
+  expect_error(as.array(v1_sliced), "changed on disk")
+  expect_error(m1[["/temp"]], "changed on disk")
+  expect_error(tr_arrays(m1), "changed on disk")
+  expect_error(as.array(v_nested), "changed on disk")
+  expect_error(m_nested[["/temp"]], "changed on disk")
+  expect_error(tr_mosaic_multidim(list(m1, z2)), "changed on disk")
+})
+
 test_that("tr_mosaic_multidim() validates preflight dst, tilde paths, and single-input wrapping", {
   s1 <- .make_mdim_tile(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), x_coords = c(0, 1), y_coords = c(10, 11))
   ds1 <- tr_multidim(s1)
@@ -100,6 +162,8 @@ test_that("tr_mosaic_multidim() validates preflight dst, tilde paths, and single
   expect_error(tr_mosaic_multidim(ds1[["/temp"]]), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim(list(ds1[["/temp"]])), "terrio_mdim_array")
   expect_error(tr_mosaic_multidim(s1), "wrap a single input in `list\\(\\)`")
+  prefixed_s1 <- stats::setNames(s1, paste0("cube.zarr/", names(s1)))
+  expect_error(tr_mosaic_multidim(prefixed_s1), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim("single.nc"), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim(raw(4)), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim(list()), "at least one")

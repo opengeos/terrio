@@ -38,9 +38,21 @@
       )
     }
   }
+  if (!is.null(x$sources)) {
+    for (src in x$sources) {
+      .check_mdim_fresh(src)
+    }
+  }
 }
 
-.new_terrio_mdim <- function(handle, path = NULL, raw = NULL, zarr_store = NULL, source_path = NULL, source_stamp = NULL) {
+.new_terrio_mdim <- function(
+    handle,
+    path = NULL,
+    raw = NULL,
+    zarr_store = NULL,
+    source_path = NULL,
+    source_stamp = NULL,
+    sources = NULL) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
@@ -48,6 +60,7 @@
   env$zarr_store <- zarr_store
   env$source_path <- source_path
   env$source_stamp <- source_stamp
+  env$sources <- sources
   class(env) <- "terrio_mdim"
   env
 }
@@ -172,6 +185,7 @@ tr_multidim <- function(x, array = NULL) {
     }
   }
   if (inherits(x, "terrio_mdim")) {
+    .mdim_handle(x)
     if (!is.null(array)) return(x[[array]])
     return(x)
   }
@@ -235,11 +249,13 @@ tr_to_zarr_store <- function(x) {
 }
 
 .is_zarr_store_list <- function(x) {
+  nms <- names(x)
   is.list(x) &&
     !is.data.frame(x) &&
     length(x) > 0L &&
-    !is.null(names(x)) &&
-    all(!is.na(names(x)) & nzchar(names(x))) &&
+    !is.null(nms) &&
+    all(!is.na(nms) & nzchar(nms)) &&
+    any(sub("^.*/", "", nms) %in% c(".zgroup", ".zarray", ".zmetadata", "zarr.json")) &&
     all(vapply(x, is.raw, logical(1L)))
 }
 
@@ -267,21 +283,26 @@ tr_to_zarr_store <- function(x) {
 #'   names to mosaic. Defaults to `NULL` (all arrays with at least two
 #'   dimensions, plus their dimension indexing variables).
 #' @param overwrite Logical; when `FALSE` (default), refuse to replace an
-#'   existing file or Zarr store at `dst`.
+#'   existing file or Zarr store at `dst`. Existing non-Zarr directories are
+#'   never deleted even when `overwrite = TRUE`.
 #' @return A lazy `terrio_mdim` dataset: in-process over `x` when `dst` is
 #'   `NULL`, or opened lazily from `dst` (and reopenable across
 #'   `saveRDS()`/`readRDS()`) when `dst` is given.
 #' @export
 #' @examples
-#' z1 <- tempfile(fileext = ".zarr")
-#' z2 <- tempfile(fileext = ".zarr")
+#' d1 <- tempfile()
+#' d2 <- tempfile()
+#' dir.create(d1)
+#' dir.create(d2)
+#' z1 <- file.path(d1, "tile.zarr")
+#' z2 <- file.path(d2, "tile.zarr")
 #' r1 <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
 #' r2 <- tr_raster(matrix(5:8, 2, 2), ext = c(xmin = 2, ymin = 0, xmax = 4, ymax = 2), crs = "EPSG:4326")
 #' tr_write(r1, z1, driver = "Zarr")
 #' tr_write(r2, z2, driver = "Zarr")
 #' m <- tr_mosaic_multidim(c(z1, z2))
-#' dim(m[[tr_arrays(m)[1L]]])
-#' unlink(c(z1, z2), recursive = TRUE)
+#' dim(m[["/tile"]])
+#' unlink(c(d1, d2), recursive = TRUE)
 tr_mosaic_multidim <- function(
     x,
     dst = NULL,
@@ -361,23 +382,27 @@ tr_mosaic_multidim <- function(
   }, add = TRUE)
 
   plan <- TrMdimMosaicPlan$new()
-  for (el in items) {
+  opened_sources <- vector("list", length(items))
+  for (i in seq_along(items)) {
+    el <- items[[i]]
     if (is.character(el) && startsWith(el, "~")) {
       el <- path.expand(el)
     }
     ds <- if (inherits(el, "terrio_mdim")) el else tr_multidim(el)
     plan$add(.mdim_handle(ds))
+    opened_sources[[i]] <- ds
   }
   arr_vec <- if (is.null(arrays)) character() else as.character(arrays)
   h <- plan$run(arr_vec)
   if (!is.null(dst)) {
-    tmp_mdim <- .new_terrio_mdim(h)
+    tmp_mdim <- .new_terrio_mdim(h, sources = opened_sources)
     .write_staged(tmp_mdim, dst, overwrite, function(write_target) {
+      .check_mdim_fresh(tmp_mdim)
       h$write_path(write_target)
     })
     return(tr_multidim(dst))
   }
-  .new_terrio_mdim(h)
+  .new_terrio_mdim(h, sources = opened_sources)
 }
 
 #' @export
