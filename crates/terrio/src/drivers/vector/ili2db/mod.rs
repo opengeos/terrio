@@ -1476,6 +1476,40 @@ mod tests {
     }
 
     #[test]
+    fn ili2db_writes_the_same_whatever_the_order_of_the_topics_and_no_oid_in_a_linked_table() {
+        // Probes U1 and U2 (`ili2gpkg` 5.3.1): a topic that extends a class of another topic is written whole as the one that only
+        // depends on it, whichever of the two comes first.
+        let lib = ("U0.ili".to_string(), b"INTERLIS 2.3; MODEL U0 (en) AT \"u\" VERSION \"1\" = TOPIC X = CLASS A = a : TEXT*5; END A; CLASS B = b : TEXT*5; END B; ASSOCIATION ab = a -- {0..*} A; b -- {0..1} B; END ab; END X; END U0.".to_vec());
+        let extends = "TOPIC T1 = DEPENDS ON U0.X; CLASS C EXTENDS U0.X.A = c : TEXT*5; END C; END T1;";
+        let depends = "TOPIC T2 = DEPENDS ON U0.X; CLASS D = d : TEXT*5; END D; END T2;";
+        let mut tables = Vec::new();
+        for (name, body) in [("U1", format!("{extends} {depends}")), ("U2", format!("{depends} {extends}"))] {
+            let xtf = format!(
+                r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="{name}" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><{name}.T1 BID="a"/><{name}.T2 BID="b"/></DATASECTION></TRANSFER>"#
+            );
+            let ili = format!("INTERLIS 2.3; MODEL {name} (en) AT \"u\" VERSION \"1\" = IMPORTS U0; {body} END {name}.");
+            let files = vec![(format!("{name}.ili"), ili.into_bytes()), lib.clone()];
+            let bytes = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &files).unwrap().0;
+            let mut names: Vec<String> = Db::new(bytes).unwrap().schema().unwrap().iter().map(|r| r.1.clone()).collect();
+            names.sort();
+            tables.push(names);
+        }
+        assert_eq!(tables[0], tables[1]);
+        // Probe S1: the table of a class that refers to the one above it has no `T_Ili_Tid`, though the topic has `OID AS`.
+        let bytes = import_model(
+            "",
+            "TOPIC T = OID AS INTERLIS.UUIDOID; CLASS R = r : TEXT*5; END R; CLASS C0 (ABSTRACT) = a : TEXT*5; END C0; \
+             CLASS C1 (ABSTRACT) EXTENDS C0 = b : TEXT*5; END C1; CLASS CX EXTENDS C1 = x : TEXT*5; END CX; \
+             CLASS CY EXTENDS C0 = y : TEXT*5; END CY; ASSOCIATION g = r -- {0..*} R; tt -- {0..*} C1; END g; \
+             ASSOCIATION h = r2 -- {0..*} R; tz -- {0..*} C0; END h; END T;",
+        )
+        .unwrap();
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|r| r.1 == name).map(|r| r.4.clone()).unwrap();
+        assert!(sql("t_c0").contains("T_Ili_Tid") && !sql("t_cx").contains("T_Ili_Tid"));
+    }
+
+    #[test]
     fn ili2db_refuses_a_role_of_another_model_to_a_class_merged_into_another_table() {
         // `ili2gpkg` refers the role to the table of the class above, which terrio does not write for the role yet.
         let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="R1" VERSION="1" URI="u"/><MODEL NAME="R2" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><R1.U BID="b"/><R2.T BID="c"/></DATASECTION></TRANSFER>"#;
