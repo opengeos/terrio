@@ -129,12 +129,41 @@ pub struct DimensionStatistics {
     pub max: f64,
     /// The mean.
     pub mean: f64,
-    /// The number of values, those that are not a number left out.
-    #[serde(skip)]
+}
+
+/// Counts, ranges, and sample variance computed from every point, for STAC items.
+pub(crate) struct DetailedPointStatistics {
+    /// The number of points of each classification: `[class, count]`.
+    pub classification_counts: Vec<(u8, u64)>,
+    /// The number of points of each return number: `[return number, count]`.
+    pub return_counts: Vec<(u8, u64)>,
+    /// Each dimension's minimum, maximum, mean, count, and sample variance.
+    pub dimensions: Vec<DetailedDimensionStatistics>,
+}
+
+/// A dimension's minimum, maximum, mean, count, and sample variance.
+#[derive(Clone)]
+pub(crate) struct DetailedDimensionStatistics {
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
     pub count: u64,
-    /// The sample variance (of `count - 1`), 0 for a single value.
-    #[serde(skip)]
     pub variance: f64,
+}
+
+impl DetailedPointStatistics {
+    fn into_point_statistics(self) -> PointStatistics {
+        PointStatistics {
+            classification_counts: self.classification_counts,
+            return_counts: self.return_counts,
+            dimensions: self
+                .dimensions
+                .into_iter()
+                .map(|d| DimensionStatistics { name: d.name, min: d.min, max: d.max, mean: d.mean })
+                .collect(),
+        }
+    }
 }
 
 /// Summarizes an open point cloud; `statistics` reads every point.
@@ -159,7 +188,7 @@ pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<Po
         }
         None => None,
     };
-    let statistics = if statistics { Some(statistics_of(r)?) } else { None };
+    let statistics = if statistics { Some(detailed_statistics(r)?.into_point_statistics()) } else { None };
     let h = r.header().clone();
     let crs = r.crs().clone();
     let (vertical_epsg, vertical_crs) = r.vertical_crs();
@@ -204,8 +233,8 @@ pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<Po
     })
 }
 
-/// Counts and ranges of every point, read in chunks.
-fn statistics_of(r: &mut PointCloudReader) -> Result<PointStatistics> {
+/// Counts, ranges, and sample variance of every point, read in chunks.
+pub(crate) fn detailed_statistics(r: &mut PointCloudReader) -> Result<DetailedPointStatistics> {
     r.start_chunks(&PointReadOptions::default(), 0)?;
     let names: Vec<String> = r.dimensions().into_iter().map(|(n, _)| n).collect();
     let mut acc: Vec<(f64, f64, f64, u64)> = vec![(f64::INFINITY, f64::NEG_INFINITY, 0.0, 0); names.len()];
@@ -236,14 +265,14 @@ fn statistics_of(r: &mut PointCloudReader) -> Result<PointStatistics> {
         }
     }
     let counts = |a: &[u64; 256]| a.iter().enumerate().filter(|(_, n)| **n > 0).map(|(c, n)| (c as u8, *n)).collect();
-    Ok(PointStatistics {
+    Ok(DetailedPointStatistics {
         classification_counts: counts(&classes),
         return_counts: counts(&returns),
         dimensions: names
             .into_iter()
             .zip(acc.into_iter().zip(spread))
             .filter(|(_, (a, _))| a.3 > 0)
-            .map(|(name, (a, s))| DimensionStatistics {
+            .map(|(name, (a, s))| DetailedDimensionStatistics {
                 name,
                 min: a.0,
                 max: a.1,
@@ -354,5 +383,18 @@ pub fn class_name(c: u8) -> &'static str {
         21 => "snow",
         22 => "temporal exclusion",
         _ => "user defined",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DimensionStatistics;
+
+    #[test]
+    fn dimension_statistics_public_fields_are_preserved() {
+        let stats = DimensionStatistics { name: "z".into(), min: 1.0, max: 3.0, mean: 2.0 };
+        let DimensionStatistics { name, min, max, mean } = stats;
+        assert_eq!(name, "z");
+        assert_eq!((min, max, mean), (1.0, 3.0, 2.0));
     }
 }

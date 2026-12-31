@@ -359,7 +359,7 @@ fn assemble(described: Described, location: &str, options: &StacItemOptions) -> 
     }
     if options.asset_href.is_none() && href.contains("://") && href.contains('?') {
         crate::warnings::warn(format!(
-            "STAC: the item links '{}' with the query of its URL, which may hold an access token: give the asset's href for another link",
+            "STAC: the item links '{}' with the query of its URL, which may hold an access token and is written into the output item: give the asset's href for another link",
             redact_diagnostic_location(location)
         ));
     }

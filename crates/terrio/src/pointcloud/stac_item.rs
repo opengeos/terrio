@@ -3,7 +3,7 @@
 //! What a STAC Item says of a point cloud: the pointcloud 2.0 extension's fields, the CRS and
 //! bounds, and the time of its points.
 
-use super::info::{DimensionStatistics, PointStatistics, class_name, point_cloud_info};
+use super::info::{DetailedDimensionStatistics, DetailedPointStatistics, class_name, detailed_statistics};
 use super::stac_fields::{las_crs, schemas};
 use super::{PointCloudReader, names};
 use crate::drivers::vector::datetime::parse_date;
@@ -46,7 +46,7 @@ pub(crate) fn describe(reader: &mut PointCloudReader, options: &StacItemOptions)
         ItemStatistics::None if options.classification => {
             return Err(Error::InvalidArgument("the points of each class are counted from every point: leave out stats none".into()));
         }
-        ItemStatistics::Exact if options.reads_points() => point_cloud_info(reader, true)?.statistics,
+        ItemStatistics::Exact if options.reads_points() => Some(detailed_statistics(reader)?),
         ItemStatistics::Exact | ItemStatistics::None => None,
     };
     let mut properties = times(options, "point cloud", || {
@@ -116,7 +116,7 @@ fn classes_of(counts: &[(u8, u64)]) -> Vec<Value> {
 
 /// `pc:statistics`: the dimensions' statistics, under the names and in the order of `schemas`. The
 /// overlap flag, which `schemas` lists for point formats without one too, is 0 there, as in PDAL.
-fn statistics_of(statistics: &PointStatistics, schemas: &[Value], points: u64) -> Vec<Value> {
+fn statistics_of(statistics: &DetailedPointStatistics, schemas: &[Value], points: u64) -> Vec<Value> {
     let mut out = Vec::new();
     for (position, schema) in schemas.iter().enumerate() {
         let Some(name) = schema["name"].as_str() else { continue };
@@ -127,7 +127,7 @@ fn statistics_of(statistics: &PointStatistics, schemas: &[Value], points: u64) -
                 || (name == "ScanAngleRank" && ours == "scan_angle")
         };
         let found = statistics.dimensions.iter().find(|d| same(&d.name)).cloned();
-        let unset = || DimensionStatistics { name: name.into(), min: 0.0, max: 0.0, mean: 0.0, count: points, variance: 0.0 };
+        let unset = || DetailedDimensionStatistics { name: name.into(), min: 0.0, max: 0.0, mean: 0.0, count: points, variance: 0.0 };
         // Point formats 6 to 10 store the angle in steps of 0.006 degrees.
         let found = found.map(|d| if d.name == "scan_angle" { scaled(d, 0.006) } else { d });
         let Some(d) = found.or_else(|| (name == "Overlap" && points > 0).then(unset)) else { continue };
@@ -148,14 +148,20 @@ fn statistics_of(statistics: &PointStatistics, schemas: &[Value], points: u64) -
 }
 
 /// The statistics of the values multiplied by a positive `factor`.
-fn scaled(d: DimensionStatistics, factor: f64) -> DimensionStatistics {
-    DimensionStatistics { min: d.min * factor, max: d.max * factor, mean: d.mean * factor, variance: d.variance * factor * factor, ..d }
+fn scaled(d: DetailedDimensionStatistics, factor: f64) -> DetailedDimensionStatistics {
+    DetailedDimensionStatistics {
+        min: d.min * factor,
+        max: d.max * factor,
+        mean: d.mean * factor,
+        variance: d.variance * factor * factor,
+        ..d
+    }
 }
 
 /// The times of the first and last points, in milliseconds since the Unix epoch, when they are
 /// known without reading the points (COPC) or from `statistics`, and are dates: adjusted standard
 /// GPS time, not seconds of a week.
-fn gps_times(reader: &PointCloudReader, statistics: Option<&PointStatistics>) -> Option<(i64, i64)> {
+fn gps_times(reader: &PointCloudReader, statistics: Option<&DetailedPointStatistics>) -> Option<(i64, i64)> {
     if !reader.header().adjusted_gps_time() {
         return None;
     }
