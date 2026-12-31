@@ -28,9 +28,7 @@ use terrio::{
         rpc::{Rpc, RpcOptions},
         vector_clip::{ClipRegion, ClipTemplateOptions, clip as clip_vector},
         vector_filter::{WriteMode, open_layers as open_vector_layers, select_layers, write_vector_with_mode},
-        warp::{
-            AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, resolve_source_warp_options, warp_lazy, warp_onto, warp_to_path,
-        },
+        warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, resolve_source_warp_options, warp_lazy, warp_onto, warp_to_path},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };

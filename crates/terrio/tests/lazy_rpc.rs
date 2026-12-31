@@ -160,16 +160,17 @@ fn with_file_gcps_falls_back_to_vrt_rpc_metadata_domain() {
         format!(
             r#"<VRTDataset rasterXSize="4" rasterYSize="3">
   <Metadata domain="RPC">
-    <MDI key="LINE_OFF">50</MDI>
-    <MDI key="SAMP_OFF">60</MDI>
+    <MDI key="LINE_OFF">1.5</MDI>
+    <MDI key="SAMP_OFF">2.0</MDI>
     <MDI key="LAT_OFF">45</MDI>
     <MDI key="LONG_OFF">10</MDI>
     <MDI key="HEIGHT_OFF">100</MDI>
-    <MDI key="LINE_SCALE">50</MDI>
-    <MDI key="SAMP_SCALE">60</MDI>
-    <MDI key="LAT_SCALE">0.1</MDI>
-    <MDI key="LONG_SCALE">0.2</MDI>
+    <MDI key="LINE_SCALE">1.5</MDI>
+    <MDI key="SAMP_SCALE">2.0</MDI>
+    <MDI key="LAT_SCALE">0.03</MDI>
+    <MDI key="LONG_SCALE">0.04</MDI>
     <MDI key="HEIGHT_SCALE">500</MDI>
+    <MDI key="SATID">WV03</MDI>
     <MDI key="LINE_NUM_COEFF">{}</MDI>
     <MDI key="LINE_DEN_COEFF">{}</MDI>
     <MDI key="SAMP_NUM_COEFF">{}</MDI>
@@ -204,7 +205,42 @@ fn with_file_gcps_falls_back_to_vrt_rpc_metadata_domain() {
     assert!(terrio::ops::warp::with_file_gcps(&opts, vrt_str, &affine_unreferenced).unwrap().rpc.is_some());
     let resolved = terrio::ops::warp::with_file_gcps(&opts, vrt_str, &header).unwrap();
     let rpc = resolved.rpc.as_ref().expect("expected RPC from VRT metadata domain");
-    assert_eq!((rpc.line_off, rpc.long_scale, rpc.line_num_coeff[2]), (50.0, 0.2, 1.0));
+    assert_eq!((rpc.line_off, rpc.long_scale, rpc.line_num_coeff[2]), (1.5, 0.04, 1.0));
+
+    // End-to-end core `warp_to_path` without explicit `rpc` option warps via the VRT's RPC domain.
+    let warped_path = dir.path().join("warped_auto_rpc.tif");
+    let warp_opts = terrio::ops::warp::WarpOptions { resolution: Some((0.02, 0.02)), ..Default::default() };
+    terrio::ops::warp::warp_to_path(&[vrt_str.to_string()], &warp_opts, warped_path.to_str().unwrap(), &RasterWriteOptions::default())
+        .unwrap();
+    let warped_ds = terrio::open_raster(warped_path.to_str().unwrap()).unwrap();
+    assert_eq!(warped_ds.crs().epsg, Some(4326));
+    assert!((warped_ds.raster.x_min - 9.95).abs() < 0.02);
+
+    // Truncated or incomplete `RPC` metadata domain is ignored on the automatic path (never silently
+    // zero-padded), while forced RPC resolution rejects it with an error.
+    let mut truncated_header = header.clone();
+    truncated_header.metadata_domains = vec![(
+        None,
+        "RPC".into(),
+        vec![
+            ("LINE_OFF".into(), "1.5".into()),
+            ("SAMP_OFF".into(), "2.0".into()),
+            ("LAT_OFF".into(), "45".into()),
+            ("LONG_OFF".into(), "10".into()),
+            ("HEIGHT_OFF".into(), "100".into()),
+            ("LINE_SCALE".into(), "1.5".into()),
+            ("SAMP_SCALE".into(), "2.0".into()),
+            ("LAT_SCALE".into(), "0.03".into()),
+            ("LONG_SCALE".into(), "0.04".into()),
+            ("HEIGHT_SCALE".into(), "500".into()),
+            ("LINE_NUM_COEFF".into(), "0 0 1".into()),
+            ("LINE_DEN_COEFF".into(), coeff_str(1)),
+            ("SAMP_NUM_COEFF".into(), coeff_str(2)),
+            ("SAMP_DEN_COEFF".into(), coeff_str(1)),
+        ],
+    )];
+    assert!(terrio::ops::warp::with_file_gcps(&opts, vrt_str, &truncated_header).unwrap().rpc.is_none());
+    assert!(terrio::ops::warp::resolve_source_warp_options(&opts, None, &truncated_header, None, true).is_err());
 
     // Shared `resolve_source_warp_options` resolves forced RPC from VRT metadata without a path,
     // and rejects forced GCP order when no GCPs exist.

@@ -3951,7 +3951,7 @@ pub(crate) fn virtual_source_overview(source: &RasterDataset, levels: &[(usize, 
 fn dataset_rpc(ds: &RasterDataset) -> Result<Option<super::rpc::Rpc>> {
     for (band, domain, items) in &ds.metadata_domains {
         if band.is_none() && domain.eq_ignore_ascii_case("RPC") && !items.is_empty() {
-            return super::rpc::Rpc::from_metadata(items).map(Some);
+            return super::rpc::Rpc::from_domain_metadata(items).map(Some);
         }
     }
     Ok(None)
@@ -3959,7 +3959,10 @@ fn dataset_rpc(ds: &RasterDataset) -> Result<Option<super::rpc::Rpc>> {
 
 /// `o`, with the GCPs of the raster at `path` (opened as `ds`) when `o` has neither GCPs nor RPCs
 /// and the raster has no geotransform; else with its RPCs, as GDAL 3.13.3 picks a geotransform,
-/// then GCPs, then RPCs. An empty `path` consults only `ds` (embedded GCPs and `RPC` metadata domain).
+/// then GCPs, then RPCs. An empty `path` consults only `ds` (embedded GCPs and `RPC` metadata
+/// domain); an incomplete or malformed `RPC` metadata domain is ignored on this automatic path (just
+/// as `parse_rpc_file` ignores incomplete sidecars), whereas [`resolve_source_warp_options`] with
+/// `force_rpc = true` surfaces the validation error.
 pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) -> Result<std::borrow::Cow<'a, WarpOptions>> {
     if o.geoloc
         || o.geolocation.is_some()
@@ -3982,7 +3985,7 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
     if gcps.is_empty() {
         let rpc = match (!path.is_empty()).then(|| super::rpc::read_rpc(path)).transpose()?.flatten() {
             Some(rpc) => Some(rpc),
-            None => dataset_rpc(ds)?,
+            None => dataset_rpc(ds).ok().flatten(),
         };
         if let Some(rpc) = rpc {
             return Ok(std::borrow::Cow::Owned(WarpOptions { rpc: Some(rpc), ..o.clone() }));

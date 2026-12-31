@@ -385,7 +385,8 @@ tr_clip_vector <- function(
 #'   sampling, and `NULL` (default) follows `TERRIO_WARP_GRID` / core default.
 #' @param transformer_options Optional named list, named vector, or `"KEY=VALUE"`
 #'   character strings of transformer options (matching `gdalwarp -to`): the
-#'   `RPC_*` ones, `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
+#'   `RPC_*` ones (a leading `~` in `RPC_DEM` is expanded with
+#'   [base::path.expand()]), `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
 #'   Unsupported keys error.
 #' @param warp_options Optional named list, named vector, or `"KEY=VALUE"`
 #'   character strings of warp options (matching `gdalwarp -wo`):
@@ -394,7 +395,8 @@ tr_clip_vector <- function(
 #' @param init Optional `terrio_rast` holding initial values for the output
 #'   grid; pixels no valid source pixel reaches keep those values. Passing
 #'   `init` reads the whole source and `init` rasters into memory.
-#' @param dst Optional output path. The result is written there and `tr_warp()`
+#' @param dst Optional output path (a leading `~` is expanded with
+#'   [base::path.expand()]). The result is written there and `tr_warp()`
 #'   returns it opened lazily. Without `dst`, results larger than
 #'   `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by default)
 #'   emit a warning before computing pixels. Warped VRT output (`.vrt` or
@@ -428,8 +430,9 @@ tr_clip_vector <- function(
 #'   place of its geotransform (CRS defaults to `EPSG:4326` unless `src_crs`
 #'   is set): `TRUE` to force reading RPCs from `x`'s file or sidecar (as
 #'   `gdalwarp -rpc`), or a named list, named vector, or `"KEY=VALUE"` strings
-#'   of GDAL `RPC` metadata items (numeric list/vector elements such as
-#'   20-element `*_COEFF` vectors are formatted automatically).
+#'   of GDAL `RPC` metadata items (numeric list elements including 20-element
+#'   `*_COEFF` vectors, as well as scalar entries in named numeric vectors, are
+#'   formatted automatically).
 #' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples

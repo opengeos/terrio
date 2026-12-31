@@ -160,6 +160,17 @@ impl Rpc {
     /// When an unknown key is supplied, a mandatory item is missing, a scalar is non-finite (or a
     /// scale is zero), or a `*_COEFF` item does not contain 20 finite numbers.
     pub fn from_validated_metadata(items: &[(String, String)]) -> Result<Self> {
+        Self::parse_checked_metadata(items, true)
+    }
+
+    /// Parses an embedded dataset `RPC` metadata domain (Reference: GDAL 3.13.3
+    /// `GDALExtractRPCInfoV2`), requiring all 14 mandatory keys and 20 finite coefficients per
+    /// `*_COEFF` item while allowing extra driver/vendor metadata keys (such as `SATID`).
+    pub(crate) fn from_domain_metadata(items: &[(String, String)]) -> Result<Self> {
+        Self::parse_checked_metadata(items, false)
+    }
+
+    fn parse_checked_metadata(items: &[(String, String)], reject_unknown_keys: bool) -> Result<Self> {
         const REQUIRED_SCALARS: [&str; 10] = [
             "LINE_OFF",
             "SAMP_OFF",
@@ -175,11 +186,13 @@ impl Rpc {
         const REQUIRED_COEFFS: [&str; 4] = ["LINE_NUM_COEFF", "LINE_DEN_COEFF", "SAMP_NUM_COEFF", "SAMP_DEN_COEFF"];
         const OPTIONAL_SCALARS: [&str; 7] = ["ERR_BIAS", "ERR_RAND", "MIN_LONG", "MIN_LAT", "MAX_LONG", "MAX_LAT", "HEIGHT_DEFAULT"];
 
-        for (k, _) in items {
-            let known =
-                REQUIRED_SCALARS.iter().chain(&REQUIRED_COEFFS).chain(&OPTIONAL_SCALARS).any(|allowed| k.eq_ignore_ascii_case(allowed));
-            if !known {
-                return Err(Error::InvalidArgument(format!("unknown RPC metadata item '{k}'")));
+        if reject_unknown_keys {
+            for (k, _) in items {
+                let known =
+                    REQUIRED_SCALARS.iter().chain(&REQUIRED_COEFFS).chain(&OPTIONAL_SCALARS).any(|allowed| k.eq_ignore_ascii_case(allowed));
+                if !known {
+                    return Err(Error::InvalidArgument(format!("unknown RPC metadata item '{k}'")));
+                }
             }
         }
         let get = |k: &str| items.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());

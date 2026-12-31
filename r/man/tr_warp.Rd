@@ -120,8 +120,9 @@ sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core defau
 
 \item{transformer_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
 character strings of transformer options (matching \code{gdalwarp -to}): the
-\verb{RPC_*} ones, \code{ALLOW_BALLPARK}, \code{ONLY_BEST} and \code{PROMOTE_TO_3D}.
-Unsupported keys error.}
+\verb{RPC_*} ones (a leading \code{~} in \code{RPC_DEM} is expanded with
+\code{\link[base:path.expand]{base::path.expand()}}), \code{ALLOW_BALLPARK},
+\code{ONLY_BEST} and \code{PROMOTE_TO_3D}. Unsupported keys error.}
 
 \item{warp_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
 character strings of warp options (matching \code{gdalwarp -wo}):
@@ -132,7 +133,9 @@ Unsupported keys or values error.}
 grid; pixels no valid source pixel reaches keep those values. Passing
 \code{init} reads the whole source and \code{init} rasters into memory.}
 
-\item{dst}{Optional output path. The result is written there and \code{tr_warp()}
+\item{dst}{Optional output path (a leading \code{~} is expanded with
+\code{\link[base:path.expand]{base::path.expand()}}). The result is written
+there and \code{tr_warp()}
 returns it opened lazily. Without \code{dst}, results larger than
 \code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by default)
 emit a warning before computing pixels. Warped VRT output (\code{.vrt} or
@@ -179,9 +182,9 @@ homography from 4 or 5 GCPs, else polynomial), \code{"polynomial"},
 place of its geotransform (CRS defaults to \code{EPSG:4326} unless
 \code{src_crs} is set): \code{TRUE} to force reading RPCs from \code{x}'s
 file or sidecar (as \code{gdalwarp -rpc}), or a named list, named vector, or
-\code{"KEY=VALUE"} strings of GDAL \code{RPC} metadata items (numeric
-list/vector elements such as 20-element \code{*_COEFF} vectors are formatted
-automatically).}
+\code{"KEY=VALUE"} strings of GDAL \code{RPC} metadata items (numeric list
+elements including 20-element \code{*_COEFF} vectors, as well as scalar
+entries in named numeric vectors, are formatted automatically).}
 }
 \value{
 A warped \code{terrio_rast}: in memory, or opened lazily from \code{dst}.
