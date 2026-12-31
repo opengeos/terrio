@@ -7,11 +7,12 @@ terrio = "0.16"
 
 The API reference, with an example on each entry point, is on [docs.rs](https://docs.rs/terrio);
 `cargo doc -p terrio --open` builds it locally. The crate
-documentation opens with a tour of the API.
+documentation opens with a tour of the API. Run snippets that use `?` inside a function
+returning `Result<(), terrio::Error>` and finish it with `Ok(())`.
 
 ## Opening datasets
 
-```rust,no_run
+```rust
 use terrio::Dataset;
 
 let ds = terrio::open("countries.gpkg")?;
@@ -20,7 +21,6 @@ match &ds {
     Dataset::Vector(v) => println!("{} layers", v.layers.len()),
 }
 println!("{}", terrio::info::info(&ds, &Default::default()).to_text());
-# Ok::<(), terrio::Error>(())
 ```
 
 - `terrio::open(path)` detects the format and returns a raster or a vector dataset.
@@ -77,7 +77,7 @@ Both choices take the same band-major input buffer; the writer packs it for the 
 
 ## Writing
 
-```rust,no_run
+```rust
 let ds = terrio::open_raster("dem.tif")?;
 let options = terrio::RasterWriteOptions {
     driver: Some(terrio::formats::RasterDriver::Cog),
@@ -85,7 +85,6 @@ let options = terrio::RasterWriteOptions {
     ..Default::default()
 };
 terrio::write_raster_dataset(&ds, "dem_cog.tif", &options)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 `RasterWriteOptions::overview_resampling` takes GDAL's names, `nearest`, `average`, `rms`,
@@ -117,7 +116,7 @@ full-resolution image, where `average` grows it at every level (see
 [Formats](formats.md#overviews-that-keep-the-valid-area)). They are written whole, never in rows,
 and each band's metadata records what its levels keep:
 
-```rust,no_run
+```rust
 let ds = terrio::open_raster("depth.tif")?;
 let options = terrio::RasterWriteOptions {
     driver: Some(terrio::formats::RasterDriver::Cog),
@@ -128,8 +127,6 @@ let options = terrio::RasterWriteOptions {
 terrio::write_raster_dataset(&ds, "depth_cog.tif", &options)?;
 let written = terrio::open_raster("depth_cog.tif")?;
 let items = &written.band_metadata[0].items; // OVERVIEW_AREA_RATIOS, OVERVIEW_BASE_VALID_PIXELS
-# let _ = items;
-# Ok::<(), terrio::Error>(())
 ```
 
 Native WebP TIFF output supports pixel-interleaved Byte RGB and RGBA.
@@ -148,11 +145,10 @@ output; GeoPackages are updated keeping their other tables.
 Set `VectorWriteOptions::preserve_fid` to copy `Feature::fid` into a GeoPackage's
 `INTEGER PRIMARY KEY` column, as `ogr2ogr -preserve_fid` does for explicit IDs.
 
-```rust,no_run
+```rust
 let points = terrio::open_vector("points.geojson", &Default::default())?;
 let options = terrio::VectorWriteOptions { preserve_fid: true, ..Default::default() };
 terrio::write_vector(&points.layers, "points.gpkg", &options)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 IDs must be unique within each layer. Appends also reject IDs already in the
@@ -195,7 +191,7 @@ with `read_chunk`), `FeatureWriter` writes chunks, `ArrowStream` gives Arrow rec
 `arrow_array::RecordBatchReader`), and `convert` combines them with the `ogr2ogr`-style options
 (`ops::vector_filter::Translator` applies them chunk by chunk), as `terrio convert` does.
 
-```rust,no_run
+```rust
 use terrio::stream::{ConvertOptions, open_layers};
 
 let mut readers = open_layers("buildings.gpkg", &Default::default(), 65536)?;
@@ -203,7 +199,6 @@ while let Some(chunk) = readers[0].read_chunk(10_000)? {
     println!("{} features", chunk.features.len());
 }
 terrio::stream::convert("buildings.gpkg", "buildings.fgb", &ConvertOptions::default())?;
-# Ok::<(), terrio::Error>(())
 ```
 
 Writers whose headers or column types depend on the values (CSV, Shapefile, GeoPackage,
@@ -226,14 +221,13 @@ truncates an existing output; dropping the writer before `finish` leaves it inco
 `arrow-array` and `arrow-schema` versions are re-exported as `terrio::arrow::arrow_array` and
 `terrio::arrow::arrow_schema`.
 
-```rust,no_run
+```rust
 use terrio::arrow::{ArrowWriteOptions, GeometryEncoding, layer_from_arrow, layer_to_arrow};
 
 let layer = terrio::open_vector("countries.gpkg", &Default::default())?.layers.remove(0);
 let options = ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, ..Default::default() };
 let table = layer_to_arrow(&layer, &options)?; // schema and record batches
 let back = layer_from_arrow(&table.schema, &table.batches, "countries")?;
-# Ok::<(), terrio::Error>(())
 ```
 
 ## ndarray
@@ -243,7 +237,7 @@ With the `ndarray` feature (`features = ["ndarray"]`, off by default), raster pi
 one after the other, each row after row from the top: the standard layout of an array of shape
 `(bands, rows, cols)`. The crate is re-exported as `terrio::ndarray`.
 
-```rust,no_run
+```rust
 use terrio::{RasterArrayExt, RasterDataset};
 
 let mut dem = terrio::open_raster("dem.tif")?;
@@ -253,7 +247,6 @@ for mut band in dem.raster.split_bands_mut::<f32>()? {
 }
 let (array, header) = dem.into_array3::<f32>()?; // an owned Array3: the same buffer
 let dem = RasterDataset::from_array3(header, array)?; // and back, with the metadata
-# Ok::<(), terrio::Error>(())
 ```
 
 - `RasterArrayExt` views a raster's pixels (`view3`, `view3_mut`) or a band of them (`band_view2`,
@@ -272,14 +265,13 @@ let dem = RasterDataset::from_array3(header, array)?; // and back, with the meta
   converted. `read_window_array2` reads one band as `(rows, cols)`. Bands first, `Float32` pixels
   read as `f32` (`Float64` as `f64`) are converted where they are read, without a second buffer.
 
-```rust,no_run
+```rust
 use terrio::{BandLayout, FloatReadOptions, Window};
 
 let mut image = terrio::open_raster_lazy("https://example.com/cog.tif")?;
 let window = Window::new(0, 0, 256, 256);
 let pixels = image.read_window_array3::<f32>(window, &FloatReadOptions::default(), BandLayout::BandsLast)?;
 assert_eq!(pixels.dim(), (256, 256, image.band_count())); // rows, columns, bands
-# Ok::<(), terrio::Error>(())
 ```
 
 Apart from these floating-point reads, which convert pixels as they read them, nothing is copied,
@@ -296,12 +288,11 @@ decoding still allocate: the guarantee covers the buffers once read.
 
 ## Reading windows lazily
 
-```rust,no_run
+```rust
 let mut cog = terrio::open_raster_lazy("s3://bucket/image.tif")?;
 println!("{} x {}, overviews {:?}", cog.width(), cog.height(), cog.overviews());
 let options = terrio::WindowOptions { bands: vec![1], overview: Some(0) };
 let window = cog.read_window(terrio::Window::new(0, 0, 512, 512), &options)?; // a RasterDataset
-# Ok::<(), terrio::Error>(())
 ```
 
 `terrio::validate_cog(path, strict)` checks a Cloud Optimized GeoTIFF, local or remote (read with
@@ -312,10 +303,9 @@ the smallest overview to the full resolution, no `.ovr` sidecar, no
 `KNOWN_INCOMPATIBLE_EDITION=YES`, and a warning for a large image without overviews. Masks are
 also checked against GDAL's COG layout (`layout_notes`, which do not affect validity). `strict` makes warnings errors.
 
-```rust,no_run
+```rust
 let v = terrio::validate_cog("https://example.com/dem.tif", false)?;
 assert!(v.is_valid, "{:?}", v.errors);
-# Ok::<(), terrio::Error>(())
 ```
 
 ### STAC items
@@ -337,13 +327,12 @@ after band (`(bands, rows, cols)`), NaN where pixels are invalid: the values of 
 a netCDF variable's `scale_factor` and `add_offset`), which GDAL and rasterio leave to the caller.
 `RasterDataset::read_window_f32` and `read_window_f64` read a dataset in memory alike.
 
-```rust,no_run
+```rust
 use terrio::{FloatReadOptions, Window};
 
 let mut sst = terrio::open_raster_lazy("sst.nc")?;
 let options = FloatReadOptions { bands: vec![1], unscale: true, ..Default::default() };
 let celsius = sst.read_window_f32(Window::new(0, 0, 360, 180), &options)?; // NaN over land
-# Ok::<(), terrio::Error>(())
 ```
 
 Pixels are invalid as GDAL's mask band decides, alpha bands aside (they are read as bands):
@@ -377,7 +366,7 @@ source at a time. `ResampledReadOptions` takes the bands, the window in full-res
 (possibly fractional), the output size, the resampling (nearest neighbour, bilinear, cubic, cubic
 spline, Lanczos, average, RMS or mode) and the overview, as `gdal_translate -ovr` takes it.
 
-```rust,no_run
+```rust
 use terrio::ResampledReadOptions;
 use terrio::ops::Resampling;
 
@@ -389,7 +378,6 @@ let options = ResampledReadOptions {
     ..Default::default()
 };
 let small = cog.read_resampled(&options)?; // the 512 x 512 overview's tiles, georeferenced
-# Ok::<(), terrio::Error>(())
 ```
 
 Use `WindowSampling::Integer` to match GDAL's nearest-neighbour `RasterIO` with an integer
@@ -398,7 +386,7 @@ at each overview, including an explicitly selected level. The output georeferenc
 the requested full-resolution window. `WindowSampling::Fractional` is the default, even
 when all four window coordinates are whole numbers.
 
-```rust,no_run
+```rust
 use terrio::{ResampledReadOptions, WindowSampling};
 
 let mut raster = terrio::open_raster_lazy("terrain.tif")?;
@@ -408,7 +396,6 @@ let options = ResampledReadOptions {
     ..Default::default()
 };
 let pixels = raster.read_resampled_with_sampling(&options, WindowSampling::Integer)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 The mask methods also accept the mode through `read_resampled_masks_with_sampling` and
@@ -445,11 +432,10 @@ median, quartiles, sum), Gauss, and complex bands with methods other than neares
 
 ## Bytes in memory
 
-```rust,no_run
+```rust
 let bytes = std::fs::read("countries.geojson")?;
 let ds = terrio::memory::open_vector_bytes(bytes, "countries.geojson", &Default::default())?;
 let fgb: Vec<u8> = terrio::memory::write_vector_bytes(&ds.layers, "countries.fgb", &Default::default())?;
-# Ok::<(), terrio::Error>(())
 ```
 
 ## Operations
@@ -543,7 +529,7 @@ polygons only; overlay requires matching CRSs. Buffer/overlay/dissolve construct
 validity and repair of already-valid features preserve Z/M. See [Vector topology](cli.md#vector-topology)
 for null, attribute, ID and collapsed-part handling.
 
-```rust,no_run
+```rust
 use terrio::ops::topology::{self, BufferOptions, CleanOptions, OverlayOperation};
 
 let ds = terrio::open_vector("parcels_utm.gpkg", &Default::default())?;
@@ -554,7 +540,6 @@ let dissolved = topology::dissolve(&buffers, &["zone".into()])?;
 let overlaps = topology::overlay(&repaired, &dissolved, OverlayOperation::Intersection)?;
 let report = topology::validity(&overlaps);
 let cleaned = topology::clean(&repaired, &CleanOptions { snap_grid: 0.01 })?;
-# Ok::<(), terrio::Error>(())
 ```
 
 The commands are also available through the CLI and MCP. Python has `buffer`, `dissolve`,
@@ -576,7 +561,7 @@ The single-geometry algorithms are `ops::simplify::{simplify_preserve_topology, 
 `ops::simplify_dp::{simplify_wkb, simplify_wkb_many}` run Douglas-Peucker on WKB, the latter in
 parallel over features. They are pure Rust and included in WebAssembly builds.
 
-```rust,no_run
+```rust
 use terrio::ops::vector_geom::{self, CombineOptions, ConcaveHullOptions, GeometryOp, SortMethod};
 
 let ds = terrio::open_vector("places.gpkg", &Default::default())?;
@@ -584,10 +569,9 @@ let groups = vector_geom::combine(&ds.layers[0], &CombineOptions { group_by: vec
 let hulls = vector_geom::apply(&groups, &GeometryOp::ConcaveHull(ConcaveHullOptions { ratio: 0.3, ..Default::default() }))?;
 let simple = vector_geom::apply(&hulls, &GeometryOp::Simplify { tolerance: 0.01 })?;
 terrio::write_vector(&[vector_geom::sort(&simple, SortMethod::Hilbert)], "hulls.gpkg", &Default::default())?;
-# Ok::<(), terrio::Error>(())
 ```
 
-```rust,no_run
+```rust
 use terrio::ops::{Resampling, translate, warp};
 
 let dem = terrio::open_raster("dem.tif")?;
@@ -599,7 +583,6 @@ let o = warp::WarpOptions {
 let utm = warp::warp(&[&dem], &o)?;
 let o = translate::TranslateOptions { src_win: Some((0.0, 0.0, 512.0, 512.0)), ..Default::default() };
 let corner = translate::translate(&utm, &o)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 ### Pansharpening
@@ -614,7 +597,6 @@ use terrio::ops::pansharpen::vrt::PansharpenVrt;
 let description = PansharpenVrt::from_paths("pan.tif", &[("rgb.tif".into(), 1)], &Default::default())?;
 description.write("sharp.vrt")?; // source headers only
 let virtual_raster = terrio::open_raster_lazy("sharp.vrt")?;
-# Ok::<(), terrio::Error>(())
 ```
 
 Each `SpectralBand` can reference a separate raster. See [pansharpen](cli.md#pansharpen)
@@ -629,7 +611,6 @@ let visible = viewshed(&dem, &ViewshedOptions {
     observer_x: 500000.0, observer_y: 4400000.0, max_distance: 5000.0,
     ..Default::default()
 })?;
-# Ok::<(), terrio::Error>(())
 ```
 
 `ViewshedMode::Dem` and `Ground` return minimum visible elevation or height above the DEM.
@@ -653,7 +634,6 @@ let parts = create_reference(&route.layers[0], &stones.layers[0], &LineRefOption
     position_field: "pos".into(), step: 1000.0, ..Default::default()
 })?;
 let pos = position(&parts, -1.4345, 51.9497)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 `grid_points` grids coordinate arrays directly; `coordinates` and `subline` are the other
@@ -661,7 +641,7 @@ lookups. See [vector-grid](cli.md#vector-grid) and [lineref](cli.md#lineref).
 
 ### Compare, pixel info and XYZ
 
-```rust,no_run
+```rust
 use terrio::ops::compare::{compare, CompareOptions};
 use terrio::ops::pixel_info::{pixel_info, PixelInfoOptions, Position, PositionCrs};
 use terrio::ops::xyz::{write_xyz, XyzOptions};
@@ -675,7 +655,6 @@ let options = PixelInfoOptions { position_crs: Some(PositionCrs::parse("EPSG:432
 let info = pixel_info(&mut dem, &[Position::new(-105.5, 39.5)], &options)?;
 print!("{}", info.to_text()); // gdallocationinfo's report
 write_xyz(&mut dem, &mut std::io::stdout(), &XyzOptions::default())?;
-# Ok::<(), terrio::Error>(())
 ```
 
 `compare_rasters` compares two open `LazyRaster`s (without the binary, RPC and subdataset
@@ -685,7 +664,7 @@ CSV, text and `-valonly` output or builds a point layer. See [compare](cli.md#co
 
 ### Vector datasets
 
-```rust,no_run
+```rust
 use terrio::ops::concat::{concat, ConcatMode, ConcatOptions, ConcatSource};
 use terrio::ops::partition::{partition_to_dir, PartitionOptions, PartitionWriteMode};
 use terrio::ops::vector_schema::{export_schema_path, set_field_type, FieldSelector, OgrType};
@@ -698,7 +677,6 @@ let options = PartitionOptions { fields: vec!["CONTINENT".into()], ..Default::de
 let write = terrio::VectorWriteOptions { driver: Some(terrio::formats::VectorDriver::GPKG), ..Default::default() };
 partition_to_dir(&[typed], "out", &options, &write, PartitionWriteMode::Create)?;
 println!("{}", export_schema_path("countries.gpkg", &[])?.to_json()); // OGR_SCHEMA
-# Ok::<(), terrio::Error>(())
 ```
 
 `ops::concat`, `ops::partition` (`partition` plans the parts in memory, `partition_to_dir`
@@ -718,7 +696,6 @@ let rgba = nodata_to_alpha(&terrio::open_raster("landsat.tif")?, &Default::defau
 let nlcd = terrio::open_raster("nlcd.tif")?;
 let groups = reclassify(&nlcd, &ReclassifyOptions { mapping: "11=1;[21,25)=2;DEFAULT=0".into(), output_type: None })?;
 let pixels = as_features(&nlcd, &AsFeaturesOptions { geometry: PixelGeometry::Polygon, ..Default::default() })?;
-# Ok::<(), terrio::Error>(())
 ```
 
 `terrio::ops::pixel::Reclassifier` parses and applies GDAL's mapping syntax on its own, and
@@ -738,7 +715,7 @@ quantization settings, supported formats and GDAL differences.
 
 ## File management
 
-```rust,no_run
+```rust
 use terrio::vsi::{self, CopyOptions, ListOptions, SyncOptions, SyncStrategy};
 
 for e in vsi::list("s3://bucket/prefix", &ListOptions { recursive: true, ..Default::default() })? {
@@ -749,7 +726,6 @@ let report = vsi::sync("data/", "s3://bucket/prefix", &SyncOptions { recursive: 
 println!("{} copied, {} up to date", report.copied, report.unchanged);
 vsi::rename("s3://bucket/old", "s3://bucket/new")?;
 vsi::delete("s3://bucket/prefix", true)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 `terrio::vsi` lists, copies, deletes, moves and synchronizes files across local, `/vsimem/`,
@@ -759,14 +735,13 @@ themselves (WebAssembly's `fetch`).
 
 ### Seek-optimized ZIP archives
 
-```rust,no_run
+```rust
 use terrio::vsi::sozip::{self, SozipOptions};
 let options = SozipOptions { junk_paths: true, ..Default::default() };
 sozip::create(&["roads.gpkg", "dem.tif"], "data.zip", &options)?;
 let members = sozip::list("data.zip")?;
 let validation = sozip::validate("data.zip")?;
 sozip::optimize("plain.zip", "optimized.zip", &SozipOptions::default())?;
-# Ok::<(), terrio::Error>(())
 ```
 
 Native outputs use atomic replacement on success. Existing archives are appended to by
@@ -775,13 +750,12 @@ Native outputs use atomic replacement on success. Existing archives are appended
 
 ## Coordinate systems
 
-```rust,no_run
+```rust
 use terrio::crs::{SpatialRef, Transformer};
 
 let src = SpatialRef::parse("EPSG:4326")?;
 let dst = SpatialRef::parse("EPSG:32613")?;
 let (x, y) = Transformer::new(&src, &dst)?.transform(-105.5, 39.5)?;
-# Ok::<(), terrio::Error>(())
 ```
 
 ## Point clouds
@@ -796,13 +770,12 @@ lazy coordinate arrays, time/depth slicing, transposition and netCDF/Zarr numeri
 
 ## GeoPackage validation
 
-```rust,no_run
+```rust
 use terrio::{GpkgValidationOptions, validate_gpkg, validate_gpkg_bytes};
 let options = GpkgValidationOptions { full_check: true, ..Default::default() };
 let report = validate_gpkg("data.gpkg", &options)?;
 let from_bytes = validate_gpkg_bytes(&std::fs::read("data.gpkg")?, &options)?;
 assert!(report.is_complete && from_bytes.is_complete);
-# Ok::<(), terrio::Error>(())
 ```
 
 `GpkgValidation` exposes validity, completeness, version, requirement-numbered
@@ -812,7 +785,7 @@ errors, warnings and unsupported checks. It serializes validity/completeness as
 
 ## GeoPackage stored tables
 
-```rust,no_run
+```rust
 use terrio::gpkg_tables::{GpkgTables, StoredTableLimits, StoredValue};
 let db = GpkgTables::open("data.gpkg", StoredTableLimits { max_rows: 1_000_000, ..Default::default() })?;
 for table in db.tables() {
@@ -826,7 +799,6 @@ for row in db.rows(&srs.name)? {
         println!("{srs_id}");
     }
 }
-# Ok::<(), terrio::Error>(())
 ```
 
 `terrio::gpkg_tables` reads the stored tables of a GeoPackage or any SQLite database apart from

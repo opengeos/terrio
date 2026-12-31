@@ -1,4 +1,4 @@
-# Current #253 benchmark recheck (2026-11-02)
+# Issue #253 benchmark recheck (2026-11-02)
 
 Terrio 0.6.1 at `328c3cc2` was built in release mode and compared with GDAL
 3.13.3 / PROJ 9.9.0 on Linux/glibc 2.44, Intel Xeon w7-3445. All eight original
@@ -71,7 +71,7 @@ ring orientation/start and multipart order remain excluded as documented.
 
 ## Regression evidence and remaining scope
 
-The current release CLI passes all 26 `benchmark-metadata` / `benchmark-compat`
+The 0.6.1 release CLI passes all 26 `benchmark-metadata` / `benchmark-compat`
 conformance cases against GDAL 3.13.3. These cover GCP-only georeferencing, color
 and schema preservation, COG pyramids, versioned terrain, WebP options/alpha and
 eight JPEG XL sample-depth/layout combinations. Current-main
@@ -83,6 +83,6 @@ The [vendor article](https://bitruvius.com/blog/engineered-not-prompted/) was
 rechecked for this audit. It offers raw data and scripts on request and provides
 no download links for the five reproductions. Their exact source assets,
 commands, expected outputs and, for the codec failures, platform/decoder details
-remain unavailable. Issue #253 must remain open for that scope. The separate
-[GDAL statistics observation](benchmark-parity.md#gdal-multithreaded-statistics)
-is not a Terrio defect and is outside these eight timed cases.
+remain unavailable. The separate
+GDAL statistics row ([correctness gates](benchmarks.md#correctness-gates)) is outside these eight
+timed cases.

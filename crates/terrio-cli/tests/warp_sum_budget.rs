@@ -77,8 +77,8 @@ fn an_automatic_sum_reads_the_overview_within_a_budget_the_full_resolution_excee
     }
 }
 
-/// A 23171 x 23171 Float32 VRT holding 32 x 32 ones in its corner.
-const LARGE: &str = r#"<VRTDataset rasterXSize="23171" rasterYSize="23171">
+/// A 32768 x 32769 Float32 VRT holding 32 x 32 ones in its corner.
+const LARGE: &str = r#"<VRTDataset rasterXSize="32768" rasterYSize="32769">
   <SRS>EPSG:3857</SRS>
   <GeoTransform>0, 1, 0, 32, 0, -1</GeoTransform>
   <VRTRasterBand dataType="Float32" band="1">
@@ -93,24 +93,24 @@ const LARGE: &str = r#"<VRTDataset rasterXSize="23171" rasterYSize="23171">
 
 #[test]
 fn a_sum_just_over_the_default_budget_is_refused() {
-    // Two sources are held whole: twice 23171 x 23171 pixels of 4 bytes, 4,295,161,928, just over
-    // the default 4 GiB.
+    // Of several sources, one is held at a time, here whole: 32768 x 32769 pixels of 4 bytes,
+    // 4,295,098,368, just over the default 4 GiB.
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     std::fs::write(d.join("large.vrt"), LARGE).unwrap();
     write_ones(d, "ones.tif", 1);
     let mut command = Command::new(env!("CARGO_BIN_EXE_terrio"));
-    command.args(["warp", "large.vrt", "large.vrt", "out.tif", "-r", "sum", "--ts", "1", "1"]).current_dir(d);
+    command.args(["warp", "ones.tif", "large.vrt", "out.tif", "-r", "sum", "--ts", "1", "1"]).current_dir(d);
     let refused = command.env_remove("TERRIO_WARP_SUM_MAX_BYTES").output().unwrap();
     let message = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "{message}");
-    assert!(message.contains("about 4295161928 bytes") && message.contains("TERRIO_WARP_SUM_MAX_BYTES=4294967296"), "{message}");
+    assert!(message.contains("about 4295098368 bytes") && message.contains("TERRIO_WARP_SUM_MAX_BYTES=4294967296"), "{message}");
 }
 
 #[test]
 fn a_sum_counts_the_bytes_of_every_band() {
     // 32 x 32 Float32 ones summed into 1 x 1 under 6,000 bytes. Each band holds 4 bytes per
-    // pixel, so one band (4,096) fits and two (8,192) do not.
+    // pixel, so one band (4,096) fits and two (8,192) do not. Of two sources, one is held at a time.
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     write_ones(d, "one.tif", 1);
@@ -119,9 +119,12 @@ fn a_sum_counts_the_bytes_of_every_band() {
     let message = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "{message}");
     assert!(message.contains("about 8192 bytes"), "{message}");
-    let fits = run(d, "6000", &["warp", "one.tif", "out.tif", "-r", "sum", "--ts", "1", "1", "--ot", "Float64"]);
-    assert!(fits.status.success(), "{}", String::from_utf8_lossy(&fits.stderr));
-    assert_eq!(total(&d.join("out.tif")), 1024.0);
+    for sources in [&["one.tif"][..], &["one.tif", "one.tif"]] {
+        let args = [&["warp"], sources, &["out.tif", "-r", "sum", "--ts", "1", "1", "--ot", "Float64"]].concat();
+        let fits = run(d, "6000", &args);
+        assert!(fits.status.success(), "{}", String::from_utf8_lossy(&fits.stderr));
+        assert_eq!(total(&d.join("out.tif")), 1024.0);
+    }
 }
 
 #[test]

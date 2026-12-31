@@ -25,7 +25,7 @@ use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows}
 use super::geoparquet_column_order::ColumnOrderWriter;
 use super::geoparquet_stored::StoredColumns;
 use super::geoparquet_zstd::{self, SharedInput};
-use super::parquet_options::{ParquetCompression, ParquetGeoTypes, ParquetGeometryEncoding, ParquetOptions};
+use super::parquet_options::{GeoParquetVersion, ParquetCompression, ParquetGeoTypes, ParquetGeometryEncoding, ParquetOptions};
 use super::profile::LayerProfile;
 use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type_of};
 use crate::crs::SpatialRef;
@@ -51,6 +51,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader
 use parquet::arrow::arrow_writer::{ArrowLeafColumn, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
@@ -483,7 +484,7 @@ pub(crate) fn open_sparse_epsg_only(
     columns: Option<&[String]>,
 ) -> Result<ParquetStream> {
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(file.prefetch(ranges)?) };
-    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns)
+    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns, false)
 }
 
 /// Announces the byte ranges about to be read, to readers whose bytes the caller fetches.
@@ -579,7 +580,7 @@ pub(crate) fn open_remote(path: &str, bbox: Option<(f64, f64, f64, f64)>, batch_
         }
         Ok(())
     };
-    let stream = ParquetStream::open(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None)?;
+    let stream = ParquetStream::open_with::<true, _>(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None, true)?;
     Ok(Some(stream.with_prefetcher(remote_prefetch)))
 }
 
@@ -626,12 +627,16 @@ impl ParquetStream {
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
     ) -> Result<Self> {
-        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns)
+        // Bytes the caller fetches are announced by whole column chunks: the page index would only
+        // be one more read.
+        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns, prefetch.is_none())
     }
 
     /// As [`Self::open`], with the layer's CRS resolved by the CRS engine (`ENGINE`), or reduced
     /// to the EPSG code the file's `crs` names (see [`epsg_only_crs`]). The choice is made at
-    /// compile time, so a build that only opens files without the engine leaves it out.
+    /// compile time, so a build that only opens files without the engine leaves it out. With
+    /// `page_index`, a read with a filter loads the file's offset index, when it has a sound one, to
+    /// skip the pages without a row in the rectangle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with<const ENGINE: bool, R: parquet::file::reader::ChunkReader + 'static>(
         open: impl Fn() -> Result<R>,
@@ -641,6 +646,7 @@ impl ParquetStream {
         batch_size: usize,
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
+        page_index: bool,
     ) -> Result<Self> {
         let bbox = bbox.map(super::corners_extent);
         let err = |e: &dyn std::fmt::Display| Error::InvalidData(format!("Parquet: {e}"));
@@ -692,7 +698,7 @@ impl ParquetStream {
         // With a filter: the row groups whose statistics overlap it, then the rows that do.
         let mut row_selection = None;
         let mut fids: Option<Vec<u64>> = None;
-        let meta = builder.metadata().clone();
+        let mut meta = builder.metadata().clone();
         let mut groups: Vec<usize> = match row_groups {
             Some(g) => {
                 let mut g = g.to_vec();
@@ -709,6 +715,9 @@ impl ParquetStream {
             let (kept_groups, selected, kept) =
                 select_rows(&builder, SharedInput(Arc::new(open()?)), covering, geom_index, &encoding, rect, &groups, prefetch)?;
             groups = kept_groups;
+            if page_index && !groups.is_empty() {
+                meta = with_offset_index(meta, &input, &groups);
+            }
             row_selection = Some(selected);
             fids = Some(kept);
         } else if row_groups.is_some() {
@@ -1001,7 +1010,7 @@ impl ParquetStream {
         if let Some(arr) = col["bbox"].as_array() {
             let bounds = match arr.as_slice() {
                 [x0, y0, x1, y1] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
-                [x0, y0, _, x1, y1, _] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
+                [x0, y0, _, x1, y1, _] | [x0, y0, _, _, x1, y1, _, _] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
                 _ => None,
             };
             if let Some((Some(x0), Some(y0), Some(x1), Some(y1))) = bounds
@@ -1187,6 +1196,35 @@ pub(super) fn geometry_meets(g: &Geometry, (x0, y0, x1, y1): (f64, f64, f64, f64
     let finite = |v: f64, at: f64| if v.is_finite() { v } else { at };
     crate::ops::vector_filter::SpatialFilter::rect((finite(x0, b.min_x), finite(y0, b.min_y), finite(x1, b.max_x), finite(y1, b.max_y)))
         .intersects(g)
+}
+
+/// `meta` with the file's offset index, which tells where each page of a column chunk is: `meta` as
+/// it is when the file has none, or one that cannot be read or does not describe the chunks of
+/// `groups`. The chunks are read whole then, as the index is only there to read less.
+pub(super) fn with_offset_index<T: parquet::file::reader::ChunkReader>(
+    meta: Arc<ParquetMetaData>,
+    input: &T,
+    groups: &[usize],
+) -> Arc<ParquetMetaData> {
+    if groups.iter().all(|&g| meta.row_group(g).columns().iter().all(|c| c.offset_index_offset().is_none())) {
+        return meta;
+    }
+    let mut reader = ParquetMetaDataReader::new_with_metadata(meta.as_ref().clone()).with_offset_index_policy(PageIndexPolicy::Optional);
+    let Ok(indexed) = reader.read_page_indexes(input).and_then(|()| reader.finish()) else { return meta };
+    let sound = groups.iter().all(|&g| {
+        let index = indexed.page_index_for_row_group(g);
+        let rows = indexed.row_group(g).num_rows();
+        indexed.row_group(g).columns().iter().enumerate().all(|(leaf, chunk)| {
+            let (start, len) = chunk.byte_range();
+            index.offset_index(leaf).map(|o| o.page_locations()).is_none_or(|pages| {
+                super::geoparquet_arrow::pages_fill_chunk(pages, start, len)
+                    && pages.first().is_some_and(|p| p.first_row_index == 0)
+                    && pages.last().is_some_and(|p| p.first_row_index < rows)
+                    && pages.is_sorted_by_key(|p| p.first_row_index)
+            })
+        })
+    });
+    if sound { Arc::new(indexed) } else { meta }
 }
 
 /// The row groups and rows a bounding-box filter keeps, with the file row numbers of the kept
@@ -1851,8 +1889,7 @@ pub fn to_bytes_with(layer: &Layer, options: &ParquetOptions) -> Result<Vec<u8>>
         if enc.native.is_none() {
             let mut names = Vec::new();
             for g in layer.features.iter().filter_map(|f| f.geometry.as_ref()) {
-                let (z, m) = crate::vector::geometry_dims(g);
-                super::profile::add_type_name(&mut names, g.geom_type(), z, m);
+                options.add_listed_type(&mut names, g);
             }
             writer.geo.type_names = names;
         }
@@ -2073,6 +2110,27 @@ fn parquet_schema_with_geometry(
     Ok(parquet::schema::types::SchemaDescriptor::new(Arc::new(new_root)))
 }
 
+impl ParquetOptions {
+    /// The geometry written for `g`: `g`, or its linear form in GeoParquet 2.0, which takes no curves.
+    fn written<'g>(&self, g: &'g Geometry) -> Cow<'g, Geometry> {
+        match self.geoparquet_version {
+            GeoParquetVersion::V1_1 => Cow::Borrowed(g),
+            GeoParquetVersion::V2_0 => g.as_linear(),
+        }
+    }
+
+    /// Adds the type of a geometry of the input to those that the `geo` metadata lists. GeoParquet
+    /// 2.0 lists the types of the statistics, which leave out an empty geometry, written as null.
+    pub(crate) fn add_listed_type(&self, names: &mut Vec<String>, g: &Geometry) {
+        let (z, m) = crate::vector::geometry_dims(g);
+        match self.geoparquet_version {
+            GeoParquetVersion::V1_1 => super::profile::add_type_name(names, g.geom_type(), z, m),
+            GeoParquetVersion::V2_0 if g.bbox().is_none() => {}
+            GeoParquetVersion::V2_0 => super::profile::add_type_name(names, g.geom_type().to_linear(), z, m),
+        }
+    }
+}
+
 /// The geometry types and extent of the features written, for the `geo` metadata.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GeoStats {
@@ -2080,6 +2138,10 @@ pub(crate) struct GeoStats {
     type_names: Vec<String>,
     /// The extent `[min_x, min_y, max_x, max_y]`.
     bbox: Option<[f64; 4]>,
+    /// The ranges of the Z and M values, for GeoParquet 2.0.
+    zm: [Option<[f64; 2]>; 2],
+    /// Some geometry has Z or M values without a range (not finite).
+    unbounded_zm: bool,
 }
 
 impl GeoStats {
@@ -2093,6 +2155,24 @@ impl GeoStats {
         if let Some(b) = o.bbox {
             self.add_bbox(b);
         }
+        for (range, more) in self.zm.iter_mut().zip(o.zm) {
+            if let Some(r) = more {
+                GroupGeoStats::extend_range(range, r);
+            }
+        }
+        self.unbounded_zm |= o.unbounded_zm;
+    }
+
+    /// The `bbox` of the `geo` metadata: GeoParquet 2.0 asks for the range of each dimension (M only
+    /// beside Z), and 1.1 files keep those of X and Y.
+    fn listed_bbox(&self, version: GeoParquetVersion) -> Option<Vec<f64>> {
+        let [min_x, min_y, max_x, max_y] = self.bbox?;
+        let ([Some(z), m], GeoParquetVersion::V2_0) = (self.zm, version) else {
+            return (version == GeoParquetVersion::V1_1 || !self.unbounded_zm).then(|| vec![min_x, min_y, max_x, max_y]);
+        };
+        let ends = |i: usize| [Some(z), m].into_iter().flatten().map(move |r| r[i]);
+        let bounds = [min_x, min_y].into_iter().chain(ends(0)).chain([max_x, max_y]).chain(ends(1));
+        (!self.unbounded_zm).then(|| bounds.collect())
     }
 
     /// Extends the extent to a geometry's bounds.
@@ -2150,6 +2230,13 @@ impl ParquetEncoder {
     pub(crate) fn with_options(mut self, options: &ParquetOptions, layer: &Layer, profile: &LayerProfile) -> Result<Self> {
         options.check()?;
         self.options = options.clone();
+        // GeoParquet 2.0 takes a CRS as PROJJSON only, where 1.1 readers also take WKT.
+        if options.geoparquet_version == GeoParquetVersion::V2_0 && matches!(self.crs, Some(Value::String(_))) {
+            return Err(Error::Unsupported(format!(
+                "the CRS of layer '{}' has no PROJJSON form, which GeoParquet 2.0 requires: write GEOPARQUET_VERSION=1.1",
+                layer.name
+            )));
+        }
         let covering = options.covering_name();
         // A repeated column name would write a file that readers cannot use (GDAL writes it).
         let attributes = self.schema.fields().len() - 2;
@@ -2242,7 +2329,7 @@ impl ParquetEncoder {
         // The columns' order is declared as the Arrow C++ readers (GDAL, pyarrow) know it,
         // or they drop the min/max statistics of the covering columns.
         let mut opts = ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true);
-        if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
+        if self.options.geo_types() != ParquetGeoTypes::No {
             opts = opts.with_parquet_schema(parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?);
         }
         let arrow = ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?;
@@ -2268,8 +2355,9 @@ impl ParquetEncoder {
             geometry_name: self.options.geometry_name.clone(),
             covering_name: self.options.covering_name(),
             crs: self.crs.clone(),
-            geo: GeoStats { type_names: self.stored.as_ref().map(|s| s.type_names.clone()).unwrap_or_default(), bbox: None },
-            geo_types: self.options.use_parquet_geo_types,
+            geo: GeoStats { type_names: self.stored.as_ref().map(|s| s.type_names.clone()).unwrap_or_default(), ..GeoStats::default() },
+            geo_types: self.options.geo_types(),
+            version: self.options.geoparquet_version,
             geometry_leaf,
             group_geo: GroupGeoStats::default(),
             zrip_level: (cfg!(not(feature = "libzstd")) && self.options.compression == ParquetCompression::Zstd)
@@ -2309,11 +2397,12 @@ impl ParquetEncoder {
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());
         let mut geo = GeoStats::default();
-        let collect_geo_stats = self.options.use_parquet_geo_types != ParquetGeoTypes::No;
+        let collect_geo_stats = self.options.geo_types() != ParquetGeoTypes::No;
         let mut row_stats = if collect_geo_stats { Vec::with_capacity(chunk.len()) } else { Vec::new() };
         // Each geometry's bounds, ISO WKB, type and Z/M dimensions, computed in parallel.
         let encoded = crate::par::map_range(chunk.len(), |j| {
-            let g = chunk[j].geometry.as_ref();
+            let g = chunk[j].geometry.as_ref().map(|g| self.options.written(g));
+            let g = g.as_deref();
             let bb = g.and_then(|g| g.bbox());
             let t = g.map(|g| {
                 let (z, m) = crate::vector::geometry_dims(g);
@@ -2335,12 +2424,21 @@ impl ParquetEncoder {
             };
             (wkb_bytes, bb, t, row_stat)
         });
+        let v2 = self.options.geoparquet_version == GeoParquetVersion::V2_0;
         for (geometry, bb, t, row_stat) in encoded {
+            if let (true, Some(s), Some((_, z, m))) = (v2, &row_stat, t) {
+                for (range, (has, r)) in geo.zm.iter_mut().zip([(z, s.z), (m, s.m)]) {
+                    geo.unbounded_zm |= has && !r.is_some_and(|r| GroupGeoStats::extend_range(range, r));
+                }
+            }
             if collect_geo_stats {
                 row_stats.push(row_stat);
             }
-            // A native column stores one type, which is the one listed (see below).
-            if let (Some((t, z, m)), None) = (t, self.native) {
+            // A native column stores one type, which is the one listed (see below). GeoParquet 2.0
+            // lists the types of the statistics: not that of an empty geometry, written as null.
+            if let (Some((t, z, m)), None) = (t, self.native)
+                && (bb.is_some() || !v2)
+            {
                 super::profile::add_type_name(&mut geo.type_names, t, z, m);
             }
             if let Some(b) = &bb {
@@ -2418,6 +2516,7 @@ pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
     geo: GeoStats,
     /// Native Parquet `Geometry` logical type and statistics mode (`USE_PARQUET_GEO_TYPES`).
     geo_types: ParquetGeoTypes,
+    version: GeoParquetVersion,
     /// Parquet leaf column index of the geometry column, for attaching per-row-group geospatial
     /// statistics.
     geometry_leaf: Option<usize>,
@@ -2517,7 +2616,8 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
         self.flush_group()?;
         let mut schema = self.schema.as_ref().clone();
         if self.geo_types != ParquetGeoTypes::Only {
-            let geo = geo_metadata(&self.encoding, &self.geometry_name, self.covering_name.as_deref(), self.crs.take(), &self.geo);
+            let covering = self.covering_name.as_deref();
+            let geo = geo_metadata(self.version, &self.encoding, &self.geometry_name, covering, self.crs.take(), &self.geo);
             let geo = geo.to_string();
             self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.clone()));
             schema.metadata.insert("geo", geo);
@@ -2532,9 +2632,15 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
 }
 
 /// The `geo` metadata of a file whose geometries `geo` describes, with `crs` (from `geo_crs`).
-fn geo_metadata(encoding: &str, geometry: &str, covering: Option<&str>, crs: Option<Value>, geo: &GeoStats) -> Value {
+fn geo_metadata(
+    version: GeoParquetVersion,
+    encoding: &str,
+    geometry: &str,
+    covering: Option<&str>,
+    crs: Option<Value>,
+    geo: &GeoStats,
+) -> Value {
     let types = &geo.type_names;
-    let bounds = geo.bbox;
     let mut col = json!({"encoding": encoding, "geometry_types": types});
     if let Some(c) = covering {
         col["covering"] = json!({"bbox": {
@@ -2542,13 +2648,17 @@ fn geo_metadata(encoding: &str, geometry: &str, covering: Option<&str>, crs: Opt
             "xmax": [c, "xmax"], "ymax": [c, "ymax"],
         }});
     }
-    if let Some(b) = bounds {
+    if let Some(b) = geo.listed_bbox(version) {
         col["bbox"] = json!(b);
     }
     if let Some(crs) = crs {
         col["crs"] = crs;
     }
-    json!({"version": "1.1.0", "primary_column": geometry, "columns": {geometry: col}})
+    let version = match version {
+        GeoParquetVersion::V1_1 => "1.1.0",
+        GeoParquetVersion::V2_0 => "2.0.0",
+    };
+    json!({"version": version, "primary_column": geometry, "columns": {geometry: col}})
 }
 
 /// The `crs` of the `geo` metadata for a layer: `None` to leave it out.
@@ -4911,6 +5021,123 @@ mod tests {
             let expected: Vec<_> = shapes.iter().filter(|(_, meets)| *meets).map(|(text, _)| Some(wkt::parse(text).unwrap())).collect();
             assert_eq!(kept, expected, "covering {covering}");
         }
+    }
+
+    /// `GEOPARQUET_VERSION=2.0` writes what version 2.0.0 of the specification asks: WKB in a column of
+    /// the `Geometry` logical type, `geo` metadata of that version, whose geometry types are those of
+    /// the statistics and whose CRS is that of the logical type (PROJJSON, or `null` beside `srid:0`),
+    /// and a covering column only when asked.
+    #[test]
+    fn geoparquet_2_files_follow_the_specification() {
+        let mixed = [
+            Some(Geometry::Point(Coord { x: 7.0, y: 46.0, z: Some(3.0), m: Some(1.0) })),
+            Some(Geometry::polygon(vec![Coord::xy(7.0, 46.0), Coord::xy(8.0, 46.0), Coord::xy(8.0, 47.0)], vec![])),
+            None,
+            Some(Geometry::Point(Coord { x: 7.5, y: 46.5, z: None, m: Some(2.0) })),
+        ];
+        for (epsg, native) in [(Some(4326), None), (Some(2056), Some("{")), (None, Some("srid:0"))] {
+            let mut layer = Layer::new("t");
+            layer.set_crs_epsg(epsg);
+            for (fid, geometry) in mixed.iter().enumerate() {
+                layer.push(Feature { fid: fid as u64, geometry: geometry.clone(), attributes: vec![] });
+            }
+            for covering in [false, true] {
+                let mut o = ParquetOptions::default();
+                o.set("GEOPARQUET_VERSION", "2.0").unwrap();
+                if covering {
+                    o.set("WRITE_COVERING_BBOX", "YES").unwrap();
+                }
+                let bytes = to_bytes_with(&layer, &o).unwrap();
+                let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+                let geo = file_geo(&meta);
+                assert_eq!((geo["version"].as_str(), geo["primary_column"].as_str()), (Some("2.0.0"), Some("geometry")));
+                let column = &geo["columns"]["geometry"];
+                assert_eq!(column["encoding"], "WKB");
+                assert_eq!(column.get("covering").is_some(), covering);
+                assert_eq!(meta.file_metadata().schema_descr().num_columns(), if covering { 5 } else { 1 });
+                let descr = meta.file_metadata().schema_descr().column(0);
+                let Some(LogicalType::Geometry(g)) = descr.logical_type_ref() else { panic!("no Geometry logical type") };
+                assert_eq!(g.crs.is_some(), native.is_some());
+                assert!(g.crs.as_deref().unwrap_or_default().starts_with(native.unwrap_or_default()), "{:?}", g.crs);
+                match (epsg, column.get("crs")) {
+                    (Some(4326), None) | (None, Some(Value::Null)) => {}
+                    (Some(2056), Some(crs)) => assert_eq!(Some(crs), serde_json::from_str(g.crs.as_deref().unwrap()).ok().as_ref()),
+                    other => panic!("crs {other:?}"),
+                }
+                let codes = meta.row_group(0).column(0).geo_statistics().unwrap().geospatial_types().unwrap().clone();
+                let mut types: Vec<String> = codes.into_iter().map(|c| wkb_type_code_name(c).unwrap()).collect();
+                let mut listed: Vec<String> = serde_json::from_value(column["geometry_types"].clone()).unwrap();
+                types.sort_unstable();
+                listed.sort_unstable();
+                assert_eq!(listed, types);
+                assert_eq!(listed, ["Point M", "Point ZM", "Polygon"]);
+                assert_eq!(column["bbox"], json!([7.0, 46.0, 3.0, 1.0, 8.0, 47.0, 3.0, 2.0]));
+                let back = parse(bytes, "t").unwrap();
+                assert_eq!(back.crs_epsg(), epsg);
+                assert!(back.features.iter().map(|f| &f.geometry).eq(&mixed));
+            }
+        }
+    }
+
+    /// A GeoParquet 2.0 file holds the linear form of curves, does not list the type of an empty
+    /// geometry, and gives the range of Z beside those of X and Y, in the input's order and sorted.
+    #[test]
+    fn geoparquet_2_lists_the_types_and_ranges_of_its_statistics() {
+        let z = |x: f64, y: f64, z: f64| Coord { x, y, z: Some(z), m: None };
+        let arc = Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)]);
+        let empty = Geometry::polygon(vec![], vec![]);
+        let layer = |geometries: &[Geometry]| {
+            let mut layer = Layer::new("t");
+            layer.set_crs_epsg(Some(4326));
+            for (fid, g) in geometries.iter().enumerate() {
+                layer.push(Feature { fid: fid as u64, geometry: Some(g.clone()), attributes: vec![] });
+            }
+            layer
+        };
+        let column = |geometries: &[Geometry], version: &str, sort: &str| {
+            let mut o = ParquetOptions::default();
+            o.set("GEOPARQUET_VERSION", version).unwrap();
+            o.set("SORT_BY_BBOX", sort).unwrap();
+            let bytes = to_bytes_with(&layer(geometries), &o).unwrap();
+            let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+            (file_geo(&meta)["columns"]["geometry"].clone(), parse(bytes, "t").unwrap())
+        };
+        for sort in ["NO", "YES"] {
+            let mixed = [arc.clone(), Geometry::GeometryCollection(vec![arc.clone()]), empty.clone(), Geometry::Point(Coord::xy(1.0, 0.5))];
+            let (geo, back) = column(&mixed, "2.0", sort);
+            assert_eq!(geo["geometry_types"], json!(["LineString", "GeometryCollection", "Point"]), "{sort}");
+            assert!(back.features.iter().filter_map(|f| f.geometry.as_ref()).all(|g| !g.is_curved()), "{sort}");
+            assert!(back.features.iter().any(|f| f.geometry == Some(arc.to_linear())), "{sort}");
+            let (geo, back) = column(&mixed, "1.1", sort);
+            assert_eq!(geo["geometry_types"], json!(["CircularString", "GeometryCollection", "Polygon", "Point"]), "{sort}");
+            assert!(back.features.iter().any(|f| f.geometry.as_ref() == Some(&arc)), "{sort}");
+            let points = [Geometry::Point(z(1.0, 2.0, 3.0)), Geometry::Point(z(4.0, 5.0, -6.0)), Geometry::Point(Coord::xy(0.0, 9.0))];
+            assert_eq!(column(&points, "2.0", sort).0["bbox"], json!([0.0, 2.0, -6.0, 4.0, 9.0, 3.0]), "{sort}");
+            assert_eq!(column(&points, "1.1", sort).0["bbox"], json!([0.0, 2.0, 4.0, 9.0]), "{sort}");
+            let measured = [Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) })];
+            assert_eq!(column(&measured, "2.0", sort).0["bbox"], json!([1.0, 2.0, 1.0, 2.0]), "{sort}");
+            let unbounded = [Geometry::Point(z(1.0, 2.0, f64::NAN)), Geometry::Point(z(1.0, 2.0, 3.0))];
+            assert!(column(&unbounded, "2.0", sort).0.get("bbox").is_none(), "{sort}");
+        }
+    }
+
+    /// A CRS that has no PROJJSON form is written as WKT in a GeoParquet 1.1 file, and refused in a
+    /// 2.0 file, which takes PROJJSON only.
+    #[test]
+    fn geoparquet_2_refuses_a_crs_without_projjson() {
+        let mut layer = Layer::new("t");
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::Point(Coord::xy(7.0, 46.0))), attributes: vec![] });
+        let geographic = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        layer.set_crs_wkt(Some(format!(r#"PROJCS["custom",{geographic},PROJECTION["Not_A_Projection"],UNIT["metre",1]]"#)));
+        let write = |version: &str| {
+            let mut o = ParquetOptions::default();
+            o.set("GEOPARQUET_VERSION", version).unwrap();
+            to_bytes_with(&layer, &o)
+        };
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(write("1.1").unwrap())).unwrap().metadata().clone();
+        assert!(file_geo(&meta)["columns"]["geometry"]["crs"].is_string());
+        let refused = write("2.0").unwrap_err();
+        assert!(matches!(&refused, Error::Unsupported(m) if m.contains("PROJJSON")), "{refused}");
     }
 
     /// `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` writes Parquet `Geometry` logical types and per-row-group

@@ -46,13 +46,14 @@ when the result is large; batch jobs over many files belong to the CLI.
       `tr_assign_crs`, `tr_overviews`, `tr_read_window`, `tr_read`, `dim`, `names`, `as.array`, `as.matrix`,
       `as.data.frame`), lossless `bit64::integer64` attributes, and safe dead-pointer handling across `readRDS()`.
 - [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
-      `tr_to_crs`, `tr_warp`, `tr_clip` (including `snap = c("out", "in", "near")`), `tr_sample`,
-      `tr_contour`, `tr_rasterize`, `tr_polygonize`, `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
+      `tr_to_crs`, `tr_warp`, `tr_clip` (including `snap = c("out", "in", "near")`),
+      `tr_clip_vector`, `tr_mosaic`, `tr_sample`, `tr_contour`, `tr_rasterize`, `tr_polygonize`,
+      `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
 - [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,
-      `tr_slice`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with `tr_to_zarr_store`
-      writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`, `gs://`, `az://`)
-      byte-range reads (`tr_network_stats`, `tr_set_path_specific_option`), and PMTiles/MBTiles
-      archives (`open_options`).
+      `tr_slice`, `tr_mosaic_multidim`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with
+      `tr_to_zarr_store` writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`,
+      `gs://`, `az://`) byte-range reads (`tr_network_stats`, `tr_set_path_specific_option`), and
+      PMTiles/MBTiles archives (`open_options`).
 - [x] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`,
       and `as_sf()`, `wk` geometry handlers (`wk::as_wkb()`, `wk::wk_crs()`, `wk::wk_handle()`),
       and GeoArrow C Data Stream / IPC exchange (`tr_to_arrow()`, `tr_from_arrow()`,
@@ -383,7 +384,7 @@ Command-group progress:
       GTiff and COG writers support packed unsigned samples, with compatible copies retaining
       stored bit widths, including selected overviews (#711, #860).
 - [x] Vector: Shapefile (with `.prj`, `.cpg` and zipped), FlatGeobuf (with its spatial index),
-      GeoParquet 1.1 (with bounding-box filtering), CSV with point or WKT columns, XLSX as GDAL's
+      GeoParquet 1.1 and 2.0 (with bounding-box filtering), CSV with point or WKT columns, XLSX as GDAL's
       driver reads and writes it.
 - [ ] XLSX layer layout options across Rust, CLI/MCP, Python and JavaScript/WASM,
       and a Rust workbook model beyond GDAL; `Workbook::add_layer` still needs

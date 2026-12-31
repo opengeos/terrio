@@ -16,11 +16,18 @@ with rasterio.open("dem_x2.tif", "w", **profile) as dst:
     dst.write(dem.filled() * 2, 1, window=Window(0, 0, 512, 512))
 ```
 
-`from rasterio.x import y` becomes `from terrio.rio.x import y`. Nothing else changes: band
-indexes start at 1, transforms are `affine.Affine` objects, windows are rasterio's (fractional
-offsets and sizes included), reads of datasets with nodata (or an alpha band) give masked arrays,
+`from rasterio.x import y` becomes `from terrio.rio.x import y`. See [Not covered](#not-covered)
+for missing APIs and [Agreement with rasterio](#agreement-with-rasterio) for differences in
+results, including resampling near nodata pixels.
+
+Band indexes start at 1 and transforms are `affine.Affine` objects. Windows support fractional
+offsets and sizes. Reads of datasets with nodata (or an alpha band) give masked arrays,
 and errors are rasterio's (`RasterioIOError`, `CRSError`, `WindowError`...), raised for the same
 misuse.
+
+The API is rasterio's, designed by Sean Gillies and the rasterio contributors; several of
+terrio.rio's algorithms are adapted from rasterio's code (BSD-3-Clause, see
+[Acknowledgements](acknowledgements.md#python-apis)).
 
 It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed with terrio);
 `terrio.rio.plot` uses matplotlib when it is installed.

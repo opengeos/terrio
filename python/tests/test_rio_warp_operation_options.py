@@ -164,3 +164,36 @@ def test_strict_warp_keeps_projection_domain_misses():
         transform_options={"ONLY_BEST": "YES"},
     )
     assert warp.source_window((0, 0, 5, 5)) is None
+
+
+def test_a_block_refused_by_only_best_leaves_the_others_readable(tmp_path):
+    """A block that needs the missing grid fails, before and after one that does not."""
+    # Eastings of Gauss-Kruger zone 3 are 3,000 km more than UTM's.
+    src_gt = Affine(10000, 0, 350000, 0, -10000, 5940000)
+    dst_gt = Affine.translation(3_000_000, 0) * src_gt
+    data = np.arange(1, 256 * 256 + 1, dtype="float32").reshape(256, 256)
+    size = {"width": 256, "height": 256}
+    path = tmp_path / "tall.tif"
+    with rio.open(
+        path, "w", count=1, dtype="float32", crs="EPSG:25832", transform=src_gt, **size
+    ) as ds:
+        ds.write(data, 1)
+    germany, south = ((2, 6), (21, 25)), ((200, 204), (21, 25))
+    # Exact: a point interpolated between two others is not checked by itself.
+    grid = {"crs": "EPSG:31467", "transform": dst_gt, "tolerance": 0, **size}
+    try:
+        terrio.set_network_enabled(False)
+        terrio.set_grid_search_paths([])
+        with rio.open(path) as src:
+            with WarpedVRT(src, **grid) as vrt:
+                assert vrt.block_shapes == [(128, 256)]
+                expected = vrt.read(1, window=south)
+            assert expected.all()
+            with WarpedVRT(src, ONLY_BEST="YES", **grid) as vrt:
+                for _ in range(2):
+                    with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*BETA2007"):
+                        vrt.read(1, window=germany)
+                    np.testing.assert_array_equal(vrt.read(1, window=south), expected)
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)

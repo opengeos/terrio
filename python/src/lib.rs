@@ -17,6 +17,7 @@ mod grid;
 mod hyperspectral;
 mod inspection;
 mod interpolate_na;
+mod layer_arrays;
 mod manage;
 mod multidim;
 mod ops;

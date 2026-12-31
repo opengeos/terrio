@@ -812,7 +812,7 @@ writes none, with a warning).
 | `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive (`--overwrite` replaces a file of a format that holds one layer whole); add a raster to a PMTiles or MBTiles archive of image tiles |
 | `--preserve-fid` | GeoPackage vectors | Use parsed feature IDs, including reader-generated IDs, as primary keys |
 | `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
-| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=YES\|NO\|AUTO`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES=NO\|YES\|ONLY` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
+| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=YES\|NO\|AUTO`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES=AUTO\|NO\|YES\|ONLY` and `GEOPARQUET_VERSION=AUTO\|1.1\|2.0` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
 | `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; COG: `LEVEL`; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
 | `--minzoom N`, `--maxzoom N` | both | Zoom levels of PMTiles, MBTiles and MVT outputs |
 | `--kmz-resource PATH[=FILE]` | vectors | Pack an icon or companion file into a KMZ archive |
@@ -1541,8 +1541,8 @@ warp's working memory (64 MiB) bounds: a coarse output, such as `--ts 1 1`, is a
 to split, whose window, often the whole source, is read and summed a strip of rows at a time,
 with the same output. A strip holds as many rows as the working memory does, at least one, and
 the next strip is read while one is summed, so two are held at once. A `sum` with several
-sources or a cutline holds every source (or the overview read) whole. Either way, the shares of
-each output pixel's footprint are computed a few rows at a time. When the source pixels a `sum`
+sources holds one of them (or its overview read) at a time: the window that the output takes from
+it. Either way, the shares of each output pixel's footprint are computed a few rows at a time. When the source pixels a `sum`
 would hold at once (4 bytes per pixel for one Float32 band) exceed 4 GiB, the `sum` is refused
 before its source is read; set `TERRIO_WARP_SUM_MAX_BYTES` to a positive integer byte count to
 change the budget, or sum a level with `--overview n`. Invalid settings are argument errors.
@@ -1616,6 +1616,14 @@ change them. It does not promise pixel-identical results with GDAL's default war
 The shared warper also uses this default for reprojection inside tiles, retile,
 mosaic, catalogs and update operations. Those paths use `TERRIO_WARP_GRID=GDAL`
 to select the historical sampling policy.
+
+A mosaic warps each source where it lies in the output, found from a sparse lattice of output
+points. For sources whose datum transformation can use grids or change by location, the pixels
+where the lattice finds nothing are checked one by one, once for all the sources of the same CRS
+and pixel size, so that a local change is not missed. Sources in memory are warped over the full
+output instead when the check would cost more than it spares. Sources read by window are always
+checked, and read what the output needs. Area-based reads can round slightly differently when a
+window changes where accumulation starts.
 
 Stable sampling spends additional CPU on local source-support planning. It recomputes
 bounded row scratch rather than retaining a scale matrix for a whole working chunk.
@@ -5061,7 +5069,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.66"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.67"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

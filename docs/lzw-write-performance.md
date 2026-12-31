@@ -43,7 +43,7 @@ measurements do not establish a speed-up for every input or platform.
 `lzw_codec_profile` is a separate **Weezl-only reuse diagnostic**. It measures
 fresh versus reset Weezl encoders and can count allocation requests with `--alloc`.
 It does not measure the specialized encoder, and its instrumented timing is not
-writer acceptance evidence. See the [example guide](../crates/terrio/examples/lzw_write_benchmark.md).
+writer acceptance evidence. See the [example guide](https://github.com/opengeos/terrio/blob/main/crates/terrio/examples/lzw_write_benchmark.md).
 
 Contributor measurements and their limitations are recorded in
 [the original contribution, #1285](https://github.com/opengeos/terrio/pull/1285).

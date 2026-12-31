@@ -318,8 +318,7 @@ def test_a_sum_over_its_memory_budget_is_refused_before_its_source_is_read(tmp_p
 
 def test_a_sum_counts_the_bytes_of_every_band(tmp_path, monkeypatch):
     # 32 x 32 Float32 ones summed into 1 x 1. Each band holds 4 bytes per pixel: under 6,000 bytes
-    # one band (4,096) fits and two (8,192) do not. Two sources are held whole: under 12,000, one
-    # band each (8,192) fits and two (16,384) do not.
+    # one band (4,096) fits and two (8,192) do not. Of two sources, one is held at a time.
     one, two = str(tmp_path / "one.tif"), str(tmp_path / "two.tif")
     terrio.Raster.from_array(np.ones((32, 32), "float32"), GT, crs="EPSG:3857").write(one)
     terrio.Raster.from_array(np.ones((2, 32, 32), "float32"), GT, crs="EPSG:3857").write(two)
@@ -345,8 +344,7 @@ def test_a_sum_counts_the_bytes_of_every_band(tmp_path, monkeypatch):
             )
         reproject(terrio.rio.band(src, 1), reprojected, resampling=Resampling.sum, **pixel)
     assert reprojected.sum() == 1024.0
-    monkeypatch.setenv("TERRIO_WARP_SUM_MAX_BYTES", "12000")
-    with pytest.raises(terrio.ResourceLimitError, match=r"about 16384 bytes"):
+    with pytest.raises(terrio.ResourceLimitError, match=refused):
         terrio.warp([two, two], ts=(1, 1), resampling="sum")
     mosaic = terrio.warp([one, one], ts=(1, 1), resampling="sum", ot="Float64")
     assert mosaic.read(1).sum() == 1024.0

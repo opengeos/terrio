@@ -476,10 +476,12 @@ impl GeoParquetBatches {
     pub(crate) fn open<R: ChunkReader + 'static>(input: R, options: &GeoParquetReadOptions, prefetch: Option<Prefetcher>) -> Result<Self> {
         let bbox = options.bbox.map(super::corners_extent);
         let input = SharedInput(Arc::new(input));
-        // With the page index, when the file has one: rows a filter leaves out skip whole pages.
-        let reader_options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
-            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
-        let meta = ArrowReaderMetadata::load(&input, reader_options).map_err(|e| perr(&e))?;
+        // With the offset index, when the file has a sound one: rows a filter leaves out skip whole
+        // pages.
+        let footer = Arc::new(parquet::file::metadata::ParquetMetaDataReader::new().parse_and_finish(&input).map_err(|e| perr(&e))?);
+        let every_group: Vec<usize> = (0..footer.num_row_groups()).collect();
+        let footer = super::geoparquet::with_offset_index(footer, &input, &every_group);
+        let meta = ArrowReaderMetadata::try_new(footer, Default::default()).map_err(|e| perr(&e))?;
         let pmeta = meta.metadata().clone();
         let file_schema = meta.schema().clone();
         let geo = effective_geo(&pmeta);
@@ -970,6 +972,32 @@ fn wkb_visit(b: &[u8], mut f: impl FnMut(&[u8], Option<[f64; 4]>)) -> Option<()>
 
 #[cfg(test)]
 mod tests {
+
+    /// The offset index is advisory. A bbox read still finds the same features when the data
+    /// pages and footer are intact but one offset index cannot be decoded.
+    #[cfg(remote)]
+    #[test]
+    fn feature_bbox_reads_fall_back_after_an_unreadable_offset_index() {
+        let mut data = sparse_rows_file_in_pages(Some(25), false, true);
+        let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone())).unwrap();
+        let text = builder.metadata().row_group(3).column(1);
+        let start = text.offset_index_offset().unwrap() as usize;
+        let end = start + text.offset_index_length().unwrap() as usize;
+        data[start..end].fill(0xff);
+
+        let mut local = tempfile::Builder::new().suffix(".parquet").tempfile().unwrap();
+        std::io::Write::write_all(&mut local, &data).unwrap();
+        let (base, _) = crate::http::test_server(data);
+        let url = format!("{base}/paged.parquet");
+        let options = crate::VectorOpenOptions { spatial_filter: Some((1510.0, -1.0, 1599.5, 1.0)), ..Default::default() };
+        for source in [local.path().to_str().unwrap(), &url] {
+            let layer = crate::open_vector(source, &options).unwrap().layers.remove(0);
+            let ids_and_text: Vec<_> =
+                layer.features.iter().map(|feature| (feature.fid, feature.get(&layer.schema, "text").unwrap().to_string())).collect();
+            assert_eq!(ids_and_text, (1510..=1599).map(|i| (i, format!("{i:0>200}"))).collect::<Vec<_>>());
+        }
+    }
+
     /// A missing bound cannot match a rectangle through the Arrow covering filter (GDAL
     /// 3.13.3 reference); a complete covering of the same rectangle still matches.
     #[test]
@@ -1257,10 +1285,10 @@ mod tests {
     }
 
     /// A remote bbox read of `data` (`sparse_rows_file_in_pages`'s) over the rows `rows` of row group
-    /// `group`, which checks the rows read, with a cache of `cache` bytes: the bytes of the group's
-    /// text chunk its requests cover, and the chunk's length.
+    /// `group`, as Arrow batches or as `features`, which checks the rows read, with a cache of `cache`
+    /// bytes: the bytes of the group's text chunk its requests cover, and the chunk's length.
     #[cfg(remote)]
-    fn remote_bbox_text_bytes(data: Vec<u8>, cache: &str, group: usize, rows: std::ops::RangeInclusive<i64>) -> (u64, u64) {
+    fn remote_bbox_text_bytes(data: Vec<u8>, cache: &str, features: bool, group: usize, rows: std::ops::RangeInclusive<i64>) -> (u64, u64) {
         use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
@@ -1268,16 +1296,25 @@ mod tests {
             .metadata()
             .clone();
         let (base, seen) = crate::http::test_server(data);
-        let options =
-            GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
-        let got: Vec<RecordBatch> =
+        let bbox = Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0));
+        let url = format!("{base}/paged.parquet");
+        let got: Vec<(i64, String)> =
             crate::config::with_options(&[("TERRIO_HTTP_BLOCK_SIZE", "4096"), ("TERRIO_HTTP_CACHE_SIZE", cache)], || {
-                open_geoparquet(&format!("{base}/paged.parquet"), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+                if features {
+                    let options = crate::VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+                    let layer = crate::open_vector(&url, &options).unwrap().layers.remove(0);
+                    return layer.features.iter().map(|f| (f.fid as i64, f.get(&layer.schema, "text").unwrap().to_string())).collect();
+                }
+                let options = GeoParquetReadOptions { bbox, ..Default::default() };
+                let batches = open_geoparquet(&url, &options).unwrap().collect::<Result<Vec<RecordBatch>, _>>().unwrap();
+                let rows = |b: &RecordBatch| {
+                    let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+                    let text = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                    ids.into_iter().zip(text.iter().flatten().map(str::to_owned)).collect::<Vec<_>>()
+                };
+                batches.iter().flat_map(rows).collect()
             });
-        let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
-        assert_eq!(ids, rows.clone().collect::<Vec<_>>());
-        let text = got.iter().flat_map(|b| b.column(1).as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(str::to_owned));
-        assert!(text.zip(rows).all(|(t, i)| t == format!("{i:0>200}")));
+        assert_eq!(got, rows.map(|i| (i, format!("{i:0>200}"))).collect::<Vec<_>>());
         let (start, len) = meta.row_group(group).column(1).byte_range();
         let fetched: u64 = seen
             .lock()
@@ -1297,6 +1334,12 @@ mod tests {
     /// its fifth to ninth.
     const PAGE_RECTANGLES: [(usize, std::ops::RangeInclusive<i64>); 2] = [(3, 1510..=1599), (5, 2610..=2639)];
 
+    /// Each of `PAGE_RECTANGLES` read as Arrow batches and as features.
+    #[cfg(remote)]
+    fn page_reads() -> impl Iterator<Item = (bool, usize, std::ops::RangeInclusive<i64>)> {
+        PAGE_RECTANGLES.into_iter().flat_map(|(group, rows)| [false, true].map(|features| (features, group, rows.clone())))
+    }
+
     /// Remote bbox reads of a file larger than its cache, with an offset index, fetch the data pages
     /// that hold the rows in each rectangle, not the whole column chunks of their row groups: the
     /// rows are those the chunks hold, and the pages' blocks cross the wire.
@@ -1304,9 +1347,9 @@ mod tests {
     #[test]
     fn remote_bbox_reads_fetch_only_the_pages_of_the_rows_in_them() {
         let data = sparse_rows_file_in_pages(Some(25), false, true);
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
-            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", features, group, rows);
+            assert!(fetched * 2 < len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
@@ -1316,9 +1359,9 @@ mod tests {
     #[test]
     fn remote_bbox_reads_of_dictionary_encoded_chunks_fetch_the_dictionary_and_the_pages_of_the_rows() {
         let data = sparse_rows_file_in_pages(Some(25), true, true);
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
-            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", features, group, rows);
+            assert!(fetched * 2 < len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
@@ -1332,9 +1375,9 @@ mod tests {
         let data = sparse_rows_file_in_pages(Some(25), false, false);
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &data).unwrap();
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows.clone());
-            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", features, group, rows.clone());
+            assert!(fetched >= len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
             let options =
                 GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
             let local: Vec<RecordBatch> =
@@ -1350,10 +1393,35 @@ mod tests {
     #[test]
     fn a_file_the_cache_holds_is_announced_by_its_whole_chunks() {
         let data = sparse_rows_file_in_pages(Some(25), false, true);
-        for (group, rows) in PAGE_RECTANGLES {
-            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "67108864", group, rows);
-            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        for (features, group, rows) in page_reads() {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "67108864", features, group, rows);
+            assert!(fetched >= len, "row group {group}, features {features}: {fetched} of the {len} bytes of the text chunk fetched");
         }
+    }
+
+    /// `data` (`sparse_rows_file_in_pages`'s) with a wrong size for a page of row group 3's text in
+    /// its offset index.
+    fn with_a_wrong_page_size(data: &[u8], meta: &parquet::file::metadata::ParquetMetaData) -> Vec<u8> {
+        // The size of the third page of the text chunk, a zigzag varint after the offset's (thrift's
+        // compact protocol), changed by one as a writer's bug would.
+        let zigzag = |v: i64| {
+            let mut z = ((v << 1) ^ (v >> 63)) as u64;
+            let mut out = Vec::new();
+            while z >= 0x80 {
+                out.push((z & 0x7f) as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+            out
+        };
+        let index = meta.page_index_for_row_group(3);
+        let page = &index.offset_index(1).unwrap().page_locations()[2];
+        let size = zigzag(i64::from(page.compressed_page_size));
+        let pattern: Vec<u8> = [vec![0x16], zigzag(page.offset), vec![0x15], size.clone()].concat();
+        let mut wrong = data.to_vec();
+        let at = wrong.windows(pattern.len()).rposition(|w| w == pattern).expect("the page's entry in the offset index");
+        wrong[at + pattern.len() - size.len()] ^= 0x02;
+        wrong
     }
 
     /// An offset index that is wrong about one page is not trusted: the chunk is announced whole, where
@@ -1386,28 +1454,57 @@ mod tests {
         let (ranges, (start, len), meta) = read(&data);
         let text = |ranges: &[(u64, u64)]| ranges.iter().filter(|r| r.0 >= start && r.0 < start + len).map(|r| r.1).sum::<u64>();
         assert!(text(&ranges) * 2 < len, "{} of the {len} bytes of the text chunk announced", text(&ranges));
-        // The size of the third page of the text chunk, a zigzag varint after the offset's (thrift's
-        // compact protocol), changed by one as a writer's bug would.
-        let zigzag = |v: i64| {
-            let mut z = ((v << 1) ^ (v >> 63)) as u64;
-            let mut out = Vec::new();
-            while z >= 0x80 {
-                out.push((z & 0x7f) as u8 | 0x80);
-                z >>= 7;
-            }
-            out.push(z as u8);
-            out
-        };
-        let index = meta.page_index_for_row_group(3);
-        let page = &index.offset_index(1).unwrap().page_locations()[2];
-        let size = zigzag(i64::from(page.compressed_page_size));
-        let pattern: Vec<u8> = [vec![0x16], zigzag(page.offset), vec![0x15], size.clone()].concat();
-        let mut wrong = data.clone();
-        let at = wrong.windows(pattern.len()).rposition(|w| w == pattern).expect("the page's entry in the offset index");
-        wrong[at + pattern.len() - size.len()] ^= 0x02;
+        let wrong = with_a_wrong_page_size(&data, &meta);
         let (ranges, (_, same_len), _) = read(&wrong);
         assert_eq!(same_len, len);
         assert_eq!(text(&ranges), len, "the text chunk is announced whole");
+    }
+
+    /// A file whose offset index cannot be read, or gives a page a wrong size, gives the rows of a
+    /// rectangle all the same, from local and remote files.
+    #[test]
+    fn a_damaged_offset_index_does_not_fail_a_bbox_read() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let at = |g: usize| meta.row_group(g).column(1).offset_index_offset().unwrap() as usize;
+        // The bytes of an index of another row group than the one read, too: they are all decoded.
+        let unreadable = [3, 0].map(|g| {
+            let mut data = data.clone();
+            data[at(g)..at(g) + 8].fill(0xff);
+            data
+        });
+        let (group, rows) = PAGE_RECTANGLES[0].clone();
+        assert_eq!(group, 3);
+        let bbox = Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0));
+        let features = |path: &str| {
+            let options = crate::VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+            crate::open_vector(path, &options).unwrap().layers.remove(0).features.iter().map(|f| f.fid as i64).collect::<Vec<_>>()
+        };
+        let batches = |path: &str| {
+            let read = open_geoparquet(path, &GeoParquetReadOptions { bbox, ..Default::default() }).unwrap();
+            read.map(|b| b.unwrap().num_rows()).sum::<usize>()
+        };
+        let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required);
+        let indexed = parquet::arrow::arrow_reader::ArrowReaderMetadata::load(&bytes::Bytes::from(data.clone()), options).unwrap();
+        let wrong = with_a_wrong_page_size(&data, indexed.metadata());
+        for data in unreadable.into_iter().chain([wrong]) {
+            let file = tempfile::Builder::new().suffix(".parquet").tempfile().unwrap();
+            std::fs::write(file.path(), &data).unwrap();
+            let path = file.path().to_str().unwrap();
+            assert_eq!(features(path), rows.clone().collect::<Vec<_>>());
+            assert_eq!(batches(path), rows.clone().count());
+            #[cfg(remote)]
+            {
+                let url = format!("{}/damaged.parquet", crate::http::test_server(data).0);
+                assert_eq!(features(&url), rows.clone().collect::<Vec<_>>());
+                assert_eq!(batches(&url), rows.clone().count());
+            }
+        }
     }
 
     #[test]

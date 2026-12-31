@@ -163,6 +163,42 @@ impl TrMdim {
     }
 }
 
+// Preflight local-path and `.nc`/`.zarr` suffix check for `tr_mosaic_multidim(dst = ...)`.
+#[savvy]
+pub fn tr_mdim_preflight_dst_impl(dst: &str) -> savvy::Result<()> {
+    terrio::__private::ensure_local_output(dst).map_err(to_err)?;
+    let lower = dst.to_ascii_lowercase();
+    if !lower.ends_with(".nc") && !lower.ends_with(".zarr") {
+        return Err(savvy::Error::new("snapshot `dst` must end in `.nc` or `.zarr`"));
+    }
+    Ok(())
+}
+
+// Builder for coordinate-aligned multidimensional mosaics (`terrio::multidim::mosaic`,
+// matching GDAL 3.13.3 `gdal mdim mosaic`).
+#[savvy]
+pub struct TrMdimMosaicPlan {
+    datasets: Vec<multidim::Dataset>,
+}
+
+#[savvy]
+impl TrMdimMosaicPlan {
+    pub fn new() -> savvy::Result<Self> {
+        Ok(Self { datasets: Vec::new() })
+    }
+
+    pub fn add(&mut self, ds: &TrMdim) -> savvy::Result<()> {
+        self.datasets.push(ds.inner.clone());
+        Ok(())
+    }
+
+    pub fn run(&self, arrays: StringSexp) -> savvy::Result<TrMdim> {
+        let arrays: Vec<String> = arrays.iter().map(str::to_string).collect();
+        let inner = multidim::mosaic(&self.datasets, &multidim::MosaicOptions { arrays }).map_err(to_err)?;
+        Ok(TrMdim { inner })
+    }
+}
+
 #[savvy]
 impl TrMdimArray {
     pub fn path(&self) -> savvy::Result<Sexp> {

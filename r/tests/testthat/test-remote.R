@@ -305,6 +305,25 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
     expect_true(is.na(wk::as_wkb(v_wk_na)))
   }
 
+  # VRT CRS mismatch in core build_vrt_impl redacts remote source URL query when dst_crs is omitted
+  utm_file <- file.path(srv_dir, "utm.tif")
+  tr_write(
+    tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:32610"),
+    utm_file
+  )
+  utm_url <- sprintf("%s/utm.tif?token=PLACEHOLDER_UTM_QUERY", base_url)
+  wgs_url <- paste0(cog_url, "?token=PLACEHOLDER_WGS_QUERY")
+  mos_err <- tryCatch(
+    {
+      tr_mosaic(c(utm_url, wgs_url), dst = tempfile(fileext = ".vrt"))
+      ""
+    },
+    error = conditionMessage
+  )
+  expect_match(mos_err, "another CRS")
+  expect_false(grepl("PLACEHOLDER_UTM_QUERY", mos_err, fixed = TRUE))
+  expect_false(grepl("PLACEHOLDER_WGS_QUERY", mos_err, fixed = TRUE))
+
   # Signed URL query redaction in stats and readRDS() reopen error diagnostics
   r_signed <- tr_raster(paste0(cog_url, "?sig=SECRET_TOKEN_XYZ"), lazy = TRUE)
   expect_false(any(grepl("SECRET_TOKEN_XYZ", names(tr_network_stats()$files), fixed = TRUE)))

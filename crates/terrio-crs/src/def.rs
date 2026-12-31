@@ -631,6 +631,14 @@ impl Def {
             }
             return Self::from_wkt(wkt);
         }
+        // Nor must a code given with an operation, which these paths refuse.
+        if s.is_operation() {
+            return match (&s.proj4, &s.wkt) {
+                (Some(proj), _) if super::is_proj_operation(proj) => Self::from_proj(proj),
+                (_, Some(wkt)) => Self::from_wkt(wkt),
+                _ => Err(Error::Crs("the CRS is unknown".into())),
+            };
+        }
         // A compound CRS identified by its code, but not one whose WKT gives its horizontal CRS a
         // shift of its own, a WKT 1 `TOWGS84` or a WKT 2 `BOUNDCRS` (a zero one too), which PROJ
         // 9.9.0 applies: read from its WKT (#1012 item 62).
@@ -848,6 +856,7 @@ impl Def {
     /// [`Self::from_proj`] of parsed parameters.
     fn from_params(s: &str, p: &Params, extension: bool) -> Result<Self> {
         p.validate_quoting()?;
+        p.validate_not_operation(s)?;
         p.validate_flags()?;
         if let Some(init) = p.str("init") {
             let code = init.to_ascii_lowercase().strip_prefix("epsg:").and_then(|c| c.parse().ok());

@@ -48,6 +48,15 @@ NULL
 }
 
 
+`tr_clip_vector_impl` <- function(`src_str`, `ext`, `geometry_text`, `like_str`, `like_vect_active_only`, `crs`, `layer`, `like_layer`, `like_where`, `like_sql`, `src_vect` = NULL, `geometry_vect` = NULL, `like_vect` = NULL, `like_rast` = NULL) {
+  `src_vect` <- .savvy_extract_ptr(`src_vect`, "terrio::TrVect")
+  `geometry_vect` <- .savvy_extract_ptr(`geometry_vect`, "terrio::TrVect")
+  `like_vect` <- .savvy_extract_ptr(`like_vect`, "terrio::TrVect")
+  `like_rast` <- .savvy_extract_ptr(`like_rast`, "terrio::TrRast")
+  .savvy_wrap_TrVect(.Call(savvy_tr_clip_vector_impl__impl, `src_str`, `ext`, `geometry_text`, `like_str`, `like_vect_active_only`, `crs`, `layer`, `like_layer`, `like_where`, `like_sql`, `src_vect`, `geometry_vect`, `like_vect`, `like_rast`))
+}
+
+
 `tr_contour_impl` <- function(`r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   .savvy_wrap_TrVect(.Call(savvy_tr_contour_impl__impl, `r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`))
@@ -128,6 +137,11 @@ NULL
 }
 
 
+`tr_mdim_preflight_dst_impl` <- function(`dst`) {
+  invisible(.Call(savvy_tr_mdim_preflight_dst_impl__impl, `dst`))
+}
+
+
 `tr_mdim_reopen_path_impl` <- function(`path`) {
   .Call(savvy_tr_mdim_reopen_path_impl__impl, `path`)
 }
@@ -182,6 +196,11 @@ NULL
 
 `tr_set_path_specific_option_impl` <- function(`prefix`, `key`, `value`, `clear`) {
   invisible(.Call(savvy_tr_set_path_specific_option_impl__impl, `prefix`, `key`, `value`, `clear`))
+}
+
+
+`tr_take_warnings_impl` <- function() {
+  .Call(savvy_tr_take_warnings_impl__impl)
 }
 
 
@@ -446,6 +465,99 @@ class(`TrMdimArray`) <- c("terrio::TrMdimArray__bundle", "savvy_terrio__sealed")
 #' @export
 `print.terrio::TrMdimArray__bundle` <- function(x, ...) {
   cat('terrio::TrMdimArray\n')
+}
+
+### wrapper functions for TrMdimMosaicPlan
+
+`TrMdimMosaicPlan_add` <- function(self) {
+  function(`ds`) {
+    `ds` <- .savvy_extract_ptr(`ds`, "terrio::TrMdim")
+    invisible(.Call(savvy_TrMdimMosaicPlan_add__impl, `self`, `ds`))
+  }
+}
+
+`TrMdimMosaicPlan_run` <- function(self) {
+  function(`arrays`) {
+    .savvy_wrap_TrMdim(.Call(savvy_TrMdimMosaicPlan_run__impl, `self`, `arrays`))
+  }
+}
+
+`.savvy_wrap_TrMdimMosaicPlan` <- function(ptr) {
+  e <- new.env(parent = emptyenv())
+  e$.ptr <- ptr
+  e$`add` <- `TrMdimMosaicPlan_add`(ptr)
+  e$`run` <- `TrMdimMosaicPlan_run`(ptr)
+
+  class(e) <- c("terrio::TrMdimMosaicPlan", "TrMdimMosaicPlan", "savvy_terrio__sealed")
+  e
+}
+
+
+
+`TrMdimMosaicPlan` <- new.env(parent = emptyenv())
+
+### associated functions for TrMdimMosaicPlan
+
+`TrMdimMosaicPlan`$`new` <- function() {
+  .savvy_wrap_TrMdimMosaicPlan(.Call(savvy_TrMdimMosaicPlan_new__impl))
+}
+
+
+class(`TrMdimMosaicPlan`) <- c("terrio::TrMdimMosaicPlan__bundle", "savvy_terrio__sealed")
+
+#' @export
+`print.terrio::TrMdimMosaicPlan__bundle` <- function(x, ...) {
+  cat('terrio::TrMdimMosaicPlan\n')
+}
+
+### wrapper functions for TrMosaicPlan
+
+`TrMosaicPlan_add_path` <- function(self) {
+  function(`path`) {
+    invisible(.Call(savvy_TrMosaicPlan_add_path__impl, `self`, `path`))
+  }
+}
+
+`TrMosaicPlan_add_rast` <- function(self) {
+  function(`r`, `allow_path`) {
+    `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+    invisible(.Call(savvy_TrMosaicPlan_add_rast__impl, `self`, `r`, `allow_path`))
+  }
+}
+
+`TrMosaicPlan_run` <- function(self) {
+  function(`dst`, `resolution`, `res`, `extent`, `ext_crs`, `target_aligned_pixels`, `separate`, `bands`, `nodata`, `src_nodata`, `dst_nodata`, `resampling`, `dst_crs`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`) {
+    .savvy_wrap_TrRast(.Call(savvy_TrMosaicPlan_run__impl, `self`, `dst`, `resolution`, `res`, `extent`, `ext_crs`, `target_aligned_pixels`, `separate`, `bands`, `nodata`, `src_nodata`, `dst_nodata`, `resampling`, `dst_crs`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`))
+  }
+}
+
+`.savvy_wrap_TrMosaicPlan` <- function(ptr) {
+  e <- new.env(parent = emptyenv())
+  e$.ptr <- ptr
+  e$`add_path` <- `TrMosaicPlan_add_path`(ptr)
+  e$`add_rast` <- `TrMosaicPlan_add_rast`(ptr)
+  e$`run` <- `TrMosaicPlan_run`(ptr)
+
+  class(e) <- c("terrio::TrMosaicPlan", "TrMosaicPlan", "savvy_terrio__sealed")
+  e
+}
+
+
+
+`TrMosaicPlan` <- new.env(parent = emptyenv())
+
+### associated functions for TrMosaicPlan
+
+`TrMosaicPlan`$`new` <- function() {
+  .savvy_wrap_TrMosaicPlan(.Call(savvy_TrMosaicPlan_new__impl))
+}
+
+
+class(`TrMosaicPlan`) <- c("terrio::TrMosaicPlan__bundle", "savvy_terrio__sealed")
+
+#' @export
+`print.terrio::TrMosaicPlan__bundle` <- function(x, ...) {
+  cat('terrio::TrMosaicPlan\n')
 }
 
 ### wrapper functions for TrRast
@@ -838,3 +950,4 @@ class(`TrZonalPlan`) <- c("terrio::TrZonalPlan__bundle", "savvy_terrio__sealed")
 `print.terrio::TrZonalPlan__bundle` <- function(x, ...) {
   cat('terrio::TrZonalPlan\n')
 }
+

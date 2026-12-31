@@ -148,7 +148,7 @@ and layer creation options in `options`, by their GDAL names, as `terrio convert
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
 for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
-`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES` for GeoParquet; `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` for FlatGeobuf;
+`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME`, `USE_PARQUET_GEO_TYPES` and `GEOPARQUET_VERSION` for GeoParquet; `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` for FlatGeobuf;
 `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
 are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX and
@@ -318,6 +318,34 @@ from its validated output schema; uploaded field metadata cannot supply the deci
 The pyogrio adapter prefers standard metadata, then this key, then the registered
 type's serializer. Consumers that save the stream schema may retain the key in their
 output. Ordinary `Layer` and `Layer.to_arrow()` exports do not add it.
+
+### NumPy arrays
+
+`Layer.from_arrays` makes a layer from coordinates and offsets in NumPy arrays, without Arrow, GeoPandas
+or Shapely. Every function that takes vector data takes the layer:
+
+```python
+# Triangles: coordinates of shape (n, 3, 2), and a value for each.
+layer = terrio.Layer.from_arrays(triangles, fields={"k": np.arange(len(triangles))}, crs="EPSG:2056")
+top = terrio.rasterize(layer, attribute="k", te=bounds, ts=(1250, 1250), ot="Int32", nodata=-1)
+
+# Polygons of any size: coordinates of shape (n, 2); ring i is coords[offsets[i]:offsets[i + 1]].
+layer = terrio.Layer.from_arrays(coords, offsets, fields={"name": names, "height": heights})
+
+# With holes: polygon i has the rings polygons[i]:polygons[i + 1], its exterior first.
+layer = terrio.Layer.from_arrays(coords, (rings, polygons))
+
+# What shapely.to_ragged_array returns.
+kind, coords, offsets = shapely.to_ragged_array(geometries)
+layer = terrio.Layer.from_arrays(coords, offsets, geometry_type=kind.name)
+```
+
+The offsets start at 0 and end at the number of coordinates (or rings, or polygons), so `n` parts take
+`n + 1` of them; others are refused. `geometry_type` also takes `"Point"`, `"LineString"`,
+`"MultiPoint"` and `"MultiLineString"`. Rings may be closed or not, and a third column gives heights.
+Points with both X and Y set to NaN keep their row and fields with a null geometry.
+Fields are arrays of integers, reals, booleans or text; masked values become null. In Rust,
+`terrio::vector::ragged::geometries_from_ragged` makes the geometries.
 
 ### Arrow
 
@@ -725,8 +753,8 @@ Give a coarse `sum` a floating-point `ot`: a
 `"UInt16"` output stores 65535 for any larger sum. For paths and lazy inputs, a `sum` of one source without a cutline
 reads the window of an output too coarse to be split into chunks a strip of rows at a time, as
 `terrio warp` does (see [Warp source overviews](cli.md#warp-source-overviews)). The working-memory estimate applies per strip, with at least one row; two strips overlap during reading and computation, in addition to output and decoder buffers. An unmasked, already loaded `Raster` reuses its resident pixels and does not use strip reads or this source-read budget. For paths and lazy inputs, a `sum` whose
-source pixels held at once would exceed 4 GiB, as several sources or a cutline hold every source
-whole, raises `ResourceLimitError` (a `MemoryError`) before they are read, and so do a `sum` read
+source pixels held at once would exceed 4 GiB (of several sources, the window the output takes
+from one of them) raises `ResourceLimitError` (a `MemoryError`) before they are read, and so do a `sum` read
 of a `WarpedVRT` and a `sum` `terrio.rio.warp.reproject` of a band or dataset: `overview=n` sums a
 level (for the `terrio.rio` ones, a source opened with `overview_level=n`, whose pixels count
 the same way), and the `TERRIO_WARP_SUM_MAX_BYTES` environment variable, a positive integer

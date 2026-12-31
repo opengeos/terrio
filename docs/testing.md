@@ -1,22 +1,5 @@
 # Testing Against GDAL
 
-`python -m pytest python/tests/test_rasterize_background.py` checks shapefile elevation edits
-over an existing DEM against GDAL's update rasterization: lines and polygons, signed values,
-overlaps, replace/add and all-touched modes, exact samples, nodata masks, type, CRS,
-geotransform and metadata. Native regressions retain untouched UInt64 samples above 2^53
-without floating-point conversion. The `vector-ops` conformance suite also compares background
-edits of real NLCD data with reprojected Tennessee counties.
-The Python comparison uses the installed GDAL (locally verified with 3.12.1, with 3.12.2 in
-CI); GDAL 3.13.3 is the shared rasterizer's algorithm reference. CLI background-retention
-and packed-output regressions run even when GDAL is not installed.
-
-The `vector-ops` conformance suite also checks polygon fill across two row stripes
-against GDAL 3.13.3 (replace and add, with and without all-touched). Its clipped
-polygon, hole and multipart fixture includes shared horizontal edges and
-coordinates one ULP from pixel centers. The Rust rasterizer tests compare
-active edges with the scalar scanline loop, including randomized rings and
-large absolute stripe origins.
-
 GDAL is terrio's reference: drivers and operations are compared with GDAL on real-world files.
 The CI jobs use different reference environments:
 
@@ -1337,15 +1320,15 @@ The live API can change; record the cached snapshot when reporting its results.
 `scripts/conformance.py` runs every comparison below in one go (and the EPSG accuracy test) and
 writes a Markdown report: for each suite and each format or operation, how many cases were
 compared and how many came out identical, within tolerance or different, with the details of the
-cases that are not identical. The [Conformance](conformance.md) page preserves a historical
-snapshot of that report; write fresh local reports to a new file under `target/`:
+cases that are not identical. The [Conformance](conformance.md) page publishes that report from
+a daily CI run; write fresh local reports to a new file under `target/`:
 
 Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.1 and the reference
 packages used by [extended CI](https://github.com/opengeos/terrio/blob/main/.github/workflows/ci-extended.yml).
 That workflow lists the micromamba environment, reference packages and data-fetch steps.
 Install those prerequisites first, then build and install this checkout's Python bindings in
 the same environment. New reports go under `CARGO_TARGET_DIR` (or ignored `target/`), leaving
-the historical snapshot unchanged.
+the published CI report unchanged.
 
 ```sh
 cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
@@ -1419,35 +1402,11 @@ threshold in the test suite.
 
 ## Results
 
-The [Conformance](conformance.md) page preserves the October 2026 snapshot; in short:
-
-| Area | Agreement with GDAL |
-|---|---|
-| Raster drivers | Pixel-identical reads for every test file; terrio-written GTiff, COG, JP2, Zarr and Esri formats read back identically |
-| Vector drivers | Identical layers, counts, fields, CRS, extents and geometry types for every file; files terrio writes read back by GDAL as `ogr2ogr`'s own conversions read back |
-| Window reads | 160 of 160 local and 22 of 22 remote windows identical |
-| `translate` | 100% identical pixels, nearest, bilinear, cubic and average alike (GDAL's resampling arithmetic) |
-| `warp` | 21 of 28 cases identical; in the other 7, at most 7 pixels one float32 rounding step apart (source coordinates come from terrio's projection arithmetic, not PROJ's) |
-| `mosaic` | 100% identical to `gdal_merge.py` and `gdalbuildvrt` |
-| `convert` filters | 28 of 28 option cases identical to `ogr2ogr`, feature by feature |
-| `rasterize` | 0 differing pixels in 18 cases |
-| `polygonize` | Same polygon counts and areas per value; re-rasterizing reproduces the input |
-| `dem` | 81 of 81 cases identical (every mode and option, on four DEMs); color relief VRTs read identically by GDAL to `gdaldem`'s, and `gdaldem`'s read by terrio as by GDAL |
-| netCDF-4 and HDF5 | 116 of 116 subdataset checks identical (Sentinel-5P groups, JPSS ATMS and VIIRS products: lists, metadata, summaries, pixels); netCDF-4 written by terrio (`NC4`, `NC4C`, deflate) read by GDAL identically to the source and with the attributes GDAL writes |
-| GRIB2 | Every band identical to GDAL 3.12's (pixels, nodata, masks, description, `GRIB_*` metadata; geotransform and CRS equal) on files GDAL writes in each of its encodings (simple, complex with spatial differencing, IEEE, PNG, JPEG 2000 lossless and lossy), on latitude/longitude (0-360 and across the antimeridian), Lambert conformal and polar stereographic grids, with bitmaps, and on NOAA's GFS, GEFS, HRRR and MRMS products (154 bands) |
-| Histograms | 84 of 84 cases identical to `gdalinfo -hist` (21 rasters of every type) |
-| `calc` | 35 of 37 cases identical; the other two within one float32 rounding step (NumPy's vectorized float32 `sin`, `exp`, `log10`, `arctan2`) |
-| `proximity`, `sieve` | 13 of 13 cases identical |
-| `compare`, `pixel-info`, `xyz` | GDAL 3.13.3: compare 20 of 21 and xyz 11 text cases identical, plus one shared refusal of non-finite integer nodata; one documented mask-count report difference; pixel-info 64 of 67 identical, 3 within 4e-14 relative (projection arithmetic, one scale/offset ULP) |
-| `unscale`, `nodata-to-alpha`, `reclassify`, `as-features` | 30 of 31 cases identical to GDAL 3.13.3's `gdal raster` commands (pixels or features, types, nodata, CRS, color interpretations, scales and affine transforms); the Sentinel-5P case has identical pixels and metadata but a known default-grid difference (reported as within tolerance). An unexpected affine transform fails comparison. Known differences: netCDF default geotransform, selected bands vs GDAL reporting all bands, default layer names, unsupported as-features update/layer options and nodata-to-alpha masks (see [CLI scope](cli.md#as-features)); a missing reference netCDF driver is an explicit case error, and repeated bands, Float32 nodata-adjacent samples, packed grayscale color interpretations, Float64 input converted to Float32 working pixels, and OGR field types are covered. |
-| `neighbors`, `nearblack`/`clean-collar`, `enhance` | 103 of 103 cases identical (27, 58 and 18) to `gdal raster neighbors`, `nearblack`, `gdal raster clean-collar` and `gdalenhance`, pixels and masks; one in-place alpha case compared with GDAL's new-file output (GDAL writes stale alpha values) |
-| STAC and GeoZarr | 16 of 16 STAC checks (subdatasets, mosaics and windows identical to GDAL STACIT's, 328 footprint fields as `ogrinfo`'s), 99 of 99 STACTA checks (summaries, subdatasets and metadata as `gdalinfo`'s; whole rasters, windows and every overview identical to GDAL STACTA's on its 7 test items and on `gdal raster tile` pyramids of a DEM and a Landsat scene, local, over HTTP and with a missing tile) and 60 of 60 GeoZarr checks |
-| Remote Zarr stores | 45 of 45 checks on six public and served stores: sizes, geotransforms and nodata as `gdalinfo`'s; every window identical to `gdal_translate`'s (`/vsicurl/`, `/vsis3/`, `/vsigs/`, `/vsiaz/`) and xarray's, GeoZarr multiscales overviews identical to xarray's levels; windows 2 to 15 times faster than GDAL's |
-| Point clouds | 485 of 485 checks: every value identical to laspy; COPC queries and grids identical to PDAL |
-| Arrow | 171 of 180 comparisons identical (geometries WKB-equal, values, CRS) on 9 files; the other 9 are 40 OSM multipolygons whose rings start at another vertex than GDAL's |
-| GeoPackage updates, `--spat` | 12 of 12 cases identical |
-| Coordinate transformations | Every EPSG CRS's forward and inverse points within 1 cm, without and with grids; 99.7 % of CRS-to-CRS points within 1 m |
-| Datum shift grids, geoids, epochs | 250 of 250 cases (50,000 points) within 0.02 mm of GDAL with the same grids |
+The [30 December 2026 conformance report](conformance.md) covers 65,371 cases.
+The suites classified 63,351 as identical and 1,668 as within tolerance using their own criteria. The report
+also lists 197 differences, 64 expected rejections and 91 cases without a comparison.
+Later reports are attached to each
+[CI run](https://github.com/opengeos/terrio/actions/workflows/ci-extended.yml).
 
 For all 25 RPF comparisons, build the Node package first:
 
@@ -5083,6 +5042,23 @@ outputs because `gdal_rasterize` cannot create COGs directly. ENVI cases are lab
 `GTiff oracle`: GDAL converts the GeoTIFF rasterization to ENVI before comparison.
 This checks Terrio's consistent background policy rather than GDAL's driver-dependent
 ENVI initialization.
+
+`python -m pytest python/tests/test_rasterize_background.py` checks shapefile elevation edits
+over an existing DEM against GDAL's update rasterization: lines and polygons, signed values,
+overlaps, replace/add and all-touched modes, exact samples, nodata masks, type, CRS,
+geotransform and metadata. Native regressions retain untouched UInt64 samples above 2^53
+without floating-point conversion. The `vector-ops` conformance suite also compares background
+edits of real NLCD data with reprojected Tennessee counties.
+The Python comparison uses the installed GDAL (locally verified with 3.12.1, with 3.12.2 in
+CI); GDAL 3.13.3 is the shared rasterizer's algorithm reference. CLI background-retention
+and packed-output regressions run even when GDAL is not installed.
+
+The `vector-ops` conformance suite also checks polygon fill across two row stripes
+against GDAL 3.13.3 (replace and add, with and without all-touched). Its clipped
+polygon, hole and multipart fixture includes shared horizontal edges and
+coordinates one ULP from pixel centers. The Rust rasterizer tests compare
+active edges with the scalar scanline loop, including randomized rings and
+large absolute stripe origins.
 
 ## Polar area footprints
 

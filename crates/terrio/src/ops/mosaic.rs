@@ -96,14 +96,14 @@ fn build_vrt_impl(
         if !s.ds.crs().is_unknown() && !srs.is_unknown() && !s.ds.crs().same_as(&srs) {
             return Err(Error::InvalidArgument(format!(
                 "'{}' is in another CRS ({}, not {}): reproject it, or write a raster instead of a VRT",
-                s.path,
+                crate::vsi::redact_diagnostic_location(&s.path),
                 s.ds.crs(),
                 srs
             )));
         }
         let gt = s.ds.geo_transform();
         if gt[2] != 0.0 || gt[4] != 0.0 || gt[5] >= 0.0 {
-            return Err(Error::Unsupported(format!("'{}' is not north-up", s.path)));
+            return Err(Error::Unsupported(format!("'{}' is not north-up", crate::vsi::redact_diagnostic_location(&s.path))));
         }
     }
     // Resolution and extent.
@@ -227,7 +227,7 @@ fn build_vrt_impl(
         let (path, relative) = source_path(&s.path, vrt_dir);
         for (k, &b) in band_list(s.ds).iter().enumerate() {
             if b == 0 || b > s.ds.raster.bands {
-                return Err(Error::InvalidArgument(format!("'{}' has no band {b}", s.path)));
+                return Err(Error::InvalidArgument(format!("'{}' has no band {b}", crate::vsi::redact_diagnostic_location(&s.path))));
             }
             let target = if o.separate { bands.len() } else { k };
             let nd = src_nodata(s, target, b);
@@ -268,7 +268,7 @@ fn build_vrt_impl(
     if !allow_empty && bands.iter().all(|b| b.sources.is_empty()) {
         return Err(Error::InvalidArgument("no source rasters intersect the target extent".into()));
     }
-    let srs = (!srs.is_unknown()).then_some(srs);
+    let srs = (!srs.is_unknown()).then_some(srs).or_else(|| o.dst_srs.clone().filter(|s| !s.is_unknown()));
     Ok((VrtDataset { width, height, geo_transform: Some([min_x, we, 0.0, max_y, 0.0, ns]), srs, bands }, source_indices))
 }
 
@@ -306,6 +306,18 @@ fn set_scales(ds: &mut RasterDataset, scales: &[BandScale]) {
     }
     for (m, &(scale, offset)) in ds.band_metadata.iter_mut().zip(scales) {
         (m.scale, m.offset) = (scale, offset);
+    }
+}
+
+fn set_descriptions(ds: &mut RasterDataset, vrt: &VrtDataset) {
+    if vrt.bands.iter().all(|b| b.description.is_none()) {
+        return;
+    }
+    if ds.band_metadata.len() < vrt.bands.len() {
+        ds.band_metadata.resize_with(vrt.bands.len(), Default::default);
+    }
+    for (m, b) in ds.band_metadata.iter_mut().zip(&vrt.bands) {
+        m.description.clone_from(&b.description);
     }
 }
 
@@ -578,6 +590,7 @@ fn resampled_in_strips_impl(
     let mut header = super::raster_header(grid, data_type, nbands, vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
     set_scales(&mut header, &band_scales(vrt));
+    set_descriptions(&mut header, vrt);
     // Each band's sources, in drawing order: the band, the source's index and its VRT source.
     let mut draws = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
@@ -660,6 +673,7 @@ fn copy_in_strips(
     let mut header = super::raster_header(grid, data_type, nbands, vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
     set_scales(&mut header, &band_scales(vrt));
+    set_descriptions(&mut header, vrt);
     let mut out = super::strips::StripWriter::create(&header, path, options)?;
     let span = |i: usize| (i * rows, ((i + 1) * rows).min(h));
     super::strips::pipelined(
@@ -792,6 +806,7 @@ fn vrt_from_memory(vrt: &VrtDataset, source_indices: &[Vec<usize>], sources: &[M
     let mut ds = super::build_raster_data(grid, out, vrt.bands.len(), vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     ds.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
     set_scales(&mut ds, &band_scales(vrt));
+    set_descriptions(&mut ds, vrt);
     Ok(ds)
 }
 
@@ -1662,5 +1677,63 @@ mod tests {
             mosaic_to_path(&[msk.clone(), b.clone()], &mo, &out, &opts).unwrap();
             assert!(std::path::Path::new(&msk).exists(), "{driver:?}: source .msk must not be deleted");
         }
+    }
+
+    #[test]
+    fn preserves_band_descriptions_and_dst_srs_on_unknown_crs_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, x0: f64, res: f64, descs: [&str; 2]| {
+            let grid = Grid { width: 2, height: 2, geo_transform: [x0, res, 0.0, 4.0, 0.0, -res] };
+            let mut ds = super::super::build_raster(
+                grid,
+                vec![vec![1.0; 4], vec![2.0; 4]],
+                crate::DataType::U8,
+                None,
+                &SpatialRef::default(),
+                |x, _| x,
+            )
+            .unwrap();
+            ds.band_metadata =
+                descs.into_iter().map(|d| crate::BandMetadata { description: Some(d.to_string()), ..Default::default() }).collect();
+            let path = dir.path().join(name).to_str().unwrap().to_string();
+            crate::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
+            (path, ds)
+        };
+        let (p1, d1) = make("u1.tif", 0.0, 1.0, ["elev", "slope"]);
+        let (p2, d2) = make("u2.tif", 2.0, 2.0, ["elev2", "aspect"]);
+        let srcs = [MosaicSource { path: p1.clone(), ds: &d1 }, MosaicSource { path: p2.clone(), ds: &d2 }];
+        let utm = SpatialRef::from_epsg(32610).unwrap();
+
+        // Plain copy + unknown source CRS retains `dst_srs` and selected band descriptions.
+        let o_b2 = MosaicOptions { bands: vec![2], dst_srs: Some(utm.clone()), ..Default::default() };
+        let mem_b2 = mosaic(&[MosaicSource { path: p1.clone(), ds: &d1 }], &o_b2).unwrap();
+        assert!(mem_b2.crs().same_as(&utm));
+        assert_eq!(mem_b2.band_metadata[0].description.as_deref(), Some("slope"));
+
+        let out_copy = dir.path().join("copy.tif").to_str().unwrap().to_string();
+        mosaic_to_path(std::slice::from_ref(&p1), &o_b2, &out_copy, &Default::default()).unwrap();
+        let disk_copy = crate::open_raster(&out_copy).unwrap();
+        assert!(disk_copy.crs().same_as(&utm));
+        assert_eq!(disk_copy.band_metadata[0].description.as_deref(), Some("slope"));
+
+        // Resampled + separate retains per-source descriptions and `dst_srs`.
+        let o_sep = MosaicOptions {
+            separate: true,
+            bands: vec![2],
+            resolution: ResolutionStrategy::Highest,
+            dst_srs: Some(utm.clone()),
+            ..Default::default()
+        };
+        let mem_sep = mosaic(&srcs, &o_sep).unwrap();
+        assert!(mem_sep.crs().same_as(&utm));
+        let descs: Vec<_> = mem_sep.band_metadata.iter().map(|m| m.description.as_deref()).collect();
+        assert_eq!(descs, vec![Some("slope"), Some("aspect")]);
+
+        let out_res = dir.path().join("resampled.tif").to_str().unwrap().to_string();
+        mosaic_to_path(&[p1, p2], &o_sep, &out_res, &Default::default()).unwrap();
+        let disk_res = crate::open_raster(&out_res).unwrap();
+        assert!(disk_res.crs().same_as(&utm));
+        let disk_descs: Vec<_> = disk_res.band_metadata.iter().map(|m| m.description.as_deref()).collect();
+        assert_eq!(disk_descs, vec![Some("slope"), Some("aspect")]);
     }
 }

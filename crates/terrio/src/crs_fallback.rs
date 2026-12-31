@@ -20,7 +20,8 @@ pub(crate) fn knows_epsg(code: u32) -> bool {
 /// `crs-fallback`, also when terrio-crs cannot identify the content), else one identified loosely
 /// by its content. Strict identification of a WKT that declares none: with `crs-fallback`,
 /// wbprojection's match by parameters when no node has an EPSG identifier, which rejects a match
-/// several codes share; without it, no code.
+/// several codes share; without it, no code. None at all for a WKT whose `PROJ4` extension is a
+/// coordinate operation.
 pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
     // The code the WKT declares, or for a compound CRS without one, that of the registered compound
     // CRS of its two parts, or none: its horizontal CRS's would leave out the height. Else
@@ -32,6 +33,9 @@ pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
     {
         let policy = if strict { wbprojection::EpsgIdentifyPolicy::Strict } else { wbprojection::EpsgIdentifyPolicy::Lenient };
         let own = terrio_crs::identify_epsg(wkt);
+        if own.is_none() && terrio_crs::has_operation_extension(wkt) {
+            return None;
+        }
         let declared = terrio_crs::declared_epsg(wkt).filter(|c| own == Some(*c) || (!strict && own.is_none()));
         if declared.is_none() && compound_horizontal(wkt).is_some() {
             return own;
@@ -83,8 +87,12 @@ pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
     None
 }
 
-/// The EPSG code of a PROJ string.
+/// The EPSG code of a PROJ string; none for a coordinate operation, of which wbprojection would read
+/// one step as a CRS.
 pub(crate) fn proj4_epsg(proj4: &str) -> Option<u32> {
+    if terrio_crs::is_proj_operation(proj4) {
+        return None;
+    }
     #[cfg(feature = "crs-fallback")]
     return wbprojection::from_proj_string(proj4).ok().and_then(|crs| wbprojection::identify_epsg_from_crs(&crs));
     #[cfg(not(feature = "crs-fallback"))]

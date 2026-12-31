@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, Protocol, TypeAlias, TypedDict, final, overload
 
 import numpy as np
-from numpy.typing import DTypeLike, NDArray
+from numpy.typing import ArrayLike, DTypeLike, NDArray
 
 # PyO3 sets `__all__` to the names added to the module.
 __all__ = [
@@ -714,6 +714,16 @@ class Layer:
     @staticmethod
     def from_arrow(
         data: _ArrowData | _SupportsGeoInterface, name: str | None = None, crs: str | None = None
+    ) -> Layer: ...
+    @staticmethod
+    def from_arrays(
+        coords: ArrayLike,
+        offsets: ArrayLike | tuple[ArrayLike, ...] | None = None,
+        fields: dict[str, Any] | None = None,
+        *,
+        geometry_type: str = "Polygon",
+        name: str = "layer",
+        crs: str | None = None,
     ) -> Layer: ...
     @staticmethod
     def from_geojson(

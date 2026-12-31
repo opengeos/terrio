@@ -7,41 +7,39 @@ terrio adds, and when one of the others is the better choice.
 ## The short answer
 
 terrio is for reading, writing, converting and reprojecting the common raster and vector formats
-**in pure Rust, with GDAL's results**:
+**in pure Rust, tested against GDAL**.
 
 - **No C library to install.** It builds anywhere Rust does, `wasm32-unknown-unknown` included,
   and ships as a single binary, a Python wheel and an npm package.
 - **One `open()` for many formats.** Rasters and vectors are detected from the file and read into
   one data model, so converting between any two formats is a single call.
-- **GDAL is the reference.** Drivers and operations are compared with GDAL on real files, and
-  differences are treated as bugs: the
-  [October 2026 conformance snapshot](conformance.md) records over 40,000 comparisons
-  and every one that differed. Current CI reports are linked from that page.
-  Coordinate transformations use the same operations GDAL picks for each EPSG CRS.
-- **GDAL's command line, reimplemented.** `info`, `convert`, `translate`, `warp`, `mosaic`,
-  `rasterize` and `polygonize` take GDAL's options, so existing scripts translate directly.
+- **GDAL is the reference.** Drivers and operations are compared with GDAL on real files every
+  day, and differences are fixed or documented ([Testing Against GDAL](testing.md)). Coordinate
+  transformations use PROJ's projection formulas, ported to Rust, and the operations GDAL picks
+  for each EPSG CRS.
+- **Familiar command-line options.** Commands such as `info`, `convert`, `translate`, `warp`,
+  `mosaic`, `rasterize` and `polygonize` share many option names with GDAL's utilities, so
+  [many existing scripts need only small changes](gdal.md).
 
-It does not try to replace all of GDAL. If you need a format terrio doesn't have, an optional
-[GDAL backend](gdal.md) reads it through an installed GDAL; if you need the fastest processing
-for every operation, GDAL is still the answer.
+The optional [GDAL backend](gdal.md#the-optional-gdal-backend) uses an installed GDAL
+to open formats terrio doesn't read directly.
 
 ## Compared with the alternatives
 
 | | What it is | Formats | Pure Rust / WebAssembly | Reprojection |
 |---|---|---|---|---|
 | **GDAL** | The C/C++ reference library and utilities | Over 200 drivers | No; browser builds via Emscripten | PROJ, complete |
-| **`gdal` crate** | Rust bindings to an installed GDAL | Whatever that GDAL has | No: needs libgdal and headers | Through GDAL |
-| **GeoRust crates** | Geometry types, algorithms and one crate per format | One per crate (GeoJSON, WKT, GPX, KML, GeoTIFF…) | Mostly yes | `proj` binds C PROJ; `proj4rs` is pure Rust but PROJ-string only |
+| **`gdal` crate** | GeoRust's bindings to an installed GDAL | Whatever that GDAL has | No: needs libgdal and headers | Through GDAL |
+| **GeoRust crates** | Geometry types, algorithms and one crate per format | One per crate (GeoJSON, WKT, GPX, KML, GeoTIFF…) | Mostly yes | `proj` binds C PROJ; `proj4rs` is a pure-Rust adaptation of Proj4 |
 | **GeoArrow / `geoparquet`** | Columnar geometry in Arrow memory | GeoParquet, Arrow IPC, and others through GDAL or adapters | Yes | Not its job |
 | **whitebox_next_gen** (`wbraster`, `wbvector`, `wbprojection`) | Whitebox's pure-Rust format and projection crates | Many rasters and vectors | Yes | `wbprojection` |
-| **OxiGeo** (formerly OxiGDAL) | Another pure-Rust GDAL alternative | About 16 drivers by its own count, including HDF5 and GRIB | Yes | Its own |
-| **terrio** | Pure-Rust I/O with GDAL as the reference | The common raster, vector and tile formats, point clouds and STAC ([Formats](formats.md)); the rest through optional GDAL | Yes | GDAL's operations for 6,354 EPSG CRSs |
+| **OxiGeo** (formerly OxiGDAL) | Another pure-Rust GDAL alternative | See its documentation | Yes | Its own |
+| **terrio** | Pure-Rust I/O with GDAL as the reference | The common raster, vector and tile formats, point clouds and STAC ([Formats](formats.md)); the rest through optional GDAL | Yes | PROJ's projections; 7,917 of 7,931 EPSG CRSs have reference points for tests against GDAL |
 
 ### GDAL and the `gdal` crate
 
-GDAL reads more formats than anything else, is fast and mature, and is what most of the
-geospatial world is built on. The [`gdal`](https://crates.io/crates/gdal) crate gives Rust safe
-access to it, and is the right choice when GDAL can be installed where your code runs.
+GDAL supports over 200 drivers. The [`gdal`](https://crates.io/crates/gdal) crate gives Rust
+programs safe access to an installed GDAL and its drivers.
 
 The cost is the C and C++ dependency tree: GDAL, PROJ, GEOS, SQLite, libtiff, curl and more, matched
 to the version the bindings were generated for. That makes cross-compiling, static binaries,
@@ -61,8 +59,9 @@ What they don't provide is the layer above: one function that opens any of them,
 format, reads attributes into a common schema, handles rasters, reads from `s3://` or a zip
 archive, and writes to any other format with GDAL's layer and field conventions. Each crate has
 its own API and data model, and raster support is limited to TIFF decoding. Reprojection is
-either C PROJ (`proj`) or PROJ strings without the EPSG transformation choices (`proj4rs`).
-terrio is that layer. For geometry algorithms, use `geo` on top of it.
+either C PROJ (`proj`) or a pure-Rust adaptation of Proj4 (`proj4rs`).
+terrio is that layer, and it builds on GeoRust in turn: its buffer, overlay, dissolve and
+validity commands run on `geo`.
 
 ### GeoArrow and GeoParquet
 
@@ -75,13 +74,16 @@ other without copying through files.
 
 ### whitebox_next_gen
 
-terrio builds on [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen)'s
-`wbprojection` crate and adapted its raster data model and legacy AIG, DTED,
-GRASS ASCII and PCRaster codecs from `wbraster` and its vector data model from `wbvector` under the MIT license. Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost georeferencing,
-so terrio has its own drivers for GeoTIFF, JPEG 2000, Zarr, netCDF, GeoParquet, FlatGeobuf, KML,
-OSM and others, its own EPSG table and PROJ's projection formulas, and reports the problems
-upstream (see [Architecture](architecture.md)). On top it adds format detection, remote and
-archived inputs, lazy COG reads, GDAL-style operations and the command line.
+terrio uses [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen)'s
+`wbprojection` crate through the optional `crs-fallback` feature, enabled by default.
+It adapted its raster data model and legacy AIG, DTED,
+GRASS ASCII and PCRaster codecs from `wbraster` and its vector data model from `wbvector` under the
+MIT license. The other formats it reads, such as GeoTIFF, JPEG 2000, Zarr, netCDF, GeoParquet,
+FlatGeobuf, KML and OSM, have terrio's own drivers. Raster drivers can read windows lazily
+for [supported formats and layouts](formats.md). Some netCDF layouts require decoding the
+whole variable. The CRS engine has its own EPSG table and
+PROJ's projection formulas. On top it adds format detection, remote and archived inputs, GDAL-style
+operations and the command line.
 
 ### Other pure-Rust GDAL alternatives
 
@@ -94,8 +96,8 @@ another library and not in terrio, use it.
 
 - **You need many formats terrio doesn't have** (File Geodatabase, MrSID, NITF, databases):
   use GDAL, directly, through the `gdal` crate, or through terrio's `gdal` feature.
-- **You need the fastest conversion or warping today:** GDAL. terrio is faster for some tasks and
-  slower for others; see [Benchmarks](benchmarks.md).
+- **Conversion or warping speed matters.** Compare [benchmarks](benchmarks.md) for your
+  operation and CPU budget, then time both tools on your own data.
 - **You need geometry algorithms terrio's commands don't have:** `geo`, with terrio reading and
   writing the data. terrio has planar buffers, overlays, dissolves, hulls, simplification and
   validity repair.

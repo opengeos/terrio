@@ -1,14 +1,29 @@
 # Benchmarks
 
-The previous tables have been withdrawn following [#246](https://github.com/opengeos/terrio/issues/246).
-They used a GDAL thread setting known to be slower for some tasks, did not validate outputs before
-scoring them, and included runs made while other work was using the machine. Those speed-up ratios
-are not supported as comparisons of equivalent work at each tool's best observed settings.
+The [benchmark dashboard](bench/index.html) tracks terrio on `main`. Use it to see when
+a change affected a particular operation. The [daily checks](#benchmark-history-on-main)
+count CPU instructions, estimate cycles and measure peak heap use. The dashboard also
+shows elapsed times against GDAL for selected operations. Those timings can vary on shared
+runners, so they don't trigger regression alerts.
 
-The replacement harness uses GDAL **3.13.3**, the current release listed on GDAL's
-[download page](https://gdal.org/en/stable/download.html), and a release build of Terrio. Results
-are measurements of complete command invocations, including startup, reading, and writing.
-They are machine-specific snapshots, not guarantees of performance on other data or hardware.
+The comparisons below time complete terrio and GDAL commands on the same data,
+including startup, reads and writes. Each tool gets its own CPU tuning. We publish a ratio
+only when the run passes the [output checks](#correctness-gates) and the background load check.
+
+## Timings on real data
+
+On a 14,412 × 14,412 mosaic, we tested both tools at 1, 2, 4, 8, 16 and 32 logical CPUs.
+GDAL was fastest at 16 and terrio at 32, so the comparison uses each tool's fastest
+measured configuration. At those settings, terrio ran hillshade 4.77× and slope 3.31×
+as fast as `gdaldem`.
+On one CPU, `gdaldem` ran those tasks 1.56× and 1.68× as fast as terrio
+([5 November](#terrain-rows-5-november-2026)).
+
+The [24 October run](#rerun-on-24-october-2026) compared each tool at its best tested
+CPU budget. Eight of 22 cases passed all checks, with terrio running 1.21× to 1.65×
+as fast as GDAL. In a [separate test at one or two CPUs](benchmark-253-current.md),
+each tool was faster in four of eight cases. These timings apply to the machines
+and datasets listed with each run.
 
 ## Method
 
@@ -50,21 +65,6 @@ They are machine-specific snapshots, not guarantees of performance on other data
 - Memory ratios are omitted: launching commands from a Python process that also validates large
   datasets can contaminate child peak-RSS accounting with inherited parent memory.
 
-## Output mismatch follow-up
-
-The [#253 investigation](benchmark-parity.md) records the underlying corrections.
-A [current release recheck](benchmark-253-current.md) at `328c3cc2` passes the established
-output validation on all eight original public-fixture cases against GDAL 3.13.3.
-It includes fresh timing samples and independent tuning at CPU budgets one and
-two; all eight rows pass the unchanged background-load gate. Separate checks at
-one, two, four and twelve CPUs match both GDAL and each tool's single-thread
-outputs. Full-image diagnostics and raw commands/samples are retained with the report.
-
-The [earlier rerun](benchmark-253-rerun.md), its six-pass result, and the older
-tables below are historical snapshots. Their samples are preserved rather than
-combined with the current measurements. The five vendor-reported reproductions
-still lack their exact inputs and commands, so #253 remains open for that scope.
-
 ## Correctness gates
 
 A zero exit status is insufficient. Failed commands, validation errors, differing outputs, and
@@ -88,18 +88,10 @@ all possible notions of vector equivalence.
 Summary cases check the captured JSON against the source. Statistics from **both** commands are
 checked against an independent NumPy reduction of valid source pixels, using relative tolerance
 `1e-6` and absolute tolerance `1e-8`. This matters for GDAL 3.13.3: the SRTM case returned incorrect
-statistics in our check, even though `gdalinfo` exited successfully. It must not receive a speed
-ratio for that result.
-
-A controlled check used the same `gdalinfo -json -stats srtm90.tif` command with
-`GDAL_PAM_ENABLED=NO`. The source had no stored `STATISTICS_*` keys and no nodata value.
-GDAL 3.13.3 with `GDAL_NUM_THREADS=1` matched the full-resolution NumPy reduction (minimum 15,
-maximum 4338); with eight threads it returned minimum 26 and maximum 4148. GDAL 3.12.2 matched
-NumPy at both thread counts. This identifies a thread-dependent discrepancy in the tested GDAL
-3.13.3 build, not a requested approximate-statistics mode or a stored-statistics cache. GDAL's
-reported valid percentage falls with the thread count, 12.54 at eight threads, as
-[measured here](benchmark-parity.md#gdal-multithreaded-statistics). Its internal cause remains
-unisolated; the invalid eight-thread result is excluded from speed comparisons.
+statistics in our check at eight threads (it matched NumPy with one), even though `gdalinfo`
+exited successfully, so that row has no speed ratio. The
+[original measurements](https://github.com/opengeos/terrio/blob/66cd00e8b2ff9b8c68decbc2f07ca5af072e2d09/docs/benchmark-parity.md#gdal-multithreaded-statistics)
+include the thread counts and GDAL versions tested.
 
 ## Rerun on 24 October 2026
 
@@ -208,6 +200,32 @@ runs are within 0.5% of these. On one CPU most of Terrio's time is reading the 1
 Deflate mosaic: `terrio info --stats` of it alone takes about 4.1 s there, against 4.0 s for the
 whole of `gdaldem slope`. With all CPUs, slope is bound by that reading and the writing, so its
 faster rows barely show.
+
+## Output checks (#253)
+
+The 24 October rows that failed the exact output checks were investigated in
+[#253](https://github.com/opengeos/terrio/issues/253); [Benchmark Parity](benchmark-parity.md)
+records what differed and how it was fixed. The issue closed on 2 November 2026.
+The [recheck that day](benchmark-253-current.md) at `328c3cc2` passed output validation
+on all eight original public-fixture cases against GDAL 3.13.3.
+It includes fresh timing samples and independent tuning at CPU budgets one and
+two; all eight rows pass the unchanged background-load gate. Separate checks at
+one, two, four and twelve CPUs match both GDAL and each tool's single-thread
+outputs. Full-image diagnostics and raw commands/samples are retained with the report.
+
+The [earlier rerun](benchmark-253-rerun.md), its six-pass result, and the 24 October
+tables are earlier snapshots. Their samples are preserved rather than
+combined with the November measurements. The five cases reported by Bitruvius
+could not be reproduced with the original inputs and commands, which were unavailable.
+
+## History
+
+The previous tables have been withdrawn following [#246](https://github.com/opengeos/terrio/issues/246).
+They used a GDAL thread setting known to be slower for some tasks, did not validate outputs before
+scoring them, and included runs made while other work was using the machine. Those speed-up ratios
+are not supported as comparisons of equivalent work at each tool's best observed settings.
+
+The tables on this page replace them, with the method above.
 
 ## Running the benchmarks
 
