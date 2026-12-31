@@ -81,8 +81,9 @@ Zarr output uses
 standard `_ARRAY_DIMENSIONS` names and stores dimension identity, inherited coordinate
 references and unlimited provenance in `_terrio_dimensions` JSON attributes. A reserved
 `_terrio_attribute_types` map retains original numeric attribute widths across netCDF–Zarr
-snapshots; it is removed from the public attributes on reopen. Other readers can ignore these
-extensions. Source compression settings are not copied; snapshots are uncompressed.
+snapshots; `_ARRAY_DIMENSIONS`, `_terrio_dimensions` and `_terrio_attribute_types` are
+consumed and removed from the public group and array attributes on reopen. Other readers can
+ignore these extensions. Source compression settings are not copied; snapshots are uncompressed.
 
 Zarr snapshots iterate source chunks and keep one output chunk in memory. When the source
 has no chunk shape, inferred chunks are capped at 8 MiB in both snapshot formats;

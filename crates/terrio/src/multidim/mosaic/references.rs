@@ -127,7 +127,7 @@ impl Links {
                 .mappings
                 .iter()
                 .zip(&other.mappings)
-                .all(|(a, b)| same_value(&a.array.info.attributes, &b.array.info.attributes) && a.coordinates == b.coordinates)
+                .all(|(a, b)| same_user_attributes(&a.array.info.attributes, &b.array.info.attributes) && a.coordinates == b.coordinates)
     }
 }
 
@@ -166,7 +166,7 @@ impl Plan {
             for mapping in &links.mappings {
                 let target = &mapping.array.info.path;
                 if let Some(previous) = plan.grids.get(target) {
-                    if !same_value(&previous.info.attributes, &mapping.array.info.attributes) {
+                    if !same_user_attributes(&previous.info.attributes, &mapping.array.info.attributes) {
                         return Err(bad(format!("conflicting CF grid mapping metadata at '{target}'")));
                     }
                 } else {

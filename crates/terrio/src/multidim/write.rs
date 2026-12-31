@@ -403,18 +403,11 @@ pub(super) fn netcdf_metadata(dataset: &Dataset) -> Result<crate::drivers::hdf5_
         attrs
             .iter()
             .filter(|(name, _)| {
-                !matches!(
-                    name.as_str(),
-                    "CLASS"
-                        | "NAME"
-                        | "DIMENSION_LIST"
-                        | "REFERENCE_LIST"
-                        | "_Netcdf4Coordinates"
-                        | "_Netcdf4Dimid"
-                        | "_ARRAY_DIMENSIONS"
-                        | "_terrio_dimensions"
-                        | "_terrio_attribute_types"
-                )
+                !ZARR_STORAGE_ATTRIBUTES.contains(&name.as_str())
+                    && !matches!(
+                        name.as_str(),
+                        "CLASS" | "NAME" | "DIMENSION_LIST" | "REFERENCE_LIST" | "_Netcdf4Coordinates" | "_Netcdf4Dimid"
+                    )
             })
             // netCDF has no null, so a `null` attribute of any source is left out rather than
             // written as the text "null": a Zarr attribute set to `null`, or one the netCDF
