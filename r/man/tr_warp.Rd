@@ -36,7 +36,11 @@ tr_warp(
   bigtiff = FALSE,
   options = NULL,
   overwrite = FALSE,
-  copy_metadata = TRUE
+  copy_metadata = TRUE,
+  gcps = NULL,
+  order = 0L,
+  gcp_method = "auto",
+  rpc = NULL
 )
 }
 \arguments{
@@ -116,8 +120,9 @@ sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core defau
 
 \item{transformer_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
 character strings of transformer options (matching \code{gdalwarp -to}): the
-\verb{RPC_*} ones, \code{ALLOW_BALLPARK}, \code{ONLY_BEST} and \code{PROMOTE_TO_3D}.
-Unsupported keys error.}
+\verb{RPC_*} ones (a leading \code{~} in \code{RPC_DEM} is expanded with
+\code{\link[base:path.expand]{base::path.expand()}}), \code{ALLOW_BALLPARK},
+\code{ONLY_BEST} and \code{PROMOTE_TO_3D}. Unsupported keys error.}
 
 \item{warp_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
 character strings of warp options (matching \code{gdalwarp -wo}):
@@ -128,7 +133,9 @@ Unsupported keys or values error.}
 grid; pixels no valid source pixel reaches keep those values. Passing
 \code{init} reads the whole source and \code{init} rasters into memory.}
 
-\item{dst}{Optional output path. The result is written there and \code{tr_warp()}
+\item{dst}{Optional output path (a leading \code{~} is expanded with
+\code{\link[base:path.expand]{base::path.expand()}}). The result is written
+there and \code{tr_warp()}
 returns it opened lazily. Without \code{dst}, results larger than
 \code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by default)
 emit a warning before computing pixels. Warped VRT output (\code{.vrt} or
@@ -154,6 +161,30 @@ existing file at \code{dst}.}
 
 \item{copy_metadata}{Logical; copy the metadata items, band descriptions and
 units of \code{x} (default). \code{FALSE} leaves them out, as \code{gdalwarp -nomd}.}
+
+\item{gcps}{Optional ground control points georeferencing \code{x} in place of
+its geotransform (in its CRS): a \code{data.frame} or numeric \code{matrix}
+with columns named \code{pixel}, \code{line}, \code{x}, \code{y} (and
+optional \code{z}, \code{id}, \code{info}), or an unnamed 4- or 5-column
+numeric matrix \code{(pixel, line, x, y[, z])}.}
+
+\item{order}{Integer GCP polynomial order (\code{1L}, \code{2L}, or \code{3L};
+\code{0L} picks GDAL's default), as \code{gdalwarp -order}. Applies to
+\code{gcp_method = "auto"} (where 4 or 5 GCPs still use a homography, as
+\code{gdalwarp} does) and \code{gcp_method = "polynomial"}.}
+
+\item{gcp_method}{How GCPs georeference \code{x}: \code{"auto"} (default:
+homography from 4 or 5 GCPs, else polynomial), \code{"polynomial"},
+\code{"tps"} (thin plate splines, as \code{gdalwarp -tps}), or
+\code{"homography"}.}
+
+\item{rpc}{Optional rational polynomial coefficients georeferencing \code{x} in
+place of its geotransform (CRS defaults to \code{EPSG:4326} unless
+\code{src_crs} is set): \code{TRUE} to force reading RPCs from \code{x}'s
+file or sidecar (as \code{gdalwarp -rpc}), or a named list, named vector, or
+\code{"KEY=VALUE"} strings of GDAL \code{RPC} metadata items (numeric list
+elements including 20-element \code{*_COEFF} vectors, as well as scalar
+entries in named numeric vectors, are formatted automatically).}
 }
 \value{
 A warped \code{terrio_rast}: in memory, or opened lazily from \code{dst}.

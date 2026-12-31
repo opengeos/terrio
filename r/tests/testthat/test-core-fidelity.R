@@ -273,4 +273,60 @@ test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   }
   expect_identical(dim(md_r[["/tile"]]), c(2L, 3L))
   expect_equal(unname(as.array(md_r[["/tile"]])), matrix(c(1, 20, 30, 3, 40, 50), 2, 3, byrow = TRUE))
+
+  # 12. tr_warp with GCPs and RPCs vs terrio warp
+  gcp_raw_tif <- tempfile(fileext = ".tif")
+  gcp_vrt <- tempfile(fileext = ".vrt")
+  cli_gcp_tif <- tempfile(fileext = ".tif")
+  rpc_tif <- tempfile(fileext = ".tif")
+  rpc_txt <- paste0(tools::file_path_sans_ext(rpc_tif), "_RPC.TXT")
+  cli_rpc_tif <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(gcp_raw_tif, gcp_vrt, cli_gcp_tif, rpc_tif, rpc_txt, cli_rpc_tif)), add = TRUE)
+  r_raw <- tr_raster(matrix(as.double(1:16), 4, 4, byrow = TRUE), datatype = "float64")
+  tr_write(r_raw, gcp_raw_tif, creation_options = c(GEOREFERENCED = "NO"))
+  vrt_xml <- paste0(
+    '<VRTDataset rasterXSize="4" rasterYSize="4">\n',
+    '  <SRS>EPSG:32610</SRS>\n',
+    '  <GCPList Projection="EPSG:32610">\n',
+    '    <GCP Id="1" Pixel="0" Line="0" X="100" Y="204" />\n',
+    '    <GCP Id="2" Pixel="4" Line="0" X="104" Y="204" />\n',
+    '    <GCP Id="3" Pixel="0" Line="4" X="100" Y="200" />\n',
+    '    <GCP Id="4" Pixel="4" Line="4" X="104" Y="200" />\n',
+    '  </GCPList>\n',
+    '  <VRTRasterBand dataType="Float64" band="1">\n',
+    '    <SimpleSource>\n',
+    '      <SourceFilename relativeToVRT="0">', gcp_raw_tif, '</SourceFilename>\n',
+    '      <SourceBand>1</SourceBand>\n',
+    '    </SimpleSource>\n',
+    '  </VRTRasterBand>\n',
+    '</VRTDataset>\n'
+  )
+  writeLines(vrt_xml, gcp_vrt)
+  expect_identical(
+    system2(cli, c("warp", shQuote(gcp_vrt), shQuote(cli_gcp_tif), "--to", "METHOD=GCP_POLYNOMIAL", "--order", "1")),
+    0L
+  )
+  wg_r <- tr_warp(tr_raster(gcp_vrt), order = 1L, gcp_method = "polynomial")
+  wg_cli <- tr_raster(cli_gcp_tif)
+  expect_equal(tr_read(wg_r), tr_read(wg_cli), tolerance = 1e-12)
+  expect_equal(as.numeric(tr_bounds(wg_r)), as.numeric(tr_bounds(wg_cli)), tolerance = 1e-9)
+
+  tr_write(tr_raster(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:32610"), rpc_tif)
+  writeLines(c(
+    "ERR_BIAS: -1", "ERR_RAND: -1",
+    "LINE_OFF: 2", "SAMP_OFF: 2", "LAT_OFF: 45", "LONG_OFF: 10", "HEIGHT_OFF: 0",
+    "LINE_SCALE: 2", "SAMP_SCALE: 2", "LAT_SCALE: 0.02", "LONG_SCALE: 0.02", "HEIGHT_SCALE: 500",
+    "LINE_NUM_COEFF_1: 0", "LINE_NUM_COEFF_2: 0", "LINE_NUM_COEFF_3: -1", paste0("LINE_NUM_COEFF_", 4:20, ": 0"),
+    "LINE_DEN_COEFF_1: 1", paste0("LINE_DEN_COEFF_", 2:20, ": 0"),
+    "SAMP_NUM_COEFF_1: 0", "SAMP_NUM_COEFF_2: 1", paste0("SAMP_NUM_COEFF_", 3:20, ": 0"),
+    "SAMP_DEN_COEFF_1: 1", paste0("SAMP_DEN_COEFF_", 2:20, ": 0")
+  ), rpc_txt)
+  expect_identical(
+    system2(cli, c("warp", shQuote(rpc_tif), shQuote(cli_rpc_tif), "--rpc", "--tr", "0.01", "0.01")),
+    0L
+  )
+  wr_r <- tr_warp(tr_raster(rpc_tif), rpc = TRUE, res = 0.01, warp_options = c(SOURCE_EXTRA = "5"))
+  wr_cli <- tr_raster(cli_rpc_tif)
+  expect_equal(tr_read(wr_r), tr_read(wr_cli), tolerance = 1e-12)
+  expect_equal(as.numeric(tr_bounds(wr_r)), as.numeric(tr_bounds(wr_cli)), tolerance = 1e-9)
 })

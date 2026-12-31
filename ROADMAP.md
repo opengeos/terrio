@@ -46,7 +46,7 @@ when the result is large; batch jobs over many files belong to the CLI.
       `tr_assign_crs`, `tr_overviews`, `tr_read_window`, `tr_read`, `dim`, `names`, `as.array`, `as.matrix`,
       `as.data.frame`), lossless `bit64::integer64` attributes, and safe dead-pointer handling across `readRDS()`.
 - [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
-      `tr_to_crs`, `tr_warp`, `tr_clip` (including `snap = c("out", "in", "near")`),
+      `tr_to_crs`, `tr_warp` (including GCPs and RPCs), `tr_clip` (including `snap = c("out", "in", "near")`),
       `tr_clip_vector`, `tr_mosaic`, `tr_sample`, `tr_contour`, `tr_rasterize`, `tr_polygonize`,
       `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
 - [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,

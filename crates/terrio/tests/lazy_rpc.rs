@@ -132,16 +132,181 @@ fn with_file_gcps_reuses_vrt_gcp_list() {
     .unwrap();
 
     let vrt_str = vrt_path.to_str().unwrap();
-    let mut ds = terrio::open_raster(vrt_str).unwrap();
+    let ds = terrio::open_raster(vrt_str).unwrap();
     assert_eq!(ds.gcps.len(), 3);
-    ds.affine = None;
-    ds.raster.y_min = 0.0;
-    ds.geotransform_present = Some(false);
+    assert_eq!(ds.geotransform_present, Some(false));
     let opts = terrio::ops::warp::WarpOptions::default();
     let resolved = terrio::ops::warp::with_file_gcps(&opts, vrt_str, &ds).unwrap();
     assert_eq!(resolved.gcps.len(), 3);
     assert_eq!(resolved.gcps[0].x, 10.0);
     assert_eq!(resolved.gcps[2].y, 17.0);
+}
+
+#[test]
+fn with_file_gcps_falls_back_to_vrt_rpc_metadata_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let r = terrio::Raster::from_data_native(cfg, RasterData::U8(vec![0; 12])).unwrap();
+    let src_path = dir.path().join("raw.tif");
+    let mut raw_ds = RasterDataset::new(r, false);
+    raw_ds.geotransform_present = Some(false);
+    let raw_opts = RasterWriteOptions { creation_options: vec![("GEOREFERENCED".into(), "NO".into())], ..Default::default() };
+    terrio::write_raster_dataset(&raw_ds, src_path.to_str().unwrap(), &raw_opts).unwrap();
+
+    let coeff_str = |idx_one: usize| (1..=20).map(|i| if i == idx_one { "1" } else { "0" }).collect::<Vec<_>>().join(" ");
+    let vrt_path = dir.path().join("rpc.vrt");
+    std::fs::write(
+        &vrt_path,
+        format!(
+            r#"<VRTDataset rasterXSize="4" rasterYSize="3">
+  <Metadata domain="RPC">
+    <MDI key="LINE_OFF">1.5</MDI>
+    <MDI key="SAMP_OFF">2.0</MDI>
+    <MDI key="LAT_OFF">45</MDI>
+    <MDI key="LONG_OFF">10</MDI>
+    <MDI key="HEIGHT_OFF">100</MDI>
+    <MDI key="LINE_SCALE">1.5</MDI>
+    <MDI key="SAMP_SCALE">2.0</MDI>
+    <MDI key="LAT_SCALE">0.03</MDI>
+    <MDI key="LONG_SCALE">0.04</MDI>
+    <MDI key="HEIGHT_SCALE">500</MDI>
+    <MDI key="SATID">WV03</MDI>
+    <MDI key="LINE_NUM_COEFF">{}</MDI>
+    <MDI key="LINE_DEN_COEFF">{}</MDI>
+    <MDI key="SAMP_NUM_COEFF">{}</MDI>
+    <MDI key="SAMP_DEN_COEFF">{}</MDI>
+  </Metadata>
+  <VRTRasterBand dataType="Byte" band="1">
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">{}</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>"#,
+            coeff_str(3),
+            coeff_str(1),
+            coeff_str(2),
+            coeff_str(1),
+            src_path.file_name().unwrap().to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let vrt_str = vrt_path.to_str().unwrap();
+    let eager_ds = terrio::open_raster(vrt_str).unwrap();
+    assert_eq!(eager_ds.geotransform_present, Some(false));
+    let header = terrio::open_raster_lazy(vrt_str).unwrap().header();
+    assert_eq!(header.geo_transform(), [0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+    assert_eq!(header.geotransform_present, Some(false));
+    let opts = terrio::ops::warp::WarpOptions::default();
+    assert!(terrio::ops::warp::with_file_gcps(&opts, vrt_str, &eager_ds).unwrap().rpc.is_some());
+    let mut affine_unreferenced = header.clone();
+    affine_unreferenced.affine = Some([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    assert!(terrio::ops::warp::with_file_gcps(&opts, vrt_str, &affine_unreferenced).unwrap().rpc.is_some());
+    let resolved = terrio::ops::warp::with_file_gcps(&opts, vrt_str, &header).unwrap();
+    let rpc = resolved.rpc.as_ref().expect("expected RPC from VRT metadata domain");
+    assert_eq!((rpc.line_off, rpc.long_scale, rpc.line_num_coeff[2]), (1.5, 0.04, 1.0));
+
+    // End-to-end core `warp_to_path` without explicit `rpc` option warps via the VRT's RPC domain.
+    let warped_path = dir.path().join("warped_auto_rpc.tif");
+    let warp_opts = terrio::ops::warp::WarpOptions { resolution: Some((0.02, 0.02)), ..Default::default() };
+    terrio::ops::warp::warp_to_path(&[vrt_str.to_string()], &warp_opts, warped_path.to_str().unwrap(), &RasterWriteOptions::default())
+        .unwrap();
+    let warped_ds = terrio::open_raster(warped_path.to_str().unwrap()).unwrap();
+    assert_eq!(warped_ds.crs().epsg, Some(4326));
+    assert!((warped_ds.raster.x_min - 9.95).abs() < 0.02);
+
+    // Truncated or incomplete `RPC` metadata domain is ignored on the automatic path (never silently
+    // zero-padded), while forced RPC resolution rejects it with an error.
+    let mut truncated_header = header.clone();
+    truncated_header.metadata_domains = vec![(
+        None,
+        "RPC".into(),
+        vec![
+            ("LINE_OFF".into(), "1.5".into()),
+            ("SAMP_OFF".into(), "2.0".into()),
+            ("LAT_OFF".into(), "45".into()),
+            ("LONG_OFF".into(), "10".into()),
+            ("HEIGHT_OFF".into(), "100".into()),
+            ("LINE_SCALE".into(), "1.5".into()),
+            ("SAMP_SCALE".into(), "2.0".into()),
+            ("LAT_SCALE".into(), "0.03".into()),
+            ("LONG_SCALE".into(), "0.04".into()),
+            ("HEIGHT_SCALE".into(), "500".into()),
+            ("LINE_NUM_COEFF".into(), "0 0 1".into()),
+            ("LINE_DEN_COEFF".into(), coeff_str(1)),
+            ("SAMP_NUM_COEFF".into(), coeff_str(2)),
+            ("SAMP_DEN_COEFF".into(), coeff_str(1)),
+        ],
+    )];
+    assert!(terrio::ops::warp::with_file_gcps(&opts, vrt_str, &truncated_header).unwrap().rpc.is_none());
+    assert!(terrio::ops::warp::resolve_source_warp_options(&opts, None, &truncated_header, None, true).is_err());
+
+    // Shared `resolve_source_warp_options` resolves forced RPC from VRT metadata without a path,
+    // and rejects forced GCP order when no GCPs exist.
+    let forced_rpc = terrio::ops::warp::resolve_source_warp_options(&opts, None, &header, None, true).unwrap();
+    assert_eq!(forced_rpc.rpc.as_ref(), Some(rpc));
+    let forced_gcp_opts = terrio::ops::warp::WarpOptions { order: 2, ..Default::default() };
+    assert!(terrio::ops::warp::resolve_source_warp_options(&forced_gcp_opts, None, &header, None, false).is_err());
+
+    // Embedded in-memory RPC fallback applies only when the source has no geotransform.
+    let embedded = terrio::ops::rpc::Rpc::from_tiff_tag(&coefficients()).unwrap();
+    let mut ref_ds = RasterDataset::new(
+        terrio::Raster::from_data_native(
+            RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(vec![0; 12]),
+        )
+        .unwrap(),
+        false,
+    );
+    ref_ds.geotransform_present = Some(true);
+    let from_embedded = terrio::ops::warp::resolve_source_warp_options(&opts, None, &ref_ds, Some(embedded.clone()), false).unwrap();
+    assert!(from_embedded.rpc.is_none());
+    let mut unref_ds = header.clone();
+    unref_ds.metadata_domains.clear();
+    let from_unref_embedded =
+        terrio::ops::warp::resolve_source_warp_options(&opts, None, &unref_ds, Some(embedded.clone()), false).unwrap();
+    assert_eq!(from_unref_embedded.rpc.as_ref(), Some(&embedded));
+}
+
+#[test]
+fn validated_rpc_metadata_rejects_missing_unknown_or_truncated_items() {
+    let coeff_str = |idx_one: usize, n: usize| (1..=n).map(|i| if i == idx_one { "1" } else { "0" }).collect::<Vec<_>>().join(" ");
+    let valid: Vec<(String, String)> = [
+        ("LINE_OFF", "50".into()),
+        ("SAMP_OFF", "60".into()),
+        ("LAT_OFF", "45".into()),
+        ("LONG_OFF", "10".into()),
+        ("HEIGHT_OFF", "100".into()),
+        ("LINE_SCALE", "50".into()),
+        ("SAMP_SCALE", "60".into()),
+        ("LAT_SCALE", "0.1".into()),
+        ("LONG_SCALE", "0.2".into()),
+        ("HEIGHT_SCALE", "500".into()),
+        ("LINE_NUM_COEFF", coeff_str(3, 20)),
+        ("LINE_DEN_COEFF", coeff_str(1, 20)),
+        ("SAMP_NUM_COEFF", coeff_str(2, 20)),
+        ("SAMP_DEN_COEFF", coeff_str(1, 20)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert!(terrio::ops::rpc::Rpc::from_validated_metadata(&valid).is_ok());
+
+    let missing: Vec<_> = valid.iter().filter(|(k, _)| k != "LINE_OFF").cloned().collect();
+    assert!(terrio::ops::rpc::Rpc::from_validated_metadata(&missing).is_err());
+
+    let mut typo = missing;
+    typo.push(("LINE_OFFS".into(), "50".into()));
+    assert!(terrio::ops::rpc::Rpc::from_validated_metadata(&typo).is_err());
+
+    let mut short_coeffs = valid.clone();
+    short_coeffs.iter_mut().find(|(k, _)| k == "LINE_NUM_COEFF").unwrap().1 = coeff_str(3, 19);
+    assert!(terrio::ops::rpc::Rpc::from_validated_metadata(&short_coeffs).is_err());
+
+    let mut zero_scale = valid;
+    zero_scale.iter_mut().find(|(k, _)| k == "LINE_SCALE").unwrap().1 = "0".into();
+    assert!(terrio::ops::rpc::Rpc::from_validated_metadata(&zero_scale).is_err());
 }
 
 #[cfg(all(not(target_family = "wasm"), feature = "remote"))]

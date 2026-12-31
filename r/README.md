@@ -27,7 +27,7 @@ This package is experimental and its API may change before the first release.
   `tr_clear_http_cache()`, `tr_set_path_specific_option()`).
 - Exchange vector layers via GeoArrow C Data Streams and Arrow IPC
   (`tr_to_arrow()`, `tr_from_arrow()`, `nanoarrow::as_nanoarrow_array_stream()`).
-- Reproject (`tr_warp()`, `tr_transform_points()`), clip and mask
+- Reproject (`tr_warp()`, including GCPs and RPCs, `tr_transform_points()`), clip and mask
   (`tr_clip()`, with `snap = c("out", "in", "near")`, `tr_clip_vector()`),
   mosaic rasters and virtual mosaics (`tr_mosaic()`), sample pixel values
   (`tr_sample()`), generate contours and isobands (`tr_contour()`), rasterize

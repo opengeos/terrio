@@ -385,7 +385,8 @@ tr_clip_vector <- function(
 #'   sampling, and `NULL` (default) follows `TERRIO_WARP_GRID` / core default.
 #' @param transformer_options Optional named list, named vector, or `"KEY=VALUE"`
 #'   character strings of transformer options (matching `gdalwarp -to`): the
-#'   `RPC_*` ones, `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
+#'   `RPC_*` ones (a leading `~` in `RPC_DEM` is expanded with
+#'   [base::path.expand()]), `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
 #'   Unsupported keys error.
 #' @param warp_options Optional named list, named vector, or `"KEY=VALUE"`
 #'   character strings of warp options (matching `gdalwarp -wo`):
@@ -394,7 +395,8 @@ tr_clip_vector <- function(
 #' @param init Optional `terrio_rast` holding initial values for the output
 #'   grid; pixels no valid source pixel reaches keep those values. Passing
 #'   `init` reads the whole source and `init` rasters into memory.
-#' @param dst Optional output path. The result is written there and `tr_warp()`
+#' @param dst Optional output path (a leading `~` is expanded with
+#'   [base::path.expand()]). The result is written there and `tr_warp()`
 #'   returns it opened lazily. Without `dst`, results larger than
 #'   `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by default)
 #'   emit a warning before computing pixels. Warped VRT output (`.vrt` or
@@ -413,6 +415,24 @@ tr_clip_vector <- function(
 #'   existing file at `dst`.
 #' @param copy_metadata Logical; copy the metadata items, band descriptions and
 #'   units of `x` (default). `FALSE` leaves them out, as `gdalwarp -nomd`.
+#' @param gcps Optional ground control points georeferencing `x` in place of its
+#'   geotransform (in its CRS): a `data.frame` or numeric `matrix` with columns
+#'   named `pixel`, `line`, `x`, `y` (and optional `z`, `id`, `info`), or an
+#'   unnamed 4- or 5-column numeric matrix `(pixel, line, x, y[, z])`.
+#' @param order Integer GCP polynomial order (`1L`, `2L`, or `3L`; `0L` picks
+#'   GDAL's default), as `gdalwarp -order`. Applies to `gcp_method = "auto"`
+#'   (where 4 or 5 GCPs still use a homography, as `gdalwarp` does) and
+#'   `gcp_method = "polynomial"`.
+#' @param gcp_method How GCPs georeference `x`: `"auto"` (default: homography
+#'   from 4 or 5 GCPs, else polynomial), `"polynomial"`, `"tps"` (thin plate
+#'   splines, as `gdalwarp -tps`), or `"homography"`.
+#' @param rpc Optional rational polynomial coefficients georeferencing `x` in
+#'   place of its geotransform (CRS defaults to `EPSG:4326` unless `src_crs`
+#'   is set): `TRUE` to force reading RPCs from `x`'s file or sidecar (as
+#'   `gdalwarp -rpc`), or a named list, named vector, or `"KEY=VALUE"` strings
+#'   of GDAL `RPC` metadata items (numeric list elements including 20-element
+#'   `*_COEFF` vectors, as well as scalar entries in named numeric vectors, are
+#'   formatted automatically).
 #' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
@@ -452,7 +472,11 @@ tr_warp <- function(
     bigtiff = FALSE,
     options = NULL,
     overwrite = FALSE,
-    copy_metadata = TRUE) {
+    copy_metadata = TRUE,
+    gcps = NULL,
+    order = 0L,
+    gcp_method = "auto",
+    rpc = NULL) {
   target_aligned_pixels <- .scalar_lgl(target_aligned_pixels, "target_aligned_pixels")
   crop_to_cutline <- .scalar_lgl(crop_to_cutline, "crop_to_cutline")
   cutline_all_touched <- .scalar_lgl(cutline_all_touched, "cutline_all_touched")
@@ -505,6 +529,9 @@ tr_warp <- function(
   if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
     stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
+  if (!is.null(dst) && startsWith(dst, "~")) {
+    dst <- path.expand(dst)
+  }
   .check_dst_overwrite(dst, overwrite)
   alpha_str <- function(v, name) {
     if (is.null(v)) return("")
@@ -535,7 +562,21 @@ tr_warp <- function(
     stop("`init` must be a `terrio_rast` or NULL.", call. = FALSE)
   }
   to_kv <- .pack_write_options(transformer_options, "transformer_options")
+  if (length(to_kv$keys)) {
+    dem_idx <- which(toupper(to_kv$keys) == "RPC_DEM" & startsWith(to_kv$vals, "~"))
+    if (length(dem_idx)) {
+      to_kv$vals[dem_idx] <- path.expand(to_kv$vals[dem_idx])
+    }
+  }
   wo_kv <- .pack_write_options(warp_options, "warp_options")
+  gcp_parsed <- .parse_warp_gcps(gcps)
+  if (!is.numeric(order) || is.logical(order) || length(order) != 1L ||
+      !is.finite(order) || order != floor(order) || order < 0 || order > 3) {
+    stop("`order` must be a single integer in 0..3.", call. = FALSE)
+  }
+  order_int <- as.integer(order)
+  gcp_method_str <- .scalar_str(gcp_method, "gcp_method")
+  rpc_parsed <- .parse_warp_rpc(rpc)
   init_h <- if (is.null(init)) NULL else .rast_handle(init)
   .check_tile_size(tile_size)
   co <- .pack_write_options(options, "options")
@@ -585,6 +626,18 @@ tr_warp <- function(
         to_kv$vals,
         wo_kv$keys,
         wo_kv$vals,
+        gcp_parsed$pixel,
+        gcp_parsed$line,
+        gcp_parsed$x,
+        gcp_parsed$y,
+        gcp_parsed$z,
+        gcp_parsed$id,
+        gcp_parsed$info,
+        order_int,
+        gcp_method_str,
+        rpc_parsed$force_file,
+        rpc_parsed$keys,
+        rpc_parsed$vals,
         !is.null(init_h),
         cut_h
       )
@@ -617,6 +670,18 @@ tr_warp <- function(
       to_kv$vals,
       wo_kv$keys,
       wo_kv$vals,
+      gcp_parsed$pixel,
+      gcp_parsed$line,
+      gcp_parsed$x,
+      gcp_parsed$y,
+      gcp_parsed$z,
+      gcp_parsed$id,
+      gcp_parsed$info,
+      order_int,
+      gcp_method_str,
+      rpc_parsed$force_file,
+      rpc_parsed$keys,
+      rpc_parsed$vals,
       opt_str(dst),
       fmt_str,
       cmp_str,
@@ -630,6 +695,102 @@ tr_warp <- function(
     )
   })
   .wrap_dst_rast(h, dst)
+}
+
+.parse_warp_gcps <- function(gcps) {
+  empty <- list(
+    pixel = numeric(),
+    line = numeric(),
+    x = numeric(),
+    y = numeric(),
+    z = numeric(),
+    id = character(),
+    info = character()
+  )
+  if (is.null(gcps)) {
+    return(empty)
+  }
+  is_df <- is.data.frame(gcps)
+  if (!is_df && !(is.matrix(gcps) && is.numeric(gcps))) {
+    stop("`gcps` must be a `data.frame` or numeric `matrix`.", call. = FALSE)
+  }
+  nr <- nrow(gcps)
+  if (nr < 1L) {
+    stop("`gcps` must contain at least one ground control point.", call. = FALSE)
+  }
+  nms <- colnames(gcps)
+  if (is.null(nms)) {
+    if (is_df || !(ncol(gcps) %in% c(4L, 5L))) {
+      stop("`gcps` needs columns named `pixel`, `line`, `x`, `y`; only an unnamed 4- or 5-column matrix is read by position.", call. = FALSE)
+    }
+    px <- as.double(gcps[, 1L])
+    ln <- as.double(gcps[, 2L])
+    xv <- as.double(gcps[, 3L])
+    yv <- as.double(gcps[, 4L])
+    zv <- if (ncol(gcps) == 5L) as.double(gcps[, 5L]) else rep(0, nr)
+    idv <- character(nr)
+    infov <- character(nr)
+  } else {
+    req <- c("pixel", "line", "x", "y")
+    if (!all(req %in% nms)) {
+      stop("`gcps` must have columns named `pixel`, `line`, `x`, and `y`.", call. = FALSE)
+    }
+    if (any(vapply(req, function(k) sum(nms == k) != 1L, logical(1L)))) {
+      stop("`gcps` must have unique `pixel`, `line`, `x`, and `y` column names.", call. = FALSE)
+    }
+    get_col <- function(col) {
+      v <- if (is_df) gcps[[col]] else gcps[, col, drop = TRUE]
+      if (!is.numeric(v) || is.logical(v)) {
+        stop(sprintf("`gcps` column `%s` must be numeric.", col), call. = FALSE)
+      }
+      as.double(v)
+    }
+    px <- get_col("pixel")
+    ln <- get_col("line")
+    xv <- get_col("x")
+    yv <- get_col("y")
+    zv <- if ("z" %in% nms) get_col("z") else rep(0, nr)
+    idv <- if ("id" %in% nms) as.character(if (is_df) gcps[["id"]] else gcps[, "id", drop = TRUE]) else character(nr)
+    infov <- if ("info" %in% nms) as.character(if (is_df) gcps[["info"]] else gcps[, "info", drop = TRUE]) else character(nr)
+    idv[is.na(idv)] <- ""
+    infov[is.na(infov)] <- ""
+  }
+  if (any(!is.finite(px)) || any(!is.finite(ln)) || any(!is.finite(xv)) || any(!is.finite(yv)) || any(!is.finite(zv))) {
+    stop("`gcps` coordinates (`pixel`, `line`, `x`, `y`, `z`) must be finite numbers.", call. = FALSE)
+  }
+  list(pixel = px, line = ln, x = xv, y = yv, z = zv, id = idv, info = infov)
+}
+
+.parse_warp_rpc <- function(rpc) {
+  if (is.null(rpc) || isFALSE(rpc)) {
+    return(list(force_file = FALSE, keys = character(), vals = character()))
+  }
+  if (isTRUE(rpc)) {
+    return(list(force_file = TRUE, keys = character(), vals = character()))
+  }
+  if (is.logical(rpc)) {
+    stop("`rpc` must be `NULL`, `TRUE`, `FALSE`, or a non-empty named list/vector of RPC metadata.", call. = FALSE)
+  }
+  if (!length(rpc)) {
+    stop("`rpc` metadata cannot be empty.", call. = FALSE)
+  }
+  if (is.list(rpc) && !is.data.frame(rpc)) {
+    rpc <- lapply(rpc, function(v) {
+      if (is.numeric(v) && !is.logical(v)) {
+        if (!length(v)) stop("`rpc` numeric values cannot be empty.", call. = FALSE)
+        if (any(!is.finite(v))) stop("`rpc` numeric values must be finite.", call. = FALSE)
+        return(paste(format(as.double(v), digits = 17L, trim = TRUE, decimal.mark = "."), collapse = " "))
+      }
+      v
+    })
+  } else if (is.numeric(rpc) && !is.logical(rpc)) {
+    if (any(!is.finite(rpc))) stop("`rpc` numeric values must be finite.", call. = FALSE)
+    nms <- names(rpc)
+    rpc <- format(as.double(rpc), digits = 17L, trim = TRUE, decimal.mark = ".")
+    names(rpc) <- nms
+  }
+  kv <- .pack_write_options(rpc, "rpc")
+  list(force_file = FALSE, keys = kv$keys, vals = kv$vals)
 }
 
 #' Mosaic Multiple Rasters into One Raster or Virtual Mosaic (VRT)
