@@ -866,6 +866,9 @@ impl PyTransformer {
     }
 }
 
+// Matches `terrio_crs::Transformer::transform_at` for exact-identity pairs: geographic identities
+// run no projection or datum shift (PROJ's `noop` passes latitudes through unchanged), whereas
+// geocentric endpoints require finite Cartesian ordinates.
 fn check_identity_point(src: &SpatialRef, x: f64, y: f64, z: f64) -> PyResult<()> {
     if src.is_geocentric() && (!x.is_finite() || !y.is_finite() || !z.is_finite()) {
         return Err(terrio::Error::Crs(format!("cannot transform ({x}, {y}, {z})"))).py();

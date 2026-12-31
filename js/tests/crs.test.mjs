@@ -64,7 +64,7 @@ test("a missing datum grid is reported", () => {
 test("operationAt and bestOperationGridsAt inspect operations and required grids", () => {
   crs.takeWarnings();
   const op = crs.operationAt(530000, 180000, "EPSG:27700", "EPSG:4326");
-  assert.deepEqual(op, {
+  assert.deepStrictEqual(op, {
     name: "OSGB36 to WGS 84 (6)",
     accuracy: 2,
     grids: [],
@@ -72,8 +72,8 @@ test("operationAt and bestOperationGridsAt inspect operations and required grids
   });
   assert.ok(crs.takeWarnings().some((w) => /uk_os_OSTN15_NTv2_OSGBtoETRS\.tif/.test(w)));
 
-  assert.equal(crs.operationAt(10, 45, "EPSG:4326", "EPSG:3857"), undefined);
-  assert.deepEqual(crs.operationAt(110, 35, "EPSG:4610", "EPSG:4326"), {
+  assert.strictEqual(crs.operationAt(10, 45, "EPSG:4326", "EPSG:3857"), undefined);
+  assert.deepStrictEqual(crs.operationAt(110, 35, "EPSG:4610", "EPSG:4326"), {
     name: "Ballpark geographic offset from Xian 1980 to WGS 84",
     accuracy: null,
     grids: [],
@@ -85,10 +85,10 @@ test("operationAt and bestOperationGridsAt inspect operations and required grids
     () => crs.operationAt(153, -27, "EPSG:4326+5773", "EPSG:4979", 0, { onlyBest: true }),
     /ONLY_BEST=YES/
   );
-  assert.deepEqual(crs.takeWarnings(), []);
+  assert.deepStrictEqual(crs.takeWarnings(), []);
 
   // WebAssembly has no filesystem grid search paths; grids stay unavailable until registerGrid.
-  assert.deepEqual(crs.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326"), [
+  assert.deepStrictEqual(crs.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326"), [
     {
       name: "us_noaa_conus.tif",
       url: "https://cdn.proj.org/us_noaa_conus.tif",
@@ -106,12 +106,12 @@ test("operationAt and bestOperationGridsAt inspect operations and required grids
       optional: false,
     },
   ]);
-  assert.deepEqual(
+  assert.strictEqual(
     crs.bestOperationGridsAt(-100, 40, "+proj=longlat +ellps=clrk66 +nadgrids=conus", "EPSG:4326")[0].name,
     "us_noaa_conus.tif"
   );
-  assert.deepEqual(crs.bestOperationGridsAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100), []);
-  assert.deepEqual(crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100), [
+  assert.deepStrictEqual(crs.bestOperationGridsAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100), []);
+  assert.deepStrictEqual(crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100), [
     {
       name: "us_nga_egm96_15.tif",
       url: "https://cdn.proj.org/us_nga_egm96_15.tif",
@@ -122,7 +122,7 @@ test("operationAt and bestOperationGridsAt inspect operations and required grids
     },
   ]);
   // Strict refusal options on the caller's options object must not block grid discovery.
-  assert.deepEqual(
+  assert.deepStrictEqual(
     crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100, {
       allowBallpark: false,
       onlyBest: true,

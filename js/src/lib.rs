@@ -1436,14 +1436,17 @@ pub fn operation_at(x: f64, y: f64, src_crs: &str, dst_crs: &str, z: Option<f64>
 
 /// The grids the best horizontal/vertical operation at `(x, y, z)` needs (missing ones included),
 /// with where to download them (`[{ name, url, direct_download, open_license, available,
-/// optional }]`), as PROJ's `proj_coordoperation_get_grid_used` reports them.
+/// optional }]`), as PROJ's `proj_coordoperation_get_grid_used` reports them. Ignores
+/// `allowBallpark` and `onlyBest` so callers sharing a `transformPoints` options object can
+/// discover missing grids before registering them.
 #[wasm_bindgen(js_name = bestOperationGridsAt)]
 pub fn best_operation_grids_at(x: f64, y: f64, src_crs: &str, dst_crs: &str, z: Option<f64>, options: JsValue) -> Result<JsValue, JsError> {
     terrio_crs_js_bindings::best_operation_grids_at::<TerrioCrs>(x, y, src_crs, dst_crs, z, options)
 }
 
 /// The grids the best 3D operation at `(x, y, z)` needs (missing ones included), including geoid
-/// models and horizontal routes through a geoid model's CRS.
+/// models and horizontal routes through a geoid model's CRS. Ignores `allowBallpark` and
+/// `onlyBest` so missing grids can be discovered before registration.
 #[wasm_bindgen(js_name = bestOperationGrids3dAt)]
 pub fn best_operation_grids_3d_at(
     x: f64,

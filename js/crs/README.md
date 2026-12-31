@@ -51,9 +51,11 @@ results of those of [terrio-js](https://www.npmjs.com/package/terrio-js), which 
 writes rasters, vectors and point clouds; this package is the one to load when coordinates and
 CRSs are all a page needs.
 
-`transformPoints` options: `sCoordEpoch` and `tCoordEpoch` (the coordinate epochs of
-time-dependent transformations, as decimal years), `allowBallpark`, `onlyBest` and `promoteTo3d`,
-as GDAL's coordinate transformation options. `listCrs` options: `authority`, `kind` and
+`transformPoints` and `operationAt` options: `sCoordEpoch` and `tCoordEpoch` (the coordinate
+epochs of time-dependent transformations, as decimal years), `allowBallpark`, `onlyBest` and
+`promoteTo3d`, as GDAL's coordinate transformation options (`bestOperationGridsAt` and
+`bestOperationGrids3dAt` accept the same options object and ignore `allowBallpark` and `onlyBest`
+so missing grids are still listed). `listCrs` options: `authority`, `kind` and
 `includeDeprecated`.
 
 ## The catalog without WebAssembly: `crs.json`
