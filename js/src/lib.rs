@@ -1307,6 +1307,28 @@ impl terrio_crs_js_bindings::CrsBackend for TerrioCrs {
         t.transform_3d(x, y, z)
     }
 
+    fn operation_at(
+        t: &Self::Transformer,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<Option<terrio_crs_js_bindings::CoordinateOperation>, Self::Error> {
+        t.operation_at(x, y, z)
+    }
+
+    fn best_operation_grids_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Vec<terrio_crs_js_bindings::GridUse>, Self::Error> {
+        t.best_operation_grids_at(x, y, z)
+    }
+
+    fn best_operation_grids_3d_at(
+        t: &Self::Transformer,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<Vec<terrio_crs_js_bindings::GridUse>, Self::Error> {
+        t.best_operation_grids_3d_at(x, y, z)
+    }
+
     fn register_grid(name: &str, bytes: Vec<u8>) {
         terrio::crs::register_grid(name, bytes);
     }
@@ -1402,6 +1424,36 @@ pub fn transform_points(
 #[wasm_bindgen(js_name = registerGrid)]
 pub fn register_grid(name: &str, bytes: Vec<u8>) {
     terrio_crs_js_bindings::register_grid::<TerrioCrs>(name, bytes);
+}
+
+/// The coordinate operation used at `(x, y, z)` (`{ name, accuracy, grids, ballpark }`), as
+/// PROJ's `proj_trans_get_last_used_operation` reports it, or `undefined` between CRSs of one
+/// datum without a vertical change. Accepts the same options as `transformPoints`.
+#[wasm_bindgen(js_name = operationAt)]
+pub fn operation_at(x: f64, y: f64, src_crs: &str, dst_crs: &str, z: Option<f64>, options: JsValue) -> Result<JsValue, JsError> {
+    terrio_crs_js_bindings::operation_at::<TerrioCrs>(x, y, src_crs, dst_crs, z, options)
+}
+
+/// The grids the best horizontal/vertical operation at `(x, y, z)` needs (missing ones included),
+/// with where to download them (`[{ name, url, direct_download, open_license, available,
+/// optional }]`), as PROJ's `proj_coordoperation_get_grid_used` reports them.
+#[wasm_bindgen(js_name = bestOperationGridsAt)]
+pub fn best_operation_grids_at(x: f64, y: f64, src_crs: &str, dst_crs: &str, z: Option<f64>, options: JsValue) -> Result<JsValue, JsError> {
+    terrio_crs_js_bindings::best_operation_grids_at::<TerrioCrs>(x, y, src_crs, dst_crs, z, options)
+}
+
+/// The grids the best 3D operation at `(x, y, z)` needs (missing ones included), including geoid
+/// models and horizontal routes through a geoid model's CRS.
+#[wasm_bindgen(js_name = bestOperationGrids3dAt)]
+pub fn best_operation_grids_3d_at(
+    x: f64,
+    y: f64,
+    src_crs: &str,
+    dst_crs: &str,
+    z: Option<f64>,
+    options: JsValue,
+) -> Result<JsValue, JsError> {
+    terrio_crs_js_bindings::best_operation_grids_3d_at::<TerrioCrs>(x, y, src_crs, dst_crs, z, options)
 }
 
 /// Describes a CRS: `{ epsg, esri, authority, name, geographic, geocentric, wkt }` (`esri`: the

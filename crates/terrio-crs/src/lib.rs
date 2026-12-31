@@ -3246,7 +3246,7 @@ fn route_grids(
 }
 
 /// A coordinate operation a [`Transformer`] uses for a point: see [`Transformer::operation_at`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CoordinateOperation {
     /// The names of the transformations, in the order they run, joined by ` + ` as PROJ joins
     /// them (`Inverse of OSGB36 to WGS 84 (6)`). Conversions (projections, units, axes) are not

@@ -814,6 +814,22 @@ test("listCrs lists the registry CRSs", () => {
   assert.throws(() => terrio.listCrs(undefined, { authorty: "EPSG" }), /unknown field/);
   assert.throws(() => terrio.listCrs(undefined, { includeDeprecated: "yes" }), /invalid type/);
   assert.equal(terrio.describeCrs(`${albers.authority}:${albers.code}`).epsg, 3577);
+  assert.deepEqual(terrio.operationAt(110, 35, "EPSG:4610", "EPSG:4326"), {
+    name: "Ballpark geographic offset from Xian 1980 to WGS 84",
+    accuracy: null,
+    grids: [],
+    ballpark: true,
+  });
+  assert.equal(terrio.operationAt(10, 45, "EPSG:4326", "EPSG:3857"), undefined);
+  assert.equal(
+    terrio.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326")[0].name,
+    "us_noaa_conus.tif"
+  );
+  assert.equal(
+    terrio.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100)[0].name,
+    "us_nga_egm96_15.tif"
+  );
+  terrio.takeWarnings();
 });
 
 test("polar inverses refuse non-finite coordinates", () => {

@@ -74,9 +74,11 @@ __all__ = [
     "polygonize",
     "transform_points",
     "transform_bounds",
+    "default_grid_search_paths",
     "set_grid_search_paths",
     "confine_grid_search_paths",
     "register_grid",
+    "reset_grid_cache",
     "set_network_enabled",
     "list_crs",
     "translate",
@@ -811,6 +813,7 @@ class ArrowTable:
 def from_arrow(
     data: _ArrowData | _SupportsGeoInterface, name: str | None = None, crs: str | None = None
 ) -> Layer: ...
+
 @final
 class ArrowArray:
     """An Arrow array, exported through the Arrow PyCapsule interface."""
@@ -1231,6 +1234,7 @@ def write_vector(
     citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
     options: Mapping[str, str] | None = None,
 ) -> None: ...
+
 @final
 class FeatureStream:
     """A vector layer read as a stream of `Layer` chunks."""
@@ -1461,10 +1465,26 @@ def max_threads() -> int | None: ...
 def _enter_thread_limit(threads: int) -> int: ...
 def _exit_thread_limit(previous: int) -> None: ...
 def _scoped_thread_limit() -> int | None: ...
+def default_grid_search_paths() -> list[str]: ...
 def set_grid_search_paths(paths: Sequence[str | os.PathLike[str]] | None) -> None: ...
 def confine_grid_search_paths() -> None: ...
 def register_grid(name: str, data: bytes) -> None: ...
+def reset_grid_cache() -> None: ...
 def set_network_enabled(enabled: bool | None) -> None: ...
+
+class _CoordinateOperation(TypedDict):
+    name: str
+    accuracy: float | None
+    grids: list[str]
+    ballpark: bool
+
+class _GridUse(TypedDict):
+    name: str
+    url: str | None
+    direct_download: bool
+    open_license: bool
+    available: bool
+    optional: bool
 
 class _CrsEntry(TypedDict):
     authority: Literal["EPSG", "ESRI", "IAU_2015"]
@@ -2137,6 +2157,7 @@ def warped_vrt_type(
 ) -> tuple[str, list[float | None]]: ...
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
+
 @final
 class CancelToken:
     def __new__(cls) -> CancelToken: ...
@@ -2227,6 +2248,7 @@ class RpcTransformer:
     ) -> tuple[list[float], list[float], list[bool]]: ...
 
 def cli_main(args: Sequence[str], terrio: Sequence[str] | None = None) -> int: ...
+
 @final
 class MultidimDataset:
     @property
@@ -2408,6 +2430,7 @@ def wkb_to_geojson(
     max_angle_step_deg: float | None = None,
     warn_unclosed_ring: bool = True,
 ) -> list[str | None]: ...
+
 @final
 class Transformer:
     def __new__(
@@ -2428,6 +2451,9 @@ class Transformer:
     @property
     def is_identity(self) -> bool: ...
     def inverse(self) -> Transformer: ...
+    def operation_at(self, x: float, y: float, z: float = 0.0) -> _CoordinateOperation | None: ...
+    def best_operation_grids_at(self, x: float, y: float, z: float = 0.0) -> list[_GridUse]: ...
+    def best_operation_grids_3d_at(self, x: float, y: float, z: float = 0.0) -> list[_GridUse]: ...
     def transform_geometry(self, geometry: Geometry) -> Geometry: ...
     @overload
     def transform_wkb(
@@ -2988,6 +3014,7 @@ def move_raster(
     error_threshold: float | None = None,
     ignore_cog_layout_break: bool = False,
 ) -> dict[str, Any]: ...
+
 @final
 class DatasetIndex:
     """A polygon footprint index with GTI metadata."""
@@ -3363,6 +3390,7 @@ def spatial_join(
     layer: str | None = None,
     right_layer: str | None = None,
 ) -> None: ...
+
 @final
 class PipelineResult:
     @property
@@ -3516,6 +3544,7 @@ def zonal_stats(
     Field-name collisions receive _2, _3, etc. suffixes.
     """
     ...
+
 @final
 class ZonalReducer:
     """Zonal statistics of arrays you produce strip by strip.
@@ -3637,6 +3666,7 @@ def sample(
 ) -> Layer:
     """Sample one or more raster bands at vector points (nearest-neighbour)."""
     ...
+
 @final
 class SpectralCube:
     """A lazy hyperspectral data cube with wavelengths, georeferencing and sensor metadata."""
@@ -3737,6 +3767,7 @@ def build_emit_quality_mask(
     and pixels whose selected bands are all ``0.0`` or fill return ``False``.
     """
     ...
+
 @final
 class NetcdfWriter:
     @staticmethod

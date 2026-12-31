@@ -5,9 +5,9 @@ use crate::simplify_wkb::{collect_arrow_binary, export_binary_arrow, read_array}
 use crate::{PyResultExt, invalid, with_warnings};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use terrio::arrow::arrow_schema::Field;
-use terrio::crs::{SpatialRef, TransformOptions};
+use terrio::crs::{CoordinateOperation, GridUse, SpatialRef, TransformOptions};
 use terrio::ops::geometry::{
     encode_wkb_optional_srid, is_identity_reprojection, map_opt_many, reproject_wkb_many_with_options, reproject_wkb_many_with_transformer,
 };
@@ -692,6 +692,7 @@ fn wkb_to_geojson<'py>(
 pub struct PyTransformer {
     /// `None` when the transform is an exact identity operation.
     inner: Option<terrio::crs::Transformer>,
+    opts: TransformOptions,
     src: SpatialRef,
     dst: SpatialRef,
     src_crs: String,
@@ -731,7 +732,7 @@ impl PyTransformer {
             let t = with_warnings(py, || terrio::crs::Transformer::with_options(&src, &dst, &opts))?;
             Some(t)
         };
-        Ok(Self { inner, src, dst, src_crs: src_crs.to_owned(), dst_crs: dst_crs.to_owned() })
+        Ok(Self { inner, opts, src, dst, src_crs: src_crs.to_owned(), dst_crs: dst_crs.to_owned() })
     }
 
     /// Source CRS definition string passed at construction.
@@ -759,7 +760,44 @@ impl PyTransformer {
             Some(t) => Some(with_warnings(py, || t.inverse())?),
             None => None,
         };
-        Ok(Self { inner, src: self.dst.clone(), dst: self.src.clone(), src_crs: self.dst_crs.clone(), dst_crs: self.src_crs.clone() })
+        let mut opts = self.opts.clone();
+        std::mem::swap(&mut opts.source_coordinate_epoch, &mut opts.target_coordinate_epoch);
+        Ok(Self { inner, opts, src: self.dst.clone(), dst: self.src.clone(), src_crs: self.dst_crs.clone(), dst_crs: self.src_crs.clone() })
+    }
+
+    /// Returns the datum and vertical transformations applied at `(x, y, z)` (`None` when the
+    /// CRSs share one datum without a vertical change), matching PROJ's
+    /// `proj_trans_get_last_used_operation`.
+    #[pyo3(signature = (x, y, z=0.0))]
+    fn operation_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let op = with_warnings(py, || match &self.inner {
+            Some(t) => t.operation_at(x, y, z),
+            None => terrio::crs::Transformer::with_options(&self.src, &self.dst, &self.opts)?.operation_at(x, y, z),
+        })?;
+        op.map(|op| coordinate_operation_dict(py, op)).transpose()
+    }
+
+    /// Returns the horizontal and compound vertical datum shift grids required by the best
+    /// operation at `(x, y, z)` (missing grids included), with download URLs, licensing and
+    /// availability metadata as PROJ's `proj_coordoperation_get_grid_used` reports them.
+    #[pyo3(signature = (x, y, z=0.0))]
+    fn best_operation_grids_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Bound<'py, PyList>> {
+        let grids = with_warnings(py, || match &self.inner {
+            Some(t) => t.best_operation_grids_at(x, y, z),
+            None => terrio::crs::Transformer::with_options(&self.src, &self.dst, &self.opts)?.best_operation_grids_at(x, y, z),
+        })?;
+        grid_use_list(py, grids)
+    }
+
+    /// Returns the grids required by a 3D transformation at `(x, y, z)` (missing grids included),
+    /// including geoid model grids and horizontal routes through a geoid model's CRS.
+    #[pyo3(signature = (x, y, z=0.0))]
+    fn best_operation_grids_3d_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Bound<'py, PyList>> {
+        let grids = with_warnings(py, || match &self.inner {
+            Some(t) => t.best_operation_grids_3d_at(x, y, z),
+            None => terrio::crs::Transformer::with_options(&self.src, &self.dst, &self.opts)?.best_operation_grids_3d_at(x, y, z),
+        })?;
+        grid_use_list(py, grids)
     }
 
     /// Transforms a single `Geometry`, preserving circular-arc control points and Z/M dimensions.
@@ -824,6 +862,30 @@ impl PyTransformer {
     fn __repr__(&self) -> String {
         format!("Transformer({:?}, {:?})", self.src_crs, self.dst_crs)
     }
+}
+
+fn coordinate_operation_dict<'py>(py: Python<'py>, op: CoordinateOperation) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("name", op.name)?;
+    dict.set_item("accuracy", op.accuracy)?;
+    dict.set_item("grids", op.grids)?;
+    dict.set_item("ballpark", op.ballpark)?;
+    Ok(dict)
+}
+
+fn grid_use_list<'py>(py: Python<'py>, grids: Vec<GridUse>) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for grid in grids {
+        let dict = PyDict::new(py);
+        dict.set_item("name", grid.name)?;
+        dict.set_item("url", grid.url)?;
+        dict.set_item("direct_download", grid.direct_download)?;
+        dict.set_item("open_license", grid.open_license)?;
+        dict.set_item("available", grid.available)?;
+        dict.set_item("optional", grid.optional)?;
+        out.append(dict)?;
+    }
+    Ok(out)
 }
 
 /// Reprojects one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary

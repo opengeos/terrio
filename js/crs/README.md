@@ -31,6 +31,9 @@ In Node.js the module is `node_modules/terrio-crs/terrio_crs_bg.wasm`
 | Function | Result |
 | --- | --- |
 | `transformPoints(xs, ys, src, dst, zs?, options?)` | `[xs, ys]`, or `[xs, ys, zs]` when `zs` are given, as `Float64Array`s |
+| `operationAt(x, y, src, dst, z?, options?)` | `{ name, accuracy, grids, ballpark }`, or `undefined` on one datum |
+| `bestOperationGridsAt(x, y, src, dst, z?, options?)` | `[{ name, url, direct_download, open_license, available, optional }]` |
+| `bestOperationGrids3dAt(x, y, src, dst, z?, options?)` | As `bestOperationGridsAt`, including geoid models for 3D transforms |
 | `describeCrs(crs)` | `{ epsg, esri, authority, name, geographic, geocentric, wkt }` |
 | `listCrs(text?, options?)` | The registry's CRSs matching `text`, for searchable CRS pickers |
 | `crsToProjjson(crs)` | PROJJSON v0.7 |
@@ -83,14 +86,14 @@ geoid model) uses the grid once its bytes are registered, and otherwise falls ba
 without the grid, with a warning that names it:
 
 ```js
-import { registerGrid, takeWarnings, transformPoints } from "terrio-crs";
+import { bestOperationGridsAt, registerGrid, takeWarnings, transformPoints } from "terrio-crs";
 
-transformPoints([-100], [40], "EPSG:4267", "EPSG:4269");
-takeWarnings(); // ["best coordinate operation needs a missing grid (us_noaa_nadcon5_nad27_nad83_1986_conus.tif); ..."]
-
-const name = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
-const grid = await fetch(`https://cdn.proj.org/${name}`);
-registerGrid(name, new Uint8Array(await grid.arrayBuffer()));
+for (const g of bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4269")) {
+  if (!g.available && g.url) {
+    const grid = await fetch(g.url);
+    registerGrid(g.name, new Uint8Array(await grid.arrayBuffer()));
+  }
+}
 transformPoints([-100], [40], "EPSG:4267", "EPSG:4269"); // -100.000405598, 40.000005802, as PROJ 9.9.0
 takeWarnings(); // []
 ```

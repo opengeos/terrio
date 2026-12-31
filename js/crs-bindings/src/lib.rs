@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 use terrio_crs::CrsKind;
-pub use terrio_crs::{CrsEntry, CrsQuery, SpatialRef, TransformOptions};
+pub use terrio_crs::{CoordinateOperation, CrsEntry, CrsQuery, GridUse, SpatialRef, TransformOptions};
 use wasm_bindgen::prelude::*;
 
 /// Host hooks for the shared CRS bindings.
@@ -29,6 +29,12 @@ pub trait CrsBackend {
     fn transform(t: &Self::Transformer, x: f64, y: f64) -> Result<(f64, f64), Self::Error>;
     /// Transforms a 3D coordinate triple.
     fn transform_3d(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<(f64, f64, f64), Self::Error>;
+    /// Inspects the coordinate operation used at `(x, y, z)`, or `None` when none is needed.
+    fn operation_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>, Self::Error>;
+    /// Lists the grids the best horizontal/vertical operation at `(x, y, z)` needs.
+    fn best_operation_grids_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>, Self::Error>;
+    /// Lists the grids the best 3D operation at `(x, y, z)` needs, including geoid models.
+    fn best_operation_grids_3d_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>, Self::Error>;
     /// Registers a datum shift or geoid grid by name from its bytes.
     fn register_grid(name: &str, bytes: Vec<u8>);
     /// Lists registry CRSs matching `query`.
@@ -64,6 +70,27 @@ impl CrsBackend for Standalone {
 
     fn transform_3d(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<(f64, f64, f64), Self::Error> {
         t.transform_3d(x, y, z)
+    }
+
+    fn operation_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>, Self::Error> {
+        let before = t.diagnostic_snapshot();
+        let out = match t.operation_at(x, y, z) {
+            Ok(out) => out,
+            Err(err) => {
+                t.restore_diagnostics_on_error(before);
+                return Err(err);
+            }
+        };
+        t.flush_warnings();
+        Ok(out)
+    }
+
+    fn best_operation_grids_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>, Self::Error> {
+        t.best_operation_grids_at(x, y, z)
+    }
+
+    fn best_operation_grids_3d_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>, Self::Error> {
+        t.best_operation_grids_3d_at(x, y, z)
     }
 
     fn register_grid(name: &str, bytes: Vec<u8>) {
@@ -179,6 +206,71 @@ pub fn transform_points<B: CrsBackend>(
 /// Registers a datum shift or geoid grid under `name`.
 pub fn register_grid<B: CrsBackend>(name: &str, bytes: Vec<u8>) {
     B::register_grid(name, bytes);
+}
+
+fn build_transformer<B: CrsBackend>(src_crs: &str, dst_crs: &str, options: &JsValue) -> Result<B::Transformer, JsError> {
+    let o: TransformPointsOptions = parse_options(options)?;
+    let src = B::parse_literal(src_crs).map_err(B::map_error)?;
+    let dst = B::parse_literal(dst_crs).map_err(B::map_error)?;
+    let opts = TransformOptions {
+        source_coordinate_epoch: o.s_coord_epoch,
+        target_coordinate_epoch: o.t_coord_epoch,
+        allow_ballpark: o.allow_ballpark,
+        only_best: o.only_best,
+        promote_to_3d: o.promote_to_3d,
+    };
+    B::transformer(&src, &dst, &opts).map_err(B::map_error)
+}
+
+/// Returns the coordinate operation used at `(x, y, z)` (`{ name, accuracy, grids, ballpark }`),
+/// or `undefined` when no datum or vertical transformation is needed.
+pub fn operation_at<B: CrsBackend>(
+    x: f64,
+    y: f64,
+    src_crs: &str,
+    dst_crs: &str,
+    z: Option<f64>,
+    options: JsValue,
+) -> Result<JsValue, JsError> {
+    let t = build_transformer::<B>(src_crs, dst_crs, &options)?;
+    let op = B::operation_at(&t, x, y, z.unwrap_or(0.0)).map_err(|e| {
+        drop(t);
+        B::map_error(e)
+    })?;
+    match op {
+        Some(op) => to_js(&op),
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+/// Lists the grids the best horizontal/vertical operation at `(x, y, z)` needs (missing grids
+/// included): `[{ name, url, direct_download, open_license, available, optional }]`.
+pub fn best_operation_grids_at<B: CrsBackend>(
+    x: f64,
+    y: f64,
+    src_crs: &str,
+    dst_crs: &str,
+    z: Option<f64>,
+    options: JsValue,
+) -> Result<JsValue, JsError> {
+    let t = build_transformer::<B>(src_crs, dst_crs, &options)?;
+    let grids = B::best_operation_grids_at(&t, x, y, z.unwrap_or(0.0)).map_err(B::map_error)?;
+    to_js(&grids)
+}
+
+/// Lists the grids the best 3D operation at `(x, y, z)` needs (missing grids included), including
+/// geoid models and horizontal routes through a geoid model's CRS.
+pub fn best_operation_grids_3d_at<B: CrsBackend>(
+    x: f64,
+    y: f64,
+    src_crs: &str,
+    dst_crs: &str,
+    z: Option<f64>,
+    options: JsValue,
+) -> Result<JsValue, JsError> {
+    let t = build_transformer::<B>(src_crs, dst_crs, &options)?;
+    let grids = B::best_operation_grids_3d_at(&t, x, y, z.unwrap_or(0.0)).map_err(B::map_error)?;
+    to_js(&grids)
 }
 
 /// Describes a CRS as `{ epsg, esri, authority, name, geographic, geocentric, wkt }`.
