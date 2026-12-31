@@ -813,7 +813,6 @@ class ArrowTable:
 def from_arrow(
     data: _ArrowData | _SupportsGeoInterface, name: str | None = None, crs: str | None = None
 ) -> Layer: ...
-
 @final
 class ArrowArray:
     """An Arrow array, exported through the Arrow PyCapsule interface."""
@@ -1234,7 +1233,6 @@ def write_vector(
     citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
     options: Mapping[str, str] | None = None,
 ) -> None: ...
-
 @final
 class FeatureStream:
     """A vector layer read as a stream of `Layer` chunks."""
@@ -2157,7 +2155,6 @@ def warped_vrt_type(
 ) -> tuple[str, list[float | None]]: ...
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
-
 @final
 class CancelToken:
     def __new__(cls) -> CancelToken: ...
@@ -2248,7 +2245,6 @@ class RpcTransformer:
     ) -> tuple[list[float], list[float], list[bool]]: ...
 
 def cli_main(args: Sequence[str], terrio: Sequence[str] | None = None) -> int: ...
-
 @final
 class MultidimDataset:
     @property
@@ -2430,7 +2426,6 @@ def wkb_to_geojson(
     max_angle_step_deg: float | None = None,
     warn_unclosed_ring: bool = True,
 ) -> list[str | None]: ...
-
 @final
 class Transformer:
     def __new__(
@@ -3014,7 +3009,6 @@ def move_raster(
     error_threshold: float | None = None,
     ignore_cog_layout_break: bool = False,
 ) -> dict[str, Any]: ...
-
 @final
 class DatasetIndex:
     """A polygon footprint index with GTI metadata."""
@@ -3390,7 +3384,6 @@ def spatial_join(
     layer: str | None = None,
     right_layer: str | None = None,
 ) -> None: ...
-
 @final
 class PipelineResult:
     @property
@@ -3544,7 +3537,6 @@ def zonal_stats(
     Field-name collisions receive _2, _3, etc. suffixes.
     """
     ...
-
 @final
 class ZonalReducer:
     """Zonal statistics of arrays you produce strip by strip.
@@ -3666,7 +3658,6 @@ def sample(
 ) -> Layer:
     """Sample one or more raster bands at vector points (nearest-neighbour)."""
     ...
-
 @final
 class SpectralCube:
     """A lazy hyperspectral data cube with wavelengths, georeferencing and sensor metadata."""
@@ -3767,7 +3758,6 @@ def build_emit_quality_mask(
     and pixels whose selected bands are all ``0.0`` or fill return ``False``.
     """
     ...
-
 @final
 class NetcdfWriter:
     @staticmethod

@@ -88,8 +88,14 @@ without the grid, with a warning that names it:
 ```js
 import { bestOperationGridsAt, registerGrid, takeWarnings, transformPoints } from "terrio-crs";
 
-for (const g of bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4269")) {
-  if (!g.available && g.url) {
+transformPoints([-100], [40], "EPSG:4267", "EPSG:4269");
+takeWarnings(); // ["best coordinate operation needs a missing grid (us_noaa_nadcon5_nad27_nad83_1986_conus.tif); ..."]
+
+while (true) {
+  const missing = bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4269").filter((g) => !g.available);
+  if (missing.length === 0) break;
+  for (const g of missing) {
+    if (!g.url) throw new Error(`missing grid without download URL: ${g.name}`);
     const grid = await fetch(g.url);
     registerGrid(g.name, new Uint8Array(await grid.arrayBuffer()));
   }

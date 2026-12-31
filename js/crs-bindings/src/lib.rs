@@ -73,16 +73,7 @@ impl CrsBackend for Standalone {
     }
 
     fn operation_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>, Self::Error> {
-        let before = t.diagnostic_snapshot();
-        let out = match t.operation_at(x, y, z) {
-            Ok(out) => out,
-            Err(err) => {
-                t.restore_diagnostics_on_error(before);
-                return Err(err);
-            }
-        };
-        t.flush_warnings();
-        Ok(out)
+        t.operation_at(x, y, z)
     }
 
     fn best_operation_grids_at(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>, Self::Error> {
@@ -208,8 +199,7 @@ pub fn register_grid<B: CrsBackend>(name: &str, bytes: Vec<u8>) {
     B::register_grid(name, bytes);
 }
 
-fn build_transformer<B: CrsBackend>(src_crs: &str, dst_crs: &str, options: &JsValue) -> Result<B::Transformer, JsError> {
-    let o: TransformPointsOptions = parse_options(options)?;
+fn build_transformer<B: CrsBackend>(src_crs: &str, dst_crs: &str, o: TransformPointsOptions) -> Result<B::Transformer, JsError> {
     let src = B::parse_literal(src_crs).map_err(B::map_error)?;
     let dst = B::parse_literal(dst_crs).map_err(B::map_error)?;
     let opts = TransformOptions {
@@ -232,11 +222,9 @@ pub fn operation_at<B: CrsBackend>(
     z: Option<f64>,
     options: JsValue,
 ) -> Result<JsValue, JsError> {
-    let t = build_transformer::<B>(src_crs, dst_crs, &options)?;
-    let op = B::operation_at(&t, x, y, z.unwrap_or(0.0)).map_err(|e| {
-        drop(t);
-        B::map_error(e)
-    })?;
+    let o: TransformPointsOptions = parse_options(&options)?;
+    let t = build_transformer::<B>(src_crs, dst_crs, o)?;
+    let op = B::operation_at(&t, x, y, z.unwrap_or(0.0)).map_err(B::map_error)?;
     match op {
         Some(op) => to_js(&op),
         None => Ok(JsValue::UNDEFINED),
@@ -253,7 +241,11 @@ pub fn best_operation_grids_at<B: CrsBackend>(
     z: Option<f64>,
     options: JsValue,
 ) -> Result<JsValue, JsError> {
-    let t = build_transformer::<B>(src_crs, dst_crs, &options)?;
+    let mut o: TransformPointsOptions = parse_options(&options)?;
+    // Clear refusal flags so missing datum/geoid grids are reported rather than rejected at construction.
+    o.allow_ballpark = None;
+    o.only_best = false;
+    let t = build_transformer::<B>(src_crs, dst_crs, o)?;
     let grids = B::best_operation_grids_at(&t, x, y, z.unwrap_or(0.0)).map_err(B::map_error)?;
     to_js(&grids)
 }
@@ -268,7 +260,10 @@ pub fn best_operation_grids_3d_at<B: CrsBackend>(
     z: Option<f64>,
     options: JsValue,
 ) -> Result<JsValue, JsError> {
-    let t = build_transformer::<B>(src_crs, dst_crs, &options)?;
+    let mut o: TransformPointsOptions = parse_options(&options)?;
+    o.allow_ballpark = None;
+    o.only_best = false;
+    let t = build_transformer::<B>(src_crs, dst_crs, o)?;
     let grids = B::best_operation_grids_3d_at(&t, x, y, z.unwrap_or(0.0)).map_err(B::map_error)?;
     to_js(&grids)
 }

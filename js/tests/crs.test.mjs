@@ -87,6 +87,7 @@ test("operationAt and bestOperationGridsAt inspect operations and required grids
   );
   assert.deepEqual(crs.takeWarnings(), []);
 
+  // WebAssembly has no filesystem grid search paths; grids stay unavailable until registerGrid.
   assert.deepEqual(crs.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326"), [
     {
       name: "us_noaa_conus.tif",
@@ -120,6 +121,14 @@ test("operationAt and bestOperationGridsAt inspect operations and required grids
       optional: false,
     },
   ]);
+  // Strict refusal options on the caller's options object must not block grid discovery.
+  assert.deepEqual(
+    crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100, {
+      allowBallpark: false,
+      onlyBest: true,
+    }),
+    crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100)
+  );
 
   // Registering an in-memory GTX geoid marks it available in bestOperationGrids3dAt.
   const gtx = Buffer.alloc(4 * 8 + 2 * 4 + 4 * 4);

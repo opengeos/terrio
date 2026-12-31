@@ -898,19 +898,11 @@ impl Transformer {
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the
     /// standalone engine's `Transformer::operation_at`); `None` when it needs none.
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
-        let before = self.inner.diagnostic_snapshot();
-        let out = match self.inner.operation_at(x, y, z) {
-            Ok(out) => out,
-            Err(err) => {
-                self.inner.restore_diagnostics_on_error(before);
-                return Err(err.into());
-            }
-        };
-        self.flush_warnings();
-        Ok(out)
+        self.inner.operation_at(x, y, z).map_err(Into::into)
     }
     /// The grids [`Transformer::transform`] needs at a point when every grid is present, missing
     /// ones included, with where to download them (see [`terrio_crs::Transformer::best_operation_grids_at`]).
+    /// Grid discovery inspects candidate routes without recording transformation diagnostics.
     pub fn best_operation_grids_at(&self, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>> {
         self.inner.best_operation_grids_at(x, y, z).map_err(Into::into)
     }

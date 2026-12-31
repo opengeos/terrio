@@ -841,8 +841,9 @@ EPSG:4901 and places it as PROJ places EPSG:4901 (opengeos/terrio#1012).
 `Transformer::operation_at(x, y, z)` (Python `Transformer.operation_at(x, y, z=0.0)`, JavaScript
 `operationAt(x, y, src, dst, z?, options?)`) returns the transformations `transform_3d` runs for
 a point, as PROJ's `proj_trans_get_last_used_operation`: their names, summed accuracy, grids and
-whether one is a ballpark, or `None` (`undefined` in JavaScript) between CRSs of one datum. EPSG's null transformations (`SWEREF99 to WGS
-84 (1)`, 1 m) and their concatenations are named, as by PROJ, not reported as a ballpark. A
+whether one is a ballpark, or `None` (`undefined` in JavaScript) between CRSs of one datum. EPSG's
+null transformations (`SWEREF99 to WGS 84 (1)`, 1 m) and their concatenations are named, as by
+PROJ, not reported as a ballpark. A
 concatenation PROJ's database registers under a name of its own is named so (`NTF (Paris) to WGS
 84 (1)`, not its steps `NTF (Paris) to NTF (1) + NTF to WGS 84 (1)`, #1012 item 54). A
 transformation between geocentric CRSs on another ellipsoid than its datum's (below) is reported

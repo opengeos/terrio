@@ -196,6 +196,13 @@ def test_transformer_operation_and_best_operation_grids(tmp_path, monkeypatch):
     with pytest.raises(terrio.CRSError):
         tx_ecef_id.operation_at(float("nan"), 0.0, 0.0)
 
+    local_crs = 'LOCAL_CS["site grid",UNIT["metre",1]]'
+    tx_local_id = terrio.Transformer(local_crs, local_crs)
+    assert tx_local_id.is_identity
+    assert tx_local_id.operation_at(12.0, 34.0) is None
+    assert tx_local_id.best_operation_grids_at(12.0, 34.0) == []
+    assert tx_local_id.best_operation_grids_3d_at(12.0, 34.0, 5.0) == []
+
     # 3. 3D geoid grid discovery vs 2D horizontal grid discovery.
     tx_geoid = terrio.Transformer("EPSG:4979", "EPSG:4326+5773")
     assert tx_geoid.best_operation_grids_at(10.0, 50.0, 100.0) == []

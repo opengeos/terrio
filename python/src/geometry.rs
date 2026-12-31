@@ -692,7 +692,6 @@ fn wkb_to_geojson<'py>(
 pub struct PyTransformer {
     /// `None` when the transform is an exact identity operation.
     inner: Option<terrio::crs::Transformer>,
-    opts: TransformOptions,
     src: SpatialRef,
     dst: SpatialRef,
     src_crs: String,
@@ -732,7 +731,7 @@ impl PyTransformer {
             let t = with_warnings(py, || terrio::crs::Transformer::with_options(&src, &dst, &opts))?;
             Some(t)
         };
-        Ok(Self { inner, opts, src, dst, src_crs: src_crs.to_owned(), dst_crs: dst_crs.to_owned() })
+        Ok(Self { inner, src, dst, src_crs: src_crs.to_owned(), dst_crs: dst_crs.to_owned() })
     }
 
     /// Source CRS definition string passed at construction.
@@ -760,9 +759,7 @@ impl PyTransformer {
             Some(t) => Some(with_warnings(py, || t.inverse())?),
             None => None,
         };
-        let mut opts = self.opts.clone();
-        std::mem::swap(&mut opts.source_coordinate_epoch, &mut opts.target_coordinate_epoch);
-        Ok(Self { inner, opts, src: self.dst.clone(), dst: self.src.clone(), src_crs: self.dst_crs.clone(), dst_crs: self.src_crs.clone() })
+        Ok(Self { inner, src: self.dst.clone(), dst: self.src.clone(), src_crs: self.dst_crs.clone(), dst_crs: self.src_crs.clone() })
     }
 
     /// Returns the datum and vertical transformations applied at `(x, y, z)` (`None` when the
@@ -770,10 +767,11 @@ impl PyTransformer {
     /// `proj_trans_get_last_used_operation`.
     #[pyo3(signature = (x, y, z=0.0))]
     fn operation_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let op = with_warnings(py, || match &self.inner {
-            Some(t) => t.operation_at(x, y, z),
-            None => terrio::crs::Transformer::with_options(&self.src, &self.dst, &self.opts)?.operation_at(x, y, z),
-        })?;
+        let Some(t) = &self.inner else {
+            check_identity_point(&self.src, x, y, z)?;
+            return Ok(None);
+        };
+        let op = with_warnings(py, || t.operation_at(x, y, z))?;
         op.map(|op| coordinate_operation_dict(py, op)).transpose()
     }
 
@@ -782,10 +780,11 @@ impl PyTransformer {
     /// availability metadata as PROJ's `proj_coordoperation_get_grid_used` reports them.
     #[pyo3(signature = (x, y, z=0.0))]
     fn best_operation_grids_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Bound<'py, PyList>> {
-        let grids = with_warnings(py, || match &self.inner {
-            Some(t) => t.best_operation_grids_at(x, y, z),
-            None => terrio::crs::Transformer::with_options(&self.src, &self.dst, &self.opts)?.best_operation_grids_at(x, y, z),
-        })?;
+        let Some(t) = &self.inner else {
+            check_identity_point(&self.src, x, y, z)?;
+            return Ok(PyList::empty(py));
+        };
+        let grids = with_warnings(py, || t.best_operation_grids_at(x, y, z))?;
         grid_use_list(py, grids)
     }
 
@@ -793,10 +792,11 @@ impl PyTransformer {
     /// including geoid model grids and horizontal routes through a geoid model's CRS.
     #[pyo3(signature = (x, y, z=0.0))]
     fn best_operation_grids_3d_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Bound<'py, PyList>> {
-        let grids = with_warnings(py, || match &self.inner {
-            Some(t) => t.best_operation_grids_3d_at(x, y, z),
-            None => terrio::crs::Transformer::with_options(&self.src, &self.dst, &self.opts)?.best_operation_grids_3d_at(x, y, z),
-        })?;
+        let Some(t) = &self.inner else {
+            check_identity_point(&self.src, x, y, z)?;
+            return Ok(PyList::empty(py));
+        };
+        let grids = with_warnings(py, || t.best_operation_grids_3d_at(x, y, z))?;
         grid_use_list(py, grids)
     }
 
@@ -862,6 +862,13 @@ impl PyTransformer {
     fn __repr__(&self) -> String {
         format!("Transformer({:?}, {:?})", self.src_crs, self.dst_crs)
     }
+}
+
+fn check_identity_point(src: &SpatialRef, x: f64, y: f64, z: f64) -> PyResult<()> {
+    if src.is_geocentric() && (!x.is_finite() || !y.is_finite() || !z.is_finite()) {
+        return Err(terrio::Error::Crs(format!("cannot transform ({x}, {y}, {z})"))).py();
+    }
+    Ok(())
 }
 
 fn coordinate_operation_dict<'py>(py: Python<'py>, op: CoordinateOperation) -> PyResult<Bound<'py, PyDict>> {

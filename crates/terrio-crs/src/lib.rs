@@ -3245,6 +3245,33 @@ fn route_grids(
     route.apply_beside(src, x, y, p, beside).map(|q| (names, q))
 }
 
+/// Per-call diagnostics buffered on the calling thread during [`Transformer::operation_at`],
+/// committed to the [`Transformer`] only when the point succeeds so a failing inspection never
+/// mutates or clears concurrent strict-policy state (`ONLY_BEST=YES`) on a shared instance.
+#[derive(Default)]
+struct DeferredDiagnostics {
+    flags: u8,
+    missing_grids: Option<String>,
+    missing_grid_checked: bool,
+}
+
+thread_local! {
+    static DEFERRED_DIAGNOSTICS: std::cell::RefCell<Option<DeferredDiagnostics>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_deferred_diagnostics<T>(f: impl FnOnce() -> T) -> (T, DeferredDiagnostics) {
+    struct Restore(Option<DeferredDiagnostics>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFERRED_DIAGNOSTICS.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(DEFERRED_DIAGNOSTICS.with(|cell| cell.replace(Some(DeferredDiagnostics::default()))));
+    let out = f();
+    let deferred = DEFERRED_DIAGNOSTICS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+    (out, deferred)
+}
+
 /// A coordinate operation a [`Transformer`] uses for a point: see [`Transformer::operation_at`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CoordinateOperation {
@@ -3722,14 +3749,28 @@ impl Transformer {
             .map(|(n, _)| grid::diagnostic_grid_name(&grid::grid_use(&n, false).name))
             .collect();
         let names = names.join(", ");
+        let buffered = DEFERRED_DIAGNOSTICS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(deferred) = slot.as_mut() else { return false };
+            if deferred.missing_grids.is_none() {
+                deferred.missing_grids = Some(names.clone());
+            }
+            deferred.flags |= 2;
+            true
+        });
+        if !buffered {
+            self.store_missing_grid_names(&names);
+        }
+        names
+    }
+
+    fn store_missing_grid_names(&self, names: &str) {
         let mut stored = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if stored.is_none() {
-            *stored = Some(names.clone());
+            *stored = Some(names.to_owned());
         }
         // Set bit 2 while still holding the lock (see `restore_diagnostics_on_error`).
         self.diagnostics.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
-        drop(stored);
-        names
     }
 
     fn operation_flags(&self, op: Option<&datum::Op>, outside: bool) -> u8 {
@@ -3742,7 +3783,16 @@ impl Transformer {
     }
 
     fn record_flags(&self, flags: u8) {
-        if flags != 0 && self.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & flags != flags {
+        if flags == 0 {
+            return;
+        }
+        let buffered = DEFERRED_DIAGNOSTICS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(deferred) = slot.as_mut() else { return false };
+            deferred.flags |= flags;
+            true
+        });
+        if !buffered && self.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & flags != flags {
             self.diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3751,14 +3801,39 @@ impl Transformer {
         if self.route.same_datum() {
             return;
         }
-        // Advisory availability diagnostics use the first successful point; strict selection
-        // checks every point. Ordinary transforms select their actual operation only once.
-        if !self.missing_grid_checked.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let deferring = DEFERRED_DIAGNOSTICS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let deferred = slot.as_mut()?;
+            let already = self.missing_grid_checked.load(std::sync::atomic::Ordering::Relaxed) || deferred.missing_grid_checked;
+            deferred.missing_grid_checked = true;
+            Some(!already)
+        });
+        let should_check = match deferring {
+            Some(check) => check,
+            // Advisory availability diagnostics use the first successful point; strict selection
+            // checks every point. Ordinary transforms select their actual operation only once.
+            None => !self.missing_grid_checked.swap(true, std::sync::atomic::Ordering::Relaxed),
+        };
+        if should_check {
             let (ideal, _) = self.best_route().selected(&self.src, x, y, p);
             if let Some(op) = ideal.filter(|op| !op.available()) {
                 self.record_missing_grid(op);
             }
         }
+    }
+
+    fn commit_deferred_diagnostics(&self, deferred: DeferredDiagnostics) {
+        if deferred.missing_grid_checked {
+            self.missing_grid_checked.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(names) = deferred.missing_grids {
+            self.store_missing_grid_names(&names);
+        }
+        let rest = deferred.flags & !2;
+        if rest != 0 {
+            self.diagnostics.fetch_or(rest, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.flush_warnings();
     }
 
     fn check_point_policy(&self, x: f64, y: f64, p: datum::Point) -> Result<(Option<&datum::Op>, bool)> {
@@ -3815,7 +3890,7 @@ impl Transformer {
         let Some(code) = vertical.and_then(|v| v.code) else { return };
         let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
         if models.get_or_init(|| epsg::geoid_grid_models(code)).iter().any(|op| op.contains(lon, lat)) {
-            self.diagnostics.fetch_or(8, std::sync::atomic::Ordering::Relaxed);
+            self.record_flags(8);
         }
     }
 
@@ -3980,8 +4055,9 @@ impl Transformer {
     /// The point is transformed to find out, so this costs a transformation; the result is not
     /// kept, and the transformer is not changed (it can be shared between threads).
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
-        let (result, mut used) = route::recording(|| self.transform_at(x, y, z, self.time));
+        let ((result, mut used), deferred) = with_deferred_diagnostics(|| route::recording(|| self.transform_at(x, y, z, self.time)));
         result?;
+        self.commit_deferred_diagnostics(deferred);
         self.name_ballparks(&mut used);
         Ok(CoordinateOperation::from_used(used))
     }
