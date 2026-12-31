@@ -92,10 +92,10 @@ impl Plan {
         if (0..classes.len()).any(|i| std::iter::successors(Some(i), |&c| parents[c]).take(classes.len() + 1).count() > classes.len()) {
             return Err(unsupported("an inheritance cycle"));
         }
-        // An attribute that repeats one of a base class has to say it extends it, which is not written yet.
+        // An attribute that repeats one of a base class has to say it extends it (`ili2c` refuses it otherwise).
         for (i, class) in classes.iter().enumerate() {
             let above = std::iter::successors(parents[i], |&c| parents[c]).flat_map(|c| &classes[c].attributes);
-            let repeated = above.map(|a| &a.name).find(|n| class.attributes.iter().any(|a| a.name == **n));
+            let repeated = above.map(|a| &a.name).find(|n| class.attributes.iter().any(|a| a.name == **n && !a.extended));
             if let Some(name) = repeated {
                 return Err(unsupported(format_args!("an attribute that extends another ({}.{name})", class.name)));
             }

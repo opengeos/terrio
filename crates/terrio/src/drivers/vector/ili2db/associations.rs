@@ -60,6 +60,8 @@ pub(super) struct Key {
     pub not_null: bool,
     /// A column of a structure that follows all its attributes, and not those of one class.
     pub last: bool,
+    /// A column that goes before `T_Id`: the table of a class of an earlier model that holds the structure writes it first.
+    pub first: bool,
 }
 
 /// The associations of a topic: what each becomes, and the columns they add to the tables of the classes.
@@ -67,6 +69,8 @@ pub(super) struct Layout {
     pub places: Vec<Place>,
     /// By class of the topic: the columns embedded in its table.
     pub keys: Vec<Vec<Key>>,
+    /// The columns that the table of a class of another topic or model gets, by the name of that class (`Model.Topic.Class`).
+    pub cross: Vec<(String, Key)>,
 }
 
 /// The class and the topic (as positions in the model) that a role points to.
@@ -151,6 +155,7 @@ fn embedded_in(model: &Model, at: usize, association: &Association, outside: &Fo
 pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<String>>], outside: &Foreign) -> Result<Layout> {
     let topic = &model.topics[at];
     let mut places = Vec::new();
+    let mut cross = Vec::new();
     let mut keys: Vec<Vec<Key>> = topic.classes.iter().map(|_| Vec::new()).collect();
     // By class (topic and position): the names that its roles and attributes take.
     let mut taken: HashMap<(usize, usize), Vec<String>> = HashMap::new();
@@ -204,7 +209,24 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
         // The tables that have the classes: that of the class, or those of the classes under an abstract one.
         let tables = plan.tables_holding(holder_class);
         if tables.is_empty() {
-            return Err(unsupported(format_args!("an association that is embedded in a class with no table ({name})")));
+            // A class that extends one of another topic or model has the table of its base, which that topic writes.
+            let Some((base, _)) = &plan.foreign[holder_class] else {
+                return Err(unsupported(format_args!("an association that is embedded in a class with no table ({name})")));
+            };
+            cross.push((
+                base.clone(),
+                Key {
+                    holder: holder_class,
+                    ili: format!("{}.{}.{name}.{}", model.name, topic.name, naming.name),
+                    role: naming.name.clone(),
+                    target: target.clone(),
+                    not_null: false,
+                    last: true,
+                    first: false,
+                },
+            ));
+            places.push(Place::Embedded);
+            continue;
         }
         for j in tables {
             keys[j].push(Key {
@@ -214,13 +236,14 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 target: target.clone(),
                 not_null: naming.min >= 1 && j == holder_class,
                 last: false,
+                first: false,
             });
         }
         places.push(Place::Embedded);
     }
     // `ili2gpkg` writes the columns of the embedded associations of a class in the order of the names of their roles, by byte.
     keys.iter_mut().for_each(|k| k.sort_by(|a, b| a.role.cmp(&b.role)));
-    Ok(Layout { places, keys })
+    Ok(Layout { places, keys, cross })
 }
 
 /// An association that has a table of its own.
@@ -320,10 +343,12 @@ pub(super) fn table(
     let mut columns = Vec::new();
     for attribute in &association.attributes {
         let path = format!("{}.{}", association.name, attribute.name);
-        if attribute.extended || attribute.only_mandatory || attribute.mandatory || attribute.transient {
-            return Err(unsupported(format_args!(
-                "an attribute of an association that is mandatory, transient or extends another ({path})"
-            )));
+        if attribute.extended || attribute.only_mandatory || attribute.transient {
+            return Err(unsupported(format_args!("an attribute of an association that is transient or extends another ({path})")));
+        }
+        // A structure is a column of its own table, which refers to this one.
+        if catalog.structure_of(at, &attribute.ty).is_some() && !super::structures::is_geometry(catalog, at, attribute) {
+            continue;
         }
         let column = column_name(&attribute.name, &association.name, &mut seen, false)?;
         let mut mandatory = false;
@@ -332,7 +357,7 @@ pub(super) fn table(
         {
             return Err(unsupported(format_args!("a boolean or an enumeration in an association ({path})")));
         }
-        declarations.push_str(&format!("\n  ,{column} {sql_type} NULL"));
+        declarations.push_str(&format!("\n  ,{column} {sql_type} {}", if attribute.mandatory { "NOT NULL" } else { "NULL" }));
         columns.push(Column {
             ili: attribute.name.clone(),
             owner: format!("{model}.{topic}.{}", association.name),

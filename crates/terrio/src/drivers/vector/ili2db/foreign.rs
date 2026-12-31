@@ -237,11 +237,17 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                         class.name
                     )));
                 }
-                if found.class.is_abstract {
+                // The topic of the base is written whole, with its associations: the class joins it as one of the topic.
+                let whole = catalog
+                    .models
+                    .iter()
+                    .position(|x| x.name == found.model.name)
+                    .is_some_and(|bm| out.whole.contains(&(bm, base_topic.name.clone())));
+                if found.class.is_abstract && !whole {
                     abstract_base(catalog, mains, (m, t), class, found, entry_topic, &mut out)?;
                     continue;
                 }
-                if found.class.extends.is_some() || found.class.extended || found.class.has_oid {
+                if (found.class.extends.is_some() && !whole) || found.class.extended || found.class.has_oid {
                     return Err(unsupported(format_args!("a base class of another topic or model that itself extends another ({base})")));
                 }
                 let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
@@ -249,7 +255,10 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                     if entry_topic.extends.is_some() {
                         return Err(unsupported(format_args!("topic inheritance (topic {})", entry_topic.name)));
                     }
-                    check_known(catalog, found, "a base class of an imported model")?;
+                    // A topic written whole checks its own classes and writes its structures.
+                    if !whole {
+                        check_known(catalog, found, "a base class of an imported model")?;
+                    }
                 }
                 let bt = (bm, base_topic.name.clone());
                 let base_ili = names::ili(&found.model.name, &base_topic.name, &found.class.name);
@@ -280,7 +289,11 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                     next += 1;
                 }
                 for (d, above) in below {
-                    for a in &d.attributes {
+                    for a in d.attributes.iter().filter(|a| !a.transient) {
+                        // A structure, alone or in a list, is a column of the table of the structure, added by the topic that holds it.
+                        if catalog.structure_of(scope, &a.ty).is_some() {
+                            continue;
+                        }
                         if !matches!(catalog.kind(scope, &a.ty), Ok(k) if k != Kind::Json) {
                             return Err(unsupported(format_args!(
                                 "a class that extends one of another topic or model and has a structure, a list or a type that is not known ({}.{})",
@@ -313,9 +326,11 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                     super::check_topic(entry_topic)?;
                     let class = found.class;
                     let base_topic = found.topic.expect("a class of a topic");
+                    let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
+                    // A class of another main model that extends one keeps its own table, which the role refers to.
                     if class.is_structure
                         || class.is_abstract
-                        || class.extends.is_some()
+                        || (class.extends.is_some() && !mains.contains(&bm))
                         || class.extended
                         || class.has_oid
                         || catalog.has_subclass(listed, found)
@@ -324,7 +339,6 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize], listed: &[usize]) -> Resu
                             "a role that points to a structure, an abstract class, an OID AS class or one in an inheritance of another model ({target})"
                         )));
                     }
-                    let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
                     if !mains.contains(&bm) {
                         if entry_topic.extends.is_some() {
                             return Err(unsupported(format_args!("topic inheritance (topic {})", entry_topic.name)));

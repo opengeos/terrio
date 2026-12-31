@@ -93,6 +93,9 @@ pub(super) enum ColumnKind {
     Date,
     DateTime,
     Time,
+    /// An attribute that extends one of a class above it, with the enumeration it narrows to: the column is that of the base,
+    /// and only its domain for the tables of the extension is written.
+    Extension(String),
     /// An enumeration, with the qualified name of the domain that defines it.
     Enumeration {
         domain: Option<String>,
@@ -309,12 +312,14 @@ pub(super) fn database(
             ]);
         }
         for column in &class.columns {
-            attribute_names.push(vec![
-                text(format!("{}.{}", column.owner, column.ili)),
-                text(column.name.as_str()),
-                text(table),
-                Value::Null,
-            ]);
+            if !matches!(column.kind, ColumnKind::Extension(_)) {
+                attribute_names.push(vec![
+                    text(format!("{}.{}", column.owner, column.ili)),
+                    text(column.name.as_str()),
+                    text(table),
+                    Value::Null,
+                ]);
+            }
             let own = column.subtype.as_deref().map_or(Value::Null, text);
             // `None` is the subtype of the column: that of the `superClass` that declares it, if it does.
             let mut prop = |subtype: Option<&str>, tag: &str, setting: &str| {
@@ -356,6 +361,12 @@ pub(super) fn database(
                     prop(None, "geomType", g.geom_type);
                     prop(None, "typeKind", g.type_kind);
                     prop(None, "srid", &g.srid.to_string());
+                }
+                ColumnKind::Extension(domain) => {
+                    for t in &column.tables {
+                        prop(Some(t), "enumDomain", domain);
+                    }
+                    continue;
                 }
                 ColumnKind::Date => prop(None, "typeKind", "DATE"),
                 ColumnKind::DateTime => prop(None, "typeKind", "DATETIME"),

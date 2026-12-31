@@ -30,6 +30,22 @@ fn named(attribute: &Attribute) -> Option<&String> {
     }
 }
 
+/// Whether an attribute is a geometry column, however the model wraps it. The list inside the wrapper itself is a structure that
+/// refers to it.
+pub(super) fn is_geometry(catalog: &Catalog, at: Scope<'_>, attribute: &Attribute) -> bool {
+    !matches!(attribute.ty, Type::Collection(_)) && matches!(catalog.geometry(at, &attribute.ty), Ok(Some(_)))
+}
+
+/// Whether an attribute is held by a structure that refers to the class: its type is a structure, alone or in a list, that is not
+/// a geometry (the structures of ISO 19107 that wrap one are written, but the attribute is a geometry column).
+pub(super) fn holds_structure(catalog: &Catalog, at: Scope<'_>, topic: &Topic, attribute: &Attribute) -> bool {
+    !is_geometry(catalog, at, attribute)
+        && (target(topic, &at.model.name, attribute).is_some()
+            || outside_of(at.model, topic, attribute).is_some()
+            || foreign(catalog, at, attribute).is_some()
+            || catalog.structure_of(at, &attribute.ty).is_some())
+}
+
 /// The structure of the topic that an attribute has as its type, alone or in a `BAG` or a `LIST`.
 pub(super) fn target(topic: &Topic, model: &str, attribute: &Attribute) -> Option<usize> {
     let name = named(attribute)?;
@@ -103,13 +119,14 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize], foreign: &Foreign
             }
             let Some(fm) = catalog.models.iter().position(|x| x.name == found.model.name) else { continue };
             if fm != m {
-                if !mains.contains(&m) && !ancestor {
+                // A class of an imported topic written whole holds structures of the models it imports (the geometries of ISO 19107).
+                if !mains.contains(&m) && !ancestor && !(topic.is_some() && !mains.contains(&fm)) {
                     return Err(unsupported(if topic.is_some() {
-                        "a class of an imported model that uses a structure of another model"
+                        format!("a class of an imported model that uses a structure of another model ({}.{})", class.name, attribute.name)
                     } else if mains.contains(&fm) {
-                        "a structure of an imported model that uses a structure of a main model"
+                        "a structure of an imported model that uses a structure of a main model".to_owned()
                     } else {
-                        "a structure of another model that uses a structure of a third"
+                        "a structure of another model that uses a structure of a third".to_owned()
                     }));
                 }
                 if mains.contains(&fm) {
@@ -137,6 +154,8 @@ pub(super) struct ExternalKeys<'a> {
 pub(super) struct Classes<'a> {
     pub own: usize,
     pub subs: &'a [Sub],
+    /// The table of each association that has one, by its place among those of the topic.
+    pub associations: &'a [Option<String>],
 }
 
 /// For each structure table of the topic: the columns that refer to the tables of the classes that use it, in the order the
@@ -153,7 +172,7 @@ pub(super) fn keys(
     external: &mut ExternalKeys<'_>,
 ) -> Result<Vec<Vec<Key>>> {
     let topic = scope.topic.expect("a topic");
-    let Classes { own: own_classes, subs } = classes;
+    let Classes { own: own_classes, subs, associations } = classes;
     let n = topic.classes.len();
     let model_name = model.name.as_str();
     let mut keys: Vec<Vec<Key>> = (0..n).map(|_| Vec::new()).collect();
@@ -162,33 +181,29 @@ pub(super) fn keys(
     // and belong to another topic's scope, so skip them here.
     for (i, class) in topic.classes.iter().enumerate().take(own_classes) {
         // A transient attribute is no column, and `ili2gpkg` writes no reference for it either.
-        for attribute in class.attributes.iter().filter(|a| !a.transient) {
+        for attribute in class.attributes.iter().filter(|a| !a.transient && !is_geometry(catalog, scope, a)) {
             let local = target(topic, model_name, attribute);
             let other =
                 if local.is_none() && outside_of(model, topic, attribute).is_none() { foreign(catalog, scope, attribute) } else { None };
             let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)).or(other.as_ref().map(|f| f.1)) else {
-                if catalog.structure_of(scope, &attribute.ty).is_some() {
+                let Some(found) = catalog.structure_of(scope, &attribute.ty) else { continue };
+                // A structure of a topic of another model is written by that topic, with the column that refers to this class.
+                let Some(t) = found.topic else {
                     return Err(unsupported(format_args!(
                         "an attribute typed by a structure of another topic or model ({}.{})",
                         class.name, attribute.name
                     )));
+                };
+                for table in holders(plan, named, i) {
+                    let key = column(&class.name, attribute, i, &table, model_name, &topic.name, false)?;
+                    external.topics.entry((found.model.name.clone(), t.name.clone(), found.class.name.clone())).or_default().push(key);
                 }
                 continue;
             };
             let structures = if local.is_some() { plan.tables_holding(structure) } else { vec![structure] };
             for k in structures {
-                for j in plan.tables_holding(i) {
-                    // The table is cut to 22 letters and the whole to 54, by the attribute.
-                    let table = names::shorten(&named[j], MAX_TABLE)?;
-                    let role = format!("{table}_{}", names::shorten(&attribute.name.to_ascii_lowercase(), MAX_COLUMN - table.len() - 1)?);
-                    let key = Key {
-                        holder: i,
-                        ili: names::ili(model_name, &topic.name, &format!("{}.{}", class.name, attribute.name)),
-                        role,
-                        target: named[j].clone(),
-                        not_null: false,
-                        last: true,
-                    };
+                for table in holders(plan, named, i) {
+                    let key = column(&class.name, attribute, i, &table, model_name, &topic.name, false)?;
                     match &other {
                         _ if local.is_some() => keys[k].push(key),
                         Some(f) => external.foreign.entry(f.clone()).or_default().push(key),
@@ -198,12 +213,30 @@ pub(super) fn keys(
             }
         }
     }
+    // The structures that the attributes of an association with a table have as their types.
+    for (association, table) in topic.associations.iter().zip(associations) {
+        let Some(table) = table else { continue };
+        for attribute in association.attributes.iter().filter(|a| !a.transient && !is_geometry(catalog, scope, a)) {
+            let Some(structure) = target(topic, model_name, attribute) else {
+                if catalog.structure_of(scope, &attribute.ty).is_some() {
+                    return Err(unsupported(format_args!(
+                        "an attribute of an association typed by a structure of another topic or model ({}.{})",
+                        association.name, attribute.name
+                    )));
+                }
+                continue;
+            };
+            for k in plan.tables_holding(structure) {
+                keys[k].push(column(&association.name, attribute, 0, table, model_name, &topic.name, false)?);
+            }
+        }
+    }
     // An abstract class of another model has no table: each class that has its attributes gets a column in the table of the structure.
-    for (k, sub) in subs.iter().enumerate().filter(|(_, s)| s.ancestor) {
+    for (k, sub) in subs.iter().enumerate() {
         let i = own_classes + k;
         let (bm, bt) = sub.at;
         let at = Scope { model: &catalog.models[bm], topic: Some(&catalog.models[bm].topics[bt]) };
-        for attribute in sub.class.attributes.iter().filter(|a| !a.transient) {
+        for attribute in sub.class.attributes.iter().filter(|a| !a.transient && !is_geometry(catalog, at, a)) {
             let Some(found) = catalog.structure_of(at, &attribute.ty) else { continue };
             for j in plan.tables_holding(i) {
                 let table = names::shorten(&named[j], MAX_TABLE)?;
@@ -215,6 +248,10 @@ pub(super) fn keys(
                     target: named[j].clone(),
                     not_null: false,
                     last: true,
+                    // The table of the base is written before the one of a structure of the topic that extends it.
+                    first: !sub.ancestor
+                        && plan.kinds[i] == super::inheritance::Kind::Super
+                        && found.topic.is_some_and(|t| t.name != topic.name || found.model.name != model_name),
                 };
                 match found.topic {
                     Some(t) => {
@@ -229,6 +266,27 @@ pub(super) fn keys(
         }
     }
     Ok(keys)
+}
+
+/// The names of the tables that hold the objects of a class: its own (a class that extends one of another topic has none here).
+fn holders(plan: &Plan, named: &[String], class: usize) -> Vec<String> {
+    plan.tables_holding(class).into_iter().map(|j| named[j].clone()).collect()
+}
+
+/// The column of the table of a structure that refers to the table `table` of the class `class`, by the attribute.
+fn column(owner: &str, attribute: &Attribute, holder: usize, table: &str, model: &str, topic: &str, first: bool) -> Result<Key> {
+    // The table is cut to 22 letters and the whole to 54, by the attribute.
+    let table_cut = names::shorten(table, MAX_TABLE)?;
+    let attr = names::shorten(&attribute.name.to_ascii_lowercase(), MAX_COLUMN - table_cut.len() - 1)?;
+    Ok(Key {
+        holder,
+        ili: names::ili(model, topic, &format!("{owner}.{}", attribute.name)),
+        role: format!("{table_cut}_{attr}"),
+        target: table.to_owned(),
+        not_null: false,
+        last: true,
+        first,
+    })
 }
 
 /// `ili2c` refuses a structure that holds itself, through its attributes or those of the structures it extends.
