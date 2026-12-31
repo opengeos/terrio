@@ -19,6 +19,7 @@ __all__ = [
     "refresh_overviews",
     "update_raster",
     "validate_cog",
+    "validate_stac",
     "create_stac_pointcloud",
     "create_stac_raster",
     "validate_gpkg",
@@ -2950,6 +2951,11 @@ def validate_cog(
     profile: str = "rio-cogeo",
     full_check: bool | None = None,
 ) -> tuple[bool, list[str], list[str]]: ...
+def validate_stac(
+    src: str | os.PathLike[str] | dict[str, Any],
+    *,
+    check_links: bool = False,
+) -> dict[str, Any]: ...
 def update_raster(
     src: str | os.PathLike[str] | Raster,
     dst: str,

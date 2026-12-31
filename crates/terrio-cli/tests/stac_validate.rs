@@ -1,0 +1,188 @@
+//! `terrio stac validate`: what it accepts, and where it says a document is wrong.
+
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_terrio")).current_dir(dir).args(args).output().unwrap()
+}
+
+/// The report of one document, whose exit status has to agree with it.
+fn report(dir: &Path, document: &Value, options: &[&str]) -> Value {
+    std::fs::write(dir.join("x.json"), document.to_string()).unwrap();
+    let out = run(dir, &[&["stac", "validate", "x.json", "--json"], options].concat());
+    let mut reports: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!((reports.len(), out.status.success()), (1, reports[0]["valid"] == true), "{reports:?}");
+    reports.remove(0)
+}
+
+/// `path: message` of each of a report's errors.
+fn errors(report: &Value) -> Vec<String> {
+    let line = |e: &Value| format!("{}: {}", e["path"].as_str().unwrap(), e["message"].as_str().unwrap());
+    report["errors"].as_array().unwrap().iter().map(line).collect()
+}
+
+fn assert_error(report: &Value, expected: &str) {
+    assert!(errors(report).iter().any(|e| e.contains(expected)), "{expected}: {:?}", errors(report));
+}
+
+/// The item that `terrio stac raster` writes of a raster, with every extension.
+fn item(dir: &Path) -> Value {
+    let cfg = terrio::RasterConfig { cols: 8, rows: 4, data_type: terrio::DataType::U8, ..Default::default() };
+    let mut ds = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, vec![7.0; 32]).unwrap(), false);
+    ds.raster.crs.epsg = Some(32611);
+    ds.set_geo_transform([500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0]);
+    ds.band_metadata =
+        vec![terrio::BandMetadata { scale: Some(0.5), offset: Some(1.0), color_interp: Some("Red".into()), ..Default::default() }];
+    terrio::write_raster_dataset(&ds, dir.join("a.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let args = ["stac", "raster", "a.tif", "-d", "2024-06-01", "--with-proj", "--with-raster", "--with-eo"];
+    let out = run(dir, &args);
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+fn edited(item: &Value, edit: impl FnOnce(&mut Value)) -> Value {
+    let mut item = item.clone();
+    edit(&mut item);
+    item
+}
+
+#[test]
+fn items_that_terrio_writes_are_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let item = item(d);
+    let r = report(d, &item, &[]);
+    assert_eq!((&r["valid"], &r["type"], &r["count"], errors(&r)), (&json!(true), &json!("Item"), &json!(1), vec![]));
+    assert_eq!(r["schemas"].as_array().unwrap().len(), 4, "{r}");
+    let unplaced = edited(&item, |v| {
+        v["geometry"] = Value::Null;
+        v.as_object_mut().unwrap().remove("bbox");
+    });
+    assert_eq!(errors(&report(d, &unplaced, &[])), Vec::<String>::new());
+
+    use terrio::pointcloud::{Dimension, Values, from_dimensions, write_points};
+    let axis = |from: f64| Values::F64((0..10).map(|i| from + f64::from(i)).collect());
+    let dims = vec![Dimension::new("x", axis(500_000.0)), Dimension::new("y", axis(4_000_000.0)), Dimension::new("z", axis(100.0))];
+    let cloud = from_dimensions(dims, terrio::crs::SpatialRef::from_epsg(32617).unwrap());
+    write_points(&cloud, d.join("p.laz").to_str().unwrap(), &Default::default()).unwrap();
+    let interval = ["-d", "2024-02-01", "--start-datetime", "2024-01-01", "--end-datetime", "2024-03-01"];
+    let out = run(d, &[&["stac", "pointcloud", "p.laz", "--with-pointcloud", "--with-proj"], &interval[..]].concat());
+    let points: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = report(d, &points, &[]);
+    assert_eq!((errors(&r), r["schemas"].as_array().unwrap().len()), (vec![], 3));
+}
+
+#[test]
+fn errors_say_where_and_what() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let item = item(d);
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 12] = [
+        ("properties: \"datetime\" is required", |v| {
+            v["properties"].as_object_mut().unwrap().remove("datetime");
+        }),
+        ("properties.datetime: ", |v| v["properties"]["datetime"] = json!("June 2024")),
+        ("properties: \"start_datetime\" is required", |v| v["properties"]["datetime"] = Value::Null),
+        (": \"id\" is required", |v| {
+            v.as_object_mut().unwrap().remove("id");
+        }),
+        ("bbox: ", |v| v["bbox"] = json!([1, 2])),
+        ("geometry.coordinates[0]: ", |v| v["geometry"]["coordinates"] = json!([[[0, 0], [1, 1]]])),
+        ("links[0]: \"rel\" is required", |v| v["links"] = json!([{ "href": "a.json" }])),
+        ("links[0].href: \"a.json\" is not an absolute URL", |v| v["links"] = json!([{ "rel": "self", "href": "a.json" }])),
+        ("assets.data: \"href\" is required", |v| {
+            v["assets"]["data"].as_object_mut().unwrap().remove("href");
+        }),
+        // STAC 1.0's name, which projection 2.0 no longer has.
+        ("'proj:epsg'", |v| v["properties"]["proj:epsg"] = json!(32611)),
+        ("proj:shape", |v| v["properties"]["proj:shape"] = json!([1])),
+        ("stac_version: is required", |v| {
+            v.as_object_mut().unwrap().remove("stac_version");
+        }),
+    ];
+    for (expected, edit) in cases {
+        let r = report(d, &edited(&item, edit), &[]);
+        assert_eq!(r["valid"], false, "{expected}");
+        assert_error(&r, expected);
+        // A message names what is wrong, and does not quote the document.
+        assert!(errors(&r).iter().all(|e| e.len() < 400), "{:?}", errors(&r));
+    }
+    let r = report(d, &edited(&item, |v| v["stac_extensions"] = json!(["file:///etc/passwd"])), &[]);
+    assert_error(&r, "stac_extensions[0]: its schema could not be used: 'file:///etc/passwd' is not an HTTP(S) URL");
+}
+
+#[test]
+fn collections_catalogs_and_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let good = item(d);
+    let extent = json!({ "spatial": { "bbox": [[-88, 36, -87, 37]] }, "temporal": { "interval": [["2024-01-01T00:00:00Z", null]] } });
+    for version in ["1.0.0", "1.1.0"] {
+        let catalog = json!({ "type": "Catalog", "stac_version": version, "id": "c", "description": "d", "links": [] });
+        assert_eq!(errors(&report(d, &catalog, &[])), Vec::<String>::new());
+        let mut collection = catalog.clone();
+        for (key, value) in [("type", json!("Collection")), ("license", json!("CC0-1.0")), ("extent", extent.clone())] {
+            collection[key] = value;
+        }
+        assert_eq!(report(d, &collection, &[])["type"], "Collection");
+        assert_eq!(report(d, &json!({ "collections": [collection], "links": [] }), &[])["valid"], true);
+        collection.as_object_mut().unwrap().remove("extent");
+        assert_error(&report(d, &collection, &[]), "\"extent\" is required");
+    }
+    let bad = edited(&good, |v| {
+        v["id"] = json!("second");
+        v["properties"]["datetime"] = json!(5);
+    });
+    let r = report(d, &json!({ "type": "FeatureCollection", "features": [good, bad] }), &[]);
+    assert_eq!((&r["type"], &r["count"]), (&json!("ItemCollection"), &json!(2)));
+    assert_error(&r, "features[1].properties.datetime: ");
+    assert!(r["errors"].as_array().unwrap().iter().all(|e| e["id"] == "second"), "{r}");
+    let r = report(d, &json!({ "type": "FeatureCollection", "features": [] }), &[]);
+    assert_eq!((&r["valid"], &r["warnings"][0]["message"]), (&json!(true), &json!("the list is empty")));
+}
+
+#[test]
+fn links_are_checked_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let item = edited(&item(d), |v| {
+        v["assets"]["gone"] = json!({ "href": "./gone.tif" });
+        v["links"] = json!([
+            { "rel": "derived_from", "href": "x.json" },
+            { "rel": "search", "href": "nowhere", "method": "POST" },
+            { "rel": "about", "href": "mailto:someone" },
+        ]);
+    });
+    assert_eq!(report(d, &item, &[])["links_checked"], Value::Null);
+    let r = report(d, &item, &["--check-links"]);
+    assert_eq!((r["links_checked"].as_u64(), errors(&r).len(), r["warnings"].as_array().unwrap().len()), (Some(2), 1, 1), "{r}");
+    assert_error(&r, "assets.gone.href: ");
+    assert_error(&r, "does not exist");
+    assert_eq!(r["warnings"][0]["path"], "links[2].href");
+}
+
+#[test]
+fn several_inputs_and_wildcards() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let good = item(d);
+    std::fs::create_dir(d.join("items")).unwrap();
+    std::fs::write(d.join("items/a.json"), good.to_string()).unwrap();
+    std::fs::write(d.join("items/b.json"), edited(&good, |v| v["id"] = json!(1)).to_string()).unwrap();
+    std::fs::write(d.join("items/c.txt"), "{").unwrap();
+    let out = run(d, &["stac", "validate", "items/*.json", "missing.json", "items/c.txt"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    for expected in
+        ["a.json is valid STAC (Item)", "b.json is NOT valid STAC", " - id: ", "missing.json could not", "c.txt could not", "1 of 4 valid"]
+    {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let out = run(d, &["stac", "validate", "items/*.geojson"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("*.geojson"));
+    std::fs::write(d.join("plain.json"), "{\"type\": \"Topology\"}").unwrap();
+    let out = run(d, &["stac", "validate", "plain.json"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("is not an item, collection or catalog"));
+}

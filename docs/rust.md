@@ -317,6 +317,10 @@ an open `PointCloudReader`. The options' `projection`, `raster`, `eo`, `pointclo
 extensions, which are off by default. See [`terrio stac raster`](cli.md#stac-raster) and
 [`terrio stac pointcloud`](cli.md#stac-pointcloud).
 
+With the `stac-validate` feature (on by default), `terrio::stac_validate::validate_stac(path, &options)`
+checks a STAC document against its JSON Schemas, and `validate_stac_document` one in memory, as
+[`terrio stac validate`](cli.md#stac-validate) does. It is not in the npm package.
+
 ### Floating-point windows
 
 `LazyRaster::read_window_f32` and `read_window_f64` read a window as `f32` or `f64` values, band
@@ -842,6 +846,7 @@ features:
 | `grib` | on | GRIB1 and GRIB2 reading and GRIB2 writing (pure Rust, CCSDS packing with `rust-aec`; JPEG 2000 packing needs `jp2`). |
 | `flatgeobuf` | on | FlatGeobuf. |
 | `xlsx` | on | XLSX and XLSM workbooks as vector layers and the `terrio::xlsx` workbook model, in pure Rust. |
+| `stac-validate` | on | Validation of STAC documents against JSON Schemas (`terrio::stac_validate`). |
 | `osm` | on | OpenStreetMap PBF and XML. |
 | `pointcloud` | on | LAS, LAZ, COPC, EPT, PLY and E57 (the `pointcloud` module). |
 | `lerc` | on | LERC-compressed GeoTIFFs, read and written. |

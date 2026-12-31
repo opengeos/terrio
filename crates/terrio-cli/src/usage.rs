@@ -48,6 +48,7 @@ const NEVER_WRITES_OUTPUT: &[&[&str]] = &[
     &["vsi", "sozip", "validate"],
     &["lineref", "get-coord"],
     &["lineref", "get-pos"],
+    &["stac", "validate"],
 ];
 
 /// Leaf commands (relative to root `terrio`) that optionally write output files or datasets.
@@ -187,7 +188,7 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "schema_version": "0.1.67",
+        "schema_version": "0.1.68",
         "unstable": true,
         "program": "terrio",
         "version": env!("CARGO_PKG_VERSION"),
@@ -710,6 +711,7 @@ mod tests {
             (&["vsi", "sozip"][..], "optional"),
             (&["lineref"][..], "optional"),
             (&["stac", "raster"][..], "optional"),
+            (&["stac", "validate"][..], "never"),
             (&["stac"][..], "optional"),
             (&["filter"][..], "always"),
             (&["vpc"][..], "always"),

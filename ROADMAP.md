@@ -513,6 +513,9 @@ Command-group progress:
       and `terrio stac pointcloud` (Python's `create_stac_raster` and `create_stac_pointcloud`,
       JavaScript's `stacItem`) write STAC 1.1 items with statistics, or from the header alone, local or
       remote, and on request the projection, raster, EO, pointcloud and classification extensions.
+    - [x] Validation of STAC documents. Done: `terrio stac validate` (Python's `validate_stac`)
+      checks items, collections, catalogs and lists of them against the schemas of their STAC
+      version and extensions, and that their links exist.
     - [x] STACTA (tiled assets). Done: STAC items of the tiled-assets extension read as one raster
       as GDAL's STACTA driver reads them (`item.json`, `STACTA:"item.json":asset:tms`, local or
       remote): the most detailed tile matrix over its limits, the others as overviews (cut to its

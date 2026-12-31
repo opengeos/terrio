@@ -1,0 +1,561 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! Validation of STAC Items, Collections, Catalogs and lists of them against the JSON Schemas of
+//! their STAC version and of each extension they declare ([`validate_stac`]), and with
+//! [`StacValidationOptions::check_links`] of the files they link.
+//!
+//! The schemas of STAC 1.0.0 and 1.1.0, and of the extensions that [`crate::stac_item`] writes, are
+//! part of terrio; others are downloaded from the URLs that a document declares.
+
+use crate::vsi::listing::redact_url;
+use crate::{Error, Result};
+use jsonschema::error::ValidationErrorKind;
+use jsonschema::{ValidationError, Validator};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// The schemas that are part of terrio, by URL without `https://`.
+macro_rules! schemas {
+    ($($name:literal,)*) => { &[$(($name, include_str!(concat!("../data/stac/", $name)))),*] };
+}
+static SCHEMAS: &[(&str, &str)] = schemas![
+    "geojson.org/schema/Feature.json",
+    "geojson.org/schema/Geometry.json",
+    "proj.org/schemas/v0.7/projjson.schema.json",
+    "schemas.stacspec.org/v1.0.0/catalog-spec/json-schema/catalog.json",
+    "schemas.stacspec.org/v1.0.0/collection-spec/json-schema/collection.json",
+    "schemas.stacspec.org/v1.0.0/item-spec/json-schema/basics.json",
+    "schemas.stacspec.org/v1.0.0/item-spec/json-schema/datetime.json",
+    "schemas.stacspec.org/v1.0.0/item-spec/json-schema/instrument.json",
+    "schemas.stacspec.org/v1.0.0/item-spec/json-schema/item.json",
+    "schemas.stacspec.org/v1.0.0/item-spec/json-schema/licensing.json",
+    "schemas.stacspec.org/v1.0.0/item-spec/json-schema/provider.json",
+    "schemas.stacspec.org/v1.1.0/catalog-spec/json-schema/catalog.json",
+    "schemas.stacspec.org/v1.1.0/collection-spec/json-schema/collection.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/bands.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/basics.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/common.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/data-values.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/datetime.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/instrument.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/item.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/licensing.json",
+    "schemas.stacspec.org/v1.1.0/item-spec/json-schema/provider.json",
+    "stac-extensions.github.io/classification/v2.0.0/schema.json",
+    "stac-extensions.github.io/eo/v2.0.0/schema.json",
+    "stac-extensions.github.io/pointcloud/v2.0.0/schema.json",
+    "stac-extensions.github.io/projection/v2.0.0/schema.json",
+    "stac-extensions.github.io/raster/v2.0.0/schema.json",
+];
+
+/// The longest text of a document that a message quotes.
+const MAX_QUOTED: usize = 200;
+
+/// The parameters of a STAC API search that say only what was searched for. `token`, which marks a
+/// page in some APIs, is also a name for credentials.
+const SEARCH_PARAMETERS: &[&str] = &["bbox", "collections", "datetime", "ids", "limit"];
+
+/// The links checked at the same time.
+const LINK_THREADS: usize = 8;
+
+/// Options for [`validate_stac`].
+#[derive(Debug, Clone, Default)]
+pub struct StacValidationOptions {
+    /// Also checks that the assets and links exist, by reading one byte of each remote file. A
+    /// document's links are followed under the rules for opening its assets: those that would use
+    /// configured credentials are left unchecked, with a warning, unless
+    /// `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
+    pub check_links: bool,
+}
+
+/// Something wrong with a document, or not checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StacIssue {
+    /// The id of the item, collection or catalog, when it has one.
+    pub id: Option<String>,
+    /// Where in the document, such as `features[3].properties.datetime`; empty for all of it.
+    pub path: String,
+    /// What is wrong there.
+    pub message: String,
+    /// The URL of the schema that is not met. `None` for a link.
+    pub schema: Option<String>,
+}
+
+/// The result of [`validate_stac`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StacValidation {
+    /// Whether there are no errors.
+    pub valid: bool,
+    /// `Item`, `Collection`, `Catalog`, `ItemCollection` (a list of items, such as search results)
+    /// or `Collections` (the list of a STAC API's collections).
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The items, collections or catalogs validated: 1 unless the document is a list.
+    pub count: usize,
+    /// What does not meet a schema, or does not exist.
+    pub errors: Vec<StacIssue>,
+    /// What could not be checked.
+    pub warnings: Vec<StacIssue>,
+    /// The URLs of the schemas validated against.
+    pub schemas: Vec<String>,
+    /// The number of links and assets found to exist, when they are checked.
+    pub links_checked: Option<usize>,
+}
+
+/// Validates the STAC document at `location`, local or remote: JSON, or items as newline-delimited
+/// JSON. Of a list in pages, such as search results, this page is validated.
+///
+/// ```no_run
+/// let report = terrio::stac_validate::validate_stac("item.json", &Default::default())?;
+/// for e in &report.errors {
+///     println!("{}: {}", e.path, e.message);
+/// }
+/// # Ok::<(), terrio::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// When the document cannot be read or is not STAC. An invalid one is not an error: see
+/// [`StacValidation::valid`].
+pub fn validate_stac(location: &str, options: &StacValidationOptions) -> Result<StacValidation> {
+    let (bytes, location) = crate::stac::fetch_document(location)?;
+    let document = parse(bytes).map_err(|e| Error::InvalidData(format!("STAC: {}: {e}", shown_location(&location))))?;
+    validate_stac_document(&document, &location, options)
+}
+
+/// A document's JSON, or an ItemCollection of the items of newline-delimited JSON.
+fn parse(bytes: Vec<u8>) -> std::result::Result<Value, String> {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let mut values = serde_json::Deserializer::from_slice(text).into_iter::<Value>();
+    let first = values.next().unwrap_or_else(|| serde_json::from_slice(text)).map_err(|e| e.to_string())?;
+    let mut items = vec![first];
+    for value in values {
+        items.push(value.map_err(|e| e.to_string())?);
+    }
+    Ok(if items.len() == 1 { items.remove(0) } else { serde_json::json!({ "type": "FeatureCollection", "features": items }) })
+}
+
+/// Validates a STAC document in memory. `location` is where it is or will be, from which its
+/// relative links are resolved.
+pub fn validate_stac_document(document: &Value, location: &str, options: &StacValidationOptions) -> Result<StacValidation> {
+    let list = |key: &str| document[key].as_array().map(|a| (0..a.len()).map(|i| (format!("{key}[{i}]"), &a[i])).collect::<Vec<_>>());
+    let (kind, parts) = match document["type"].as_str() {
+        Some("Feature") => ("Item", None),
+        Some("Collection") => ("Collection", None),
+        Some("Catalog") => ("Catalog", None),
+        Some("FeatureCollection") => ("ItemCollection", list("features")),
+        None => ("Collections", list("collections")),
+        _ => ("", None),
+    };
+    let parts = match parts {
+        Some(parts) => parts,
+        None if matches!(kind, "Item" | "Collection" | "Catalog") => vec![(String::new(), document)],
+        None => {
+            return Err(Error::InvalidData(format!(
+                "STAC: '{}' is not an item, collection or catalog, or a list of them",
+                shown_location(location)
+            )));
+        }
+    };
+    let mut run = Run { schemas: Schemas::new(location), errors: Vec::new(), warnings: Vec::new() };
+    for (at, part) in &parts {
+        run.document(part, at);
+    }
+    if parts.is_empty() {
+        run.warnings.push(StacIssue { id: None, path: String::new(), message: "the list is empty".into(), schema: None });
+    }
+    let links_checked = options.check_links.then(|| run.links(&parts, location));
+    Ok(StacValidation {
+        valid: run.errors.is_empty(),
+        kind,
+        count: parts.len(),
+        errors: run.errors,
+        warnings: run.warnings,
+        schemas: run.schemas.used,
+        links_checked,
+    })
+}
+
+/// `location` as messages show it. Of a URL's query, only the parameters of a STAC API search known
+/// to hold no credentials are shown, and the values of any others are redacted.
+pub fn shown_location(location: &str) -> String {
+    let http = |scheme: &str| location.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme));
+    let Some((address, query)) = location.split_once('?').filter(|(a, _)| !a.contains('#') && (http("https://") || http("http://"))) else {
+        return crate::vsi::redact_diagnostic_location(location).to_string();
+    };
+    let (query, fragment) = query.split_once('#').map_or((query, ""), |(q, _)| (q, "#<redacted>"));
+    // What could end the value and begin another parameter, in this or a nested URL.
+    let plain = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        !value.contains(|c: char| "=;?".contains(c) || c.is_control())
+            && !["://", "%25", "%26", "%3b", "%3d", "%3f", "%23"].iter().any(|s| lower.contains(s))
+    };
+    let shown = query.split('&').map(|parameter| match parameter.split_once('=') {
+        Some((name, value)) if SEARCH_PARAMETERS.contains(&name) && plain(value) => parameter.to_string(),
+        // A key can stand alone, with or without the padding of base64.
+        Some((name, value)) if !value.trim_matches('=').is_empty() && plain(name) => format!("{name}=<redacted>"),
+        _ => "<redacted>".to_string(),
+    });
+    format!("{}?{}{fragment}", redact_url(address), shown.collect::<Vec<_>>().join("&"))
+}
+
+struct Run {
+    schemas: Schemas,
+    errors: Vec<StacIssue>,
+    warnings: Vec<StacIssue>,
+}
+
+impl Run {
+    /// Validates an item, collection or catalog, `at` this path of the document.
+    fn document(&mut self, part: &Value, at: &str) {
+        let id = part["id"].as_str().map(str::to_string);
+        let mut fail = |path: &str, message: String, schema: Option<&str>| {
+            self.errors.push(StacIssue { id: id.clone(), path: join(at, path), message, schema: schema.map(str::to_string) });
+        };
+        let kind = match part["type"].as_str() {
+            Some("Feature") => "item",
+            Some("Collection") => "collection",
+            Some("Catalog") => "catalog",
+            _ => return fail("type", "is not \"Feature\", \"Collection\" or \"Catalog\"".into(), None),
+        };
+        let version = match &part["stac_version"] {
+            Value::String(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) => v,
+            Value::Null => return fail("stac_version", "is required".into(), None),
+            _ => return fail("stac_version", "is not a version, such as \"1.1.0\"".into(), None),
+        };
+        let mut urls = vec![(String::new(), format!("https://schemas.stacspec.org/v{version}/{kind}-spec/json-schema/{kind}.json"))];
+        for (i, url) in part["stac_extensions"].as_array().into_iter().flatten().enumerate() {
+            // The core schema reports one that is not text.
+            if let Some(url) = url.as_str() {
+                urls.push((format!("stac_extensions[{i}]"), url.to_string()));
+            }
+        }
+        for (declared, url) in urls {
+            match &*self.schemas.validator(&url) {
+                Ok(validator) => {
+                    let mut found = Vec::new();
+                    for e in validator.iter_errors(part) {
+                        explain(&e, part, &mut found);
+                    }
+                    for (path, message) in found {
+                        fail(&path, message, Some(&url));
+                    }
+                }
+                Err(e) => {
+                    let declared = if declared.is_empty() { "stac_version" } else { &declared };
+                    fail(declared, format!("its schema could not be used: {e}"), Some(&url));
+                }
+            }
+        }
+    }
+
+    /// Checks that the assets and links of `parts` exist, and returns how many do.
+    fn links(&mut self, parts: &[(String, &Value)], location: &str) -> usize {
+        let mut wanted: Vec<(String, StacIssue)> = Vec::new();
+        for (at, part) in parts {
+            let issue = |path: String, message: &str| StacIssue {
+                id: part["id"].as_str().map(str::to_string),
+                path: join(at, &path),
+                message: message.into(),
+                schema: None,
+            };
+            for (key, asset) in part["assets"].as_object().into_iter().flatten() {
+                let Some(href) = asset["href"].as_str() else { continue };
+                let path = join("assets", &join(key, "href"));
+                let href = crate::stac::resolve_href(location, href);
+                match crate::stac::signed_asset(href, part, location) {
+                    Ok(href) => wanted.push((href, issue(path, ""))),
+                    Err(e) => self.warnings.push(issue(path, &format!("was not checked: {e}"))),
+                }
+            }
+            for (i, link) in part["links"].as_array().into_iter().flatten().enumerate() {
+                let Some(href) = link["href"].as_str() else { continue };
+                // A request with a body, or a URL to fill in.
+                if link["method"].as_str().is_some_and(|m| !m.eq_ignore_ascii_case("GET")) || link["templated"] == true {
+                    continue;
+                }
+                wanted.push((crate::stac::resolve_href(location, href), issue(format!("links[{i}].href"), "")));
+            }
+        }
+        // Each file once, whatever links it: the items of a search share their collection.
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        let mut hrefs: Vec<&str> = Vec::new();
+        for (href, _) in &wanted {
+            index.entry(href).or_insert_with(|| {
+                hrefs.push(href);
+                hrefs.len() - 1
+            });
+        }
+        let found = in_parallel(&hrefs, |href| look(location, href));
+        let mut exist = 0;
+        for (href, mut issue) in wanted.iter().map(|(href, issue)| (href, issue.clone())) {
+            let shown = shown_location(href);
+            match &found[index[href.as_str()]] {
+                Look::Exists => exist += 1,
+                Look::Missing => {
+                    issue.message = format!("'{shown}' does not exist");
+                    self.errors.push(issue);
+                }
+                Look::Failed(why) => {
+                    issue.message = format!("could not be opened: {why}");
+                    self.errors.push(issue);
+                }
+                Look::Unchecked(why) => {
+                    issue.message = format!("'{shown}' was not checked: {why}");
+                    self.warnings.push(issue);
+                }
+            }
+        }
+        exist
+    }
+}
+
+/// What was found at a link.
+enum Look {
+    Exists,
+    Missing,
+    Failed(String),
+    Unchecked(String),
+}
+
+fn look(document: &str, href: &str) -> Look {
+    use crate::vfs::Location;
+    let at = Location::parse(href);
+    if at.is_local() && (href.starts_with("data:") || href.starts_with("mailto:") || href.contains("://") && !href.starts_with("file://")) {
+        return Look::Unchecked("terrio does not open such links".into());
+    }
+    if let Err(e) = crate::stac::check_asset_access(document, href) {
+        return Look::Unchecked(e.to_string());
+    }
+    let exists = crate::stac::with_asset_read(document, href, || match &at {
+        Location::Local(path) => Ok(path.exists()),
+        #[cfg(remote)]
+        Location::Url(_) | Location::S3 { .. } => {
+            let remote = at.remote().ok_or_else(|| Error::InvalidArgument("is not a remote file".into()))?;
+            Ok(crate::http::store::stat_or_refused(&remote, Some(" (it is missing or needs credentials)"))?.is_some())
+        }
+        _ => Ok(crate::vsi::stat(href)?.is_some()),
+    });
+    match exists {
+        Ok(true) => Look::Exists,
+        Ok(false) => Look::Missing,
+        Err(e) => Look::Failed(redact_url(&e.to_string()).into_owned()),
+    }
+}
+
+/// `f` of each of `inputs`, which are distinct, in their order.
+fn in_parallel<T: Send>(inputs: &[&str], f: impl Fn(&str) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some(input) = inputs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            out.push((*input, f(input)));
+        }
+        out
+    };
+    let mut done: HashMap<&str, T> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..inputs.len().min(LINK_THREADS)).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    inputs.iter().filter_map(|input| done.remove(input)).collect()
+}
+
+/// The schemas read for one validation, by URL.
+struct Schemas {
+    source: Source,
+    validators: HashMap<String, Arc<std::result::Result<Validator, String>>>,
+    /// The URLs asked for, in order.
+    used: Vec<String>,
+}
+
+impl Schemas {
+    fn new(document: &str) -> Self {
+        Self { source: Source { document: document.into(), read: Default::default() }, validators: HashMap::new(), used: Vec::new() }
+    }
+
+    fn validator(&mut self, url: &str) -> Arc<std::result::Result<Validator, String>> {
+        if let Some(known) = self.validators.get(url) {
+            return known.clone();
+        }
+        let base = url.trim_end_matches('#');
+        let built = self.source.get(base).and_then(|schema| {
+            jsonschema::options()
+                .with_base_uri(base)
+                .with_retriever(self.source.clone())
+                .should_validate_formats(true)
+                .build(&schema)
+                .map_err(|e| redact_url(&quoted(&e.to_string())).into_owned())
+        });
+        if built.is_ok() {
+            self.used.push(url.to_string());
+        }
+        let built = Arc::new(built);
+        self.validators.insert(url.to_string(), built.clone());
+        built
+    }
+}
+
+/// Where schemas are read from: terrio's own, else their URLs, as links of `document`.
+#[derive(Clone)]
+struct Source {
+    document: String,
+    read: Arc<Mutex<HashMap<String, std::result::Result<Value, String>>>>,
+}
+
+impl Source {
+    fn get(&self, url: &str) -> std::result::Result<Value, String> {
+        if let Some(text) = builtin(url) {
+            return serde_json::from_str(text).map_err(|e| e.to_string());
+        }
+        if let Some(known) = self.read.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
+            return known.clone();
+        }
+        let read = self.fetch(url);
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(url.to_string(), read.clone());
+        read
+    }
+
+    fn fetch(&self, url: &str) -> std::result::Result<Value, String> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(format!("'{}' is not an HTTP(S) URL", quoted(url)));
+        }
+        let (bytes, _) = crate::stac::with_asset_read(&self.document, url, || crate::stac::fetch_link(url))
+            .map_err(|e| redact_url(&e.to_string()).into_owned())?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("it is not JSON: {e}"))
+    }
+}
+
+impl jsonschema::Retrieve for Source {
+    fn retrieve(&self, uri: &jsonschema::Uri<String>) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.get(uri.as_str().trim_end_matches('#'))?)
+    }
+}
+
+fn builtin(url: &str) -> Option<&'static str> {
+    let name = url.strip_prefix("https://")?;
+    SCHEMAS.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
+}
+
+/// `path` below `at`.
+fn join(at: &str, path: &str) -> String {
+    if at.is_empty() || path.is_empty() || path.starts_with('[') { format!("{at}{path}") } else { format!("{at}.{path}") }
+}
+
+/// A JSON Pointer into `document`, as `assets.data.bands[0]`.
+fn dotted(document: &Value, pointer: &str) -> String {
+    let mut out = String::new();
+    let mut here = document;
+    for part in pointer.split('/').skip(1) {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        if let (Value::Array(items), Ok(i)) = (here, key.parse::<usize>()) {
+            out.push_str(&format!("[{i}]"));
+            here = items.get(i).unwrap_or(&Value::Null);
+        } else {
+            out = join(&out, &key);
+            here = &here[key.as_str()];
+        }
+    }
+    out
+}
+
+/// Text cut to [`MAX_QUOTED`] characters.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(MAX_QUOTED) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// Adds the path and message of an error. Of alternatives that all fail, the errors are those of the
+/// alternative that the document comes closest to.
+fn explain(e: &ValidationError<'_>, document: &Value, out: &mut Vec<(String, String)>) {
+    let mut add = |message: String| {
+        let entry = (dotted(document, e.instance_path().as_str()), message);
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    };
+    match e.kind() {
+        ValidationErrorKind::AnyOf { context } | ValidationErrorKind::OneOfNotValid { context } => {
+            let here = e.instance_path().as_str();
+            // Alternatives that each only ask for a property: any of them would do.
+            let asked: Option<Vec<&str>> = context
+                .iter()
+                .map(|branch| match branch.as_slice() {
+                    [only] if only.instance_path().as_str() == here => match only.kind() {
+                        ValidationErrorKind::Required { property } => property.as_str(),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            if let Some(names) = asked.filter(|names| !names.is_empty()) {
+                return add(format!("needs one of the properties {}", names.join(", ")));
+            }
+            match context.iter().filter(|branch| !branch.is_empty()).min_by_key(|branch| distance(branch, here)) {
+                Some(branch) => branch.iter().for_each(|e| explain(e, document, out)),
+                None => add("matches none of the alternatives allowed here".into()),
+            }
+        }
+        ValidationErrorKind::OneOfMultipleValid { .. } => add("matches several alternatives, of which only one is allowed".into()),
+        ValidationErrorKind::Not { .. } | ValidationErrorKind::FalseSchema => add("is not allowed here".into()),
+        ValidationErrorKind::Required { property } => add(format!("{property} is required")),
+        ValidationErrorKind::Format { format } if format == "iri" || format == "uri" => {
+            add(format!("{} is not an absolute URL", quoted(&e.instance().to_string())))
+        }
+        // The message quotes the value, which for an object or array is long.
+        _ if e.instance().is_object() || e.instance().is_array() => add(quoted(&e.masked().to_string())),
+        _ => add(quoted(&e.to_string())),
+    }
+}
+
+/// How far the document at `here` is from an alternative: first whether it is of another kind (its
+/// type, or a constant such as a geometry's `type`, differs, or it has what the alternative excludes,
+/// such as a null `datetime`), then the number of errors.
+fn distance(branch: &[ValidationError<'static>], here: &str) -> (bool, usize) {
+    let other = branch.iter().any(|e| {
+        let below = e.instance_path().as_str().strip_prefix(here).unwrap_or_default();
+        let kind = matches!(e.kind(), ValidationErrorKind::Constant { .. } | ValidationErrorKind::Enum { .. });
+        matches!(e.kind(), ValidationErrorKind::Not { .. })
+            || kind && below == "/type"
+            || below.is_empty() && (kind || matches!(e.kind(), ValidationErrorKind::Type { .. }))
+    });
+    (other, branch.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_location;
+
+    #[test]
+    fn only_search_parameters_are_shown() {
+        for (location, shown) in [
+            (
+                "https://a.com/search?collections=dem,laz&limit=20&bbox=-85,37,-84,38&datetime=2026-01-01%2F..",
+                "https://a.com/search?collections=dem,laz&limit=20&bbox=-85,37,-84,38&datetime=2026-01-01%2F..",
+            ),
+            ("https://a.com/search?limit=2&api_key=SECRET&ids=x", "https://a.com/search?limit=2&api_key=<redacted>&ids=x"),
+            ("https://u:SECRET@a.com/search?token=SECRET", "https://a.com/search?token=<redacted>"),
+            ("https://a.com/x.tif?SECRET", "https://a.com/x.tif?<redacted>"),
+            ("https://a.com/x.tif?SECRET==&limit=1", "https://a.com/x.tif?<redacted>&limit=1"),
+            ("https://a.com/?limit=1;sig=SECRET", "https://a.com/?limit=<redacted>"),
+            ("https://a.com/?ids=1%26sig%3DSECRET", "https://a.com/?ids=<redacted>"),
+            ("https://a.com/?ids=1%2526sig%253DSECRET", "https://a.com/?ids=<redacted>"),
+            ("https://a.com/?ids=https://u:SECRET@b.com", "https://a.com/?ids=<redacted>"),
+            ("https://a.com/?limit=1#SECRET", "https://a.com/?limit=1#<redacted>"),
+            ("https://a.com/#SECRET?limit=1", "https://a.com/#<redacted>"),
+            ("https://a.com/items/x", "https://a.com/items/x"),
+            ("items/x.json", "items/x.json"),
+        ] {
+            assert_eq!(shown_location(location), shown);
+        }
+        for secret in
+            ["https://a.com/?LIMIT=SECRET", "HTTPS://a.com/?sig=SECRET", "https://a.com/?limit%3DSECRET", "https://a.com/?a=b=SECRET"]
+        {
+            assert!(!shown_location(secret).contains("SECRET"), "{secret}: {}", shown_location(secret));
+        }
+    }
+}

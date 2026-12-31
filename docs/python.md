@@ -1292,6 +1292,15 @@ dimensions and statistics (`with_classification` counts the points of each class
 overview, enough for imagery, and `stats="none"` reads only the header. See the options and defaults of
 [`terrio stac raster`](cli.md#stac-raster) and [`terrio stac pointcloud`](cli.md#stac-pointcloud).
 
+```python
+report = terrio.validate_stac(item)  # or a path or URL
+print(report["valid"], [(e["path"], e["message"]) for e in report["errors"]])
+terrio.validate_stac("https://example.com/stac/collections/dem/items/a", check_links=True)
+```
+
+`validate_stac` checks an item, collection, catalog or list of them (NDJSON included) against the schemas
+of STAC and its extensions, as [`terrio stac validate`](cli.md#stac-validate) does. An invalid document does not raise.
+
 ## COG validation
 
 ```python

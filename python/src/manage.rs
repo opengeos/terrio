@@ -16,6 +16,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_cog, m)?)?;
     m.add_function(wrap_pyfunction!(create_stac_pointcloud, m)?)?;
     m.add_function(wrap_pyfunction!(create_stac_raster, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_stac, m)?)?;
     Ok(())
 }
 
@@ -322,6 +323,39 @@ fn create_stac_raster<'py>(
         }
     };
     py.import("json")?.call_method1("loads", (item.to_string(),))
+}
+
+/// Validates a STAC item, collection or catalog, or a list of them such as API search results,
+/// against the JSON Schemas of its STAC version and of each extension it declares.
+///
+/// Args:
+///     src: The path or URL of a STAC document (JSON, or items as newline-delimited JSON), or the document as a dict, such as the item that
+///         `create_stac_raster` returns.
+///     check_links: Also check that the assets and links exist, reading one byte of each remote
+///         file. The relative ones of a dict are looked for in the current directory.
+///
+/// Returns:
+///     dict: `valid`, `type`, `count` (the documents of a list), `errors` and `warnings` (each a
+///         dict of `id`, `path`, `message` and `schema`), `schemas` and `links_checked`.
+///
+/// Raises:
+///     TerrioError: If the document cannot be read or is not STAC. An invalid one does not raise.
+#[pyfunction]
+#[pyo3(signature = (src, *, check_links=false))]
+fn validate_stac<'py>(py: Python<'py>, src: &Bound<'py, PyAny>, check_links: bool) -> PyResult<Bound<'py, PyAny>> {
+    use terrio::stac_validate as sv;
+    let options = sv::StacValidationOptions { check_links };
+    let report = if src.is_instance_of::<pyo3::types::PyDict>() {
+        let text: String = py.import("json")?.call_method1("dumps", (src,))?.extract()?;
+        let document = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        with_warnings(py, || sv::validate_stac_document(&document, "", &options))?
+    } else {
+        let path: std::path::PathBuf = src.extract()?;
+        let path = path.to_str().ok_or_else(|| invalid("src is not valid Unicode"))?;
+        with_warnings(py, || sv::validate_stac(path, &options))?
+    };
+    let text = serde_json::to_string(&report).map_err(|e| invalid(e.to_string()))?;
+    py.import("json")?.call_method1("loads", (text,))
 }
 
 fn source(py: Python<'_>, src: &Bound<'_, PyAny>) -> PyResult<terrio::LazyRaster> {

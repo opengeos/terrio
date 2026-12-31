@@ -187,6 +187,7 @@
 //! - `tiles`: MBTiles, PMTiles and MVT ([`tiles`]); `avif`: their AVIF tiles;
 //! - `zarr`, `jp2` (JPEG 2000), `grib` (GRIB1 and GRIB2), `flatgeobuf`, `osm` (OpenStreetMap);
 //! - `xlsx`: XLSX and XLSM workbooks, in pure Rust;
+//! - `stac-validate`: validation of STAC documents;
 //! - `cad`: DWG and DXF drawings, in pure Rust;
 //! - `hecras`: HEC-RAS geometry and plan HDF5 files as vector layers (needs `netcdf-hdf5`);
 //! - `hyperspectral`: hyperspectral sensor I/O (EMIT, PACE, NEON, PRISMA, Tanager, AVIRIS, EnMAP,
@@ -351,6 +352,9 @@ pub mod check;
 pub mod raster;
 pub mod stac;
 pub mod stac_item;
+#[cfg(feature = "stac-validate")]
+#[cfg_attr(docsrs, doc(cfg(feature = "stac-validate")))]
+pub mod stac_validate;
 mod stacta;
 pub mod stream;
 mod tiff_mask;

@@ -274,6 +274,13 @@ The GeoPackage that `interlis-import --ili2db` writes is made to match the outpu
 [ili2db](https://github.com/claeis/ili2db)'s `ili2gpkg` 5.3.1: its tables, their declarations
 and its settings. It is written from that output, without translating ili2db's code.
 
+## STAC
+
+`terrio stac validate` checks documents against the JSON Schemas of the
+[STAC specification](https://github.com/radiantearth/stac-spec) and its
+[extensions](https://github.com/stac-extensions), [GeoJSON](https://github.com/geojson/schema) and PROJ,
+with the [jsonschema](https://github.com/Stranger6667/jsonschema) crate by Dmitry Dygalo.
+
 ## Notices and licenses
 
 [`NOTICE`](https://github.com/opengeos/terrio/blob/main/NOTICE) holds the copyright and license

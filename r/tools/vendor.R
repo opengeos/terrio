@@ -539,7 +539,23 @@ strip_unused_manifest <- function(lines) {
     if (drop_sec) keep_line[li] <- FALSE
     ml_delim <- update_toml_ml_delim(ln, ml_delim)
   }
-  lines[keep_line]
+  drop_dev_dependency_features(lines[keep_line], lines[!keep_line])
+}
+
+# A feature may enable one of a dev-dependency (`"hex-simd/unstable"`), which Cargo refuses once the
+# dev-dependency is gone.
+drop_dev_dependency_features <- function(kept, dropped) {
+  dep_names <- function(lines, table) {
+    pat <- paste0("^\\s*\\[(target\\..*\\.)?", table, "\\.\"?([A-Za-z0-9_-]+)\"?\\]\\s*(#.*)?$")
+    sub(pat, "\\2", grep(pat, lines, value = TRUE))
+  }
+  gone <- setdiff(dep_names(dropped, "dev-dependencies"), c(dep_names(kept, "dependencies"), dep_names(kept, "build-dependencies")))
+  if (length(gone) == 0L) return(kept)
+  headers <- grepl("^\\s*\\[.*\\]\\s*(#.*)?$", kept)
+  in_features <- c("", sub("\\s*(#.*)?$", "", trimws(kept[headers])))[cumsum(headers) + 1L] == "[features]"
+  pat <- paste0("\"(", paste(gone, collapse = "|"), ")\\??/[^\"]*\"\\s*,?\\s*")
+  kept[in_features] <- gsub(pat, "", kept[in_features])
+  kept
 }
 
 has_toml_section <- function(lines, section_header) {

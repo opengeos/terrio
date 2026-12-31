@@ -83,6 +83,28 @@ def test_a_datetime_can_stand_for_an_interval(raster, tmp_path):
         terrio.create_stac_raster(tmp_path / "a.tif", start_datetime="2024-01-01")
 
 
+def test_items_are_validated(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    out = tmp_path / "a.json"
+    item = terrio.create_stac_raster(
+        tmp_path / "a.tif", out, datetime="2024-06-01", with_proj=True, with_raster=True
+    )
+    for src in (item, out, str(out)):
+        report = terrio.validate_stac(src)
+        assert report["valid"], report["errors"]
+        assert report["type"] == "Item"
+        assert report["links_checked"] is None
+    assert terrio.validate_stac(out, check_links=True)["links_checked"] == 1
+    del item["properties"]["datetime"]
+    report = terrio.validate_stac(item)
+    assert not report["valid"]
+    assert ("properties", '"datetime" is required') in [
+        (e["path"], e["message"]) for e in report["errors"]
+    ]
+    with pytest.raises(terrio.TerrioError, match="is not an item, collection or catalog"):
+        terrio.validate_stac({"type": "Topology"})
+
+
 def test_item_of_a_point_cloud(tmp_path):
     path = tmp_path / "a.las"
     axis = np.arange(10, dtype="float64")
@@ -106,5 +128,6 @@ def test_item_of_a_point_cloud(tmp_path):
     )
     classes = classified["properties"]["classification:classes"]
     assert sum(c["count"] for c in classes) == item["properties"]["pc:count"]
+    assert terrio.validate_stac(classified)["valid"]
     plain = terrio.create_stac_pointcloud(path, datetime="2024-06-01")
     assert list(plain["properties"]) == ["datetime"]

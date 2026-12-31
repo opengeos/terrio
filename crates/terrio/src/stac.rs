@@ -71,6 +71,12 @@ pub(crate) fn fetch_document(loc: &str) -> Result<(Vec<u8>, String)> {
     fetch_as(loc, false)
 }
 
+/// [`fetch_document`] of a link that a document chose.
+#[cfg(feature = "stac-validate")]
+pub(crate) fn fetch_link(loc: &str) -> Result<(Vec<u8>, String)> {
+    fetch_as(loc, true)
+}
+
 fn fetch_as(loc: &str, link: bool) -> Result<(Vec<u8>, String)> {
     use crate::vfs::Location;
     #[cfg(not(remote))]
@@ -1125,6 +1131,12 @@ fn from_planetary_computer(item: &Value, base: &str) -> bool {
 /// An asset href of `item` (read from `base`), signed as `mode` says.
 fn sign_href(href: String, item: &Value, base: &str, mode: SignMode) -> Result<String> {
     if needs_signing(&href, item, base, mode) { signed(href) } else { Ok(href) }
+}
+
+/// An asset href of `item` (read from `base`), signed as `TERRIO_STAC_SIGN` says.
+#[cfg(feature = "stac-validate")]
+pub(crate) fn signed_asset(href: String, item: &Value, base: &str) -> Result<String> {
+    sign_href(href, item, base, SignMode::from_env())
 }
 
 /// Whether an asset href of `item` (read from `base`) is to be signed as `mode` says: an

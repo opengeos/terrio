@@ -2154,3 +2154,22 @@ adapt EMIT-Data-Resources' python/modules/emit_tools.py (via HyperCoast's hyperc
 Copyright 2022-2024 NASA EMIT-Data-Resources contributors
 Licensed under the Apache License, Version 2.0, reproduced in the
 "Apache License, Version 2.0" section above.
+
+-------------------------------------------------------------------------------
+STAC, GeoJSON and PROJJSON schemas
+-------------------------------------------------------------------------------
+
+The JSON Schemas in crates/terrio/data/stac, which terrio validates STAC documents against, are
+copies (but for trailing white space) of those published at the URLs their paths name:
+
+  schemas.stacspec.org: the SpatioTemporal Asset Catalog specification 1.0.0 and 1.1.0
+    (https://github.com/radiantearth/stac-spec), by the STAC contributors
+  stac-extensions.github.io: the classification, EO, pointcloud, projection and raster
+    extensions 2.0.0 (https://github.com/stac-extensions), by the STAC contributors
+Licensed under the Apache License, Version 2.0, reproduced in the
+"Apache License, Version 2.0" section above.
+
+  geojson.org: the GeoJSON schemas (https://github.com/geojson/schema)
+    Copyright (c) 2018 Tim Schaub
+  proj.org: the PROJJSON 0.7 schema (https://github.com/OSGeo/PROJ), by the PROJ contributors
+Licensed under the MIT License (see LICENSES/MIT.txt).
