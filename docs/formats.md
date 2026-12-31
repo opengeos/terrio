@@ -2021,6 +2021,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   specification does not allow, are refused with it, as is a CRS that has no PROJJSON form. Curves are written
   in their linear form (arcs in steps of 4 degrees). Edges are
   written as planar and polygons in the order they have (no `orientation`), whatever the source declares.
+  `--append` rewrites the file with the options it is given: without `GEOPARQUET_VERSION=2.0`, a 2.0 file becomes
+  a 1.1 file.
   `USE_PARQUET_GEO_TYPES=AUTO|NO|YES|ONLY` (`AUTO` by default: `YES` for GeoParquet 2.0, else `NO`, as GDAL 3.13.3) controls whether WKB
   geometries are annotated with the Parquet `Geometry` logical type (carrying the CRS when not
   WGS 84 / OGC:CRS84) and per-row-group `geospatial_statistics` (bounding box, including Z and M
