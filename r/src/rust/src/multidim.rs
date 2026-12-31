@@ -163,7 +163,7 @@ impl TrMdim {
     }
 }
 
-/// Preflight local-path and `.nc`/`.zarr` suffix check for `tr_mosaic_multidim(dst = ...)`.
+// Preflight local-path and `.nc`/`.zarr` suffix check for `tr_mosaic_multidim(dst = ...)`.
 #[savvy]
 pub fn tr_mdim_preflight_dst_impl(dst: &str) -> savvy::Result<()> {
     terrio::__private::ensure_local_output(dst).map_err(to_err)?;
@@ -174,8 +174,8 @@ pub fn tr_mdim_preflight_dst_impl(dst: &str) -> savvy::Result<()> {
     Ok(())
 }
 
-/// Builder for coordinate-aligned multidimensional mosaics (`terrio::multidim::mosaic`,
-/// matching GDAL 3.13.3 `gdal mdim mosaic`).
+// Builder for coordinate-aligned multidimensional mosaics (`terrio::multidim::mosaic`,
+// matching GDAL 3.13.3 `gdal mdim mosaic`).
 #[savvy]
 pub struct TrMdimMosaicPlan {
     datasets: Vec<multidim::Dataset>,
@@ -183,20 +183,16 @@ pub struct TrMdimMosaicPlan {
 
 #[savvy]
 impl TrMdimMosaicPlan {
-    /// Creates an empty multidimensional mosaic plan.
     pub fn new() -> savvy::Result<Self> {
         Ok(Self { datasets: Vec::new() })
     }
 
-    /// Appends an open multidimensional dataset to the plan.
     pub fn add(&mut self, ds: &TrMdim) -> savvy::Result<()> {
         self.datasets.push(ds.inner.clone());
         Ok(())
     }
 
-    /// Builds the lazy coordinate-aligned mosaic over the added datasets.
     pub fn run(&self, arrays: StringSexp) -> savvy::Result<TrMdim> {
-        let _ = terrio::warnings::take();
         let arrays: Vec<String> = arrays.iter().map(str::to_string).collect();
         let inner = multidim::mosaic(&self.datasets, &multidim::MosaicOptions { arrays }).map_err(to_err)?;
         Ok(TrMdim { inner })

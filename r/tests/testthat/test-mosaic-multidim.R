@@ -173,6 +173,7 @@ test_that("tr_mosaic_multidim() validates preflight dst, tilde paths, and single
   expect_error(tr_mosaic_multidim("single.nc"), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim(raw(4)), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim(list()), "at least one")
+  expect_error(tr_mosaic_multidim(character(0)), "at least one")
   expect_error(tr_mosaic_multidim(list(NULL)), "`x` elements")
 
   # Preflight dst failures run before opening nonexistent inputs
@@ -199,4 +200,102 @@ test_that("tr_mosaic_multidim() validates preflight dst, tilde paths, and single
     expect_true(file.exists(t_out))
     expect_identical(dim(m_tilde[["/temp"]]), c(2L, 2L))
   }
+})
+
+test_that("tr_mosaic_multidim() preserves warnings queued while opening sources", {
+  s1 <- .make_mdim_tile(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), x_coords = c(0, 1), y_coords = c(10, 11))
+
+  srv_script <- tempfile(fileext = ".R")
+  ready_file <- tempfile(fileext = ".ready")
+  on.exit(unlink(c(srv_script, ready_file)), add = TRUE)
+  writeLines(c(
+    'ready_file <- commandArgs(trailingOnly = TRUE)[1L]',
+    'srv <- NULL',
+    'port <- sample(40000:49000, 1L)',
+    'for (p in seq(port, port + 40L)) {',
+    '  srv <- tryCatch(serverSocket(p), error = function(e) NULL)',
+    '  if (!is.null(srv)) { port <- p; break }',
+    '}',
+    'if (is.null(srv)) stop("Failed to bind port")',
+    'writeLines(as.character(port), ready_file)',
+    't0 <- Sys.time()',
+    'repeat {',
+    '  if (as.numeric(difftime(Sys.time(), t0, units = "secs")) > 30) break',
+    '  con <- tryCatch(socketAccept(srv, blocking = TRUE, open = "r+b", timeout = 1), error = function(e) NULL)',
+    '  if (is.null(con)) next',
+    '  lines <- character()',
+    '  repeat {',
+    '    ln <- tryCatch(readLines(con, n = 1L, warn = FALSE), error = function(e) character())',
+    '    if (!length(ln) || !nzchar(ln)) break',
+    '    lines <- c(lines, ln)',
+    '  }',
+    '  if (!length(lines)) { try(close(con), silent = TRUE); next }',
+    '  target <- strsplit(lines[1L], " ", fixed = TRUE)[[1L]][2L]',
+    '  if (identical(target, "/__shutdown__")) {',
+    '    writeBin(charToRaw("HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"), con)',
+    '    try(close(con), silent = TRUE)',
+    '    break',
+    '  } else if (identical(target, "/bucket/nolist.zarr/.zgroup")) {',
+    '    body <- charToRaw("{\\"zarr_format\\":2}")',
+    '    hdr <- sprintf("HTTP/1.1 200 OK\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n", length(body))',
+    '    writeBin(c(charToRaw(hdr), body), con)',
+    '  } else if (grepl("^/bucket/nolist\\\\.zarr/(\\\\.zattrs|\\\\.zmetadata|zarr\\\\.json|\\\\.zarray)$", target)) {',
+    '    writeBin(charToRaw("HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"), con)',
+    '  } else {',
+    '    writeBin(charToRaw("HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"), con)',
+    '  }',
+    '  try(close(con), silent = TRUE)',
+    '}',
+    'try(close(srv), silent = TRUE)'
+  ), srv_script)
+
+  rbin <- file.path(R.home("bin"), "Rscript")
+  system2(rbin, c(shQuote(srv_script), shQuote(ready_file)), wait = FALSE)
+  for (i in seq_len(80L)) {
+    if (file.exists(ready_file) && length(readLines(ready_file, warn = FALSE)) >= 1L) break
+    Sys.sleep(0.05)
+  }
+  skip_if_not(file.exists(ready_file), "Local test socket server did not start")
+  port <- as.integer(readLines(ready_file, warn = FALSE)[1L])
+  on.exit({
+    con <- tryCatch(socketConnection("127.0.0.1", port = port, open = "r+b", blocking = TRUE, timeout = 1), error = function(e) NULL)
+    if (!is.null(con)) {
+      try(writeLines(c("GET /__shutdown__ HTTP/1.1", "Host: 127.0.0.1", ""), con), silent = TRUE)
+      try(close(con), silent = TRUE)
+    }
+  }, add = TRUE)
+
+  env_keys <- c(
+    "AWS_S3_ENDPOINT",
+    "AWS_HTTPS",
+    "AWS_VIRTUAL_HOSTING",
+    "AWS_NO_SIGN_REQUEST",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY"
+  )
+  old_env <- Sys.getenv(env_keys, unset = NA_character_)
+  on.exit({
+    for (nm in env_keys) {
+      if (is.na(old_env[[nm]])) {
+        Sys.unsetenv(nm)
+      } else {
+        do.call(Sys.setenv, stats::setNames(list(old_env[[nm]]), nm))
+      }
+    }
+  }, add = TRUE)
+  Sys.setenv(
+    AWS_S3_ENDPOINT = sprintf("127.0.0.1:%d", port),
+    AWS_HTTPS = "NO",
+    AWS_VIRTUAL_HOSTING = "FALSE",
+    AWS_NO_SIGN_REQUEST = "NO",
+    AWS_ACCESS_KEY_ID = "key",
+    AWS_SECRET_ACCESS_KEY = "secret"
+  )
+
+  tr_clear_http_cache()
+  expect_warning(
+    m_warn <- tr_mosaic_multidim(list("s3://bucket/nolist.zarr", s1)),
+    "listing s3://bucket/nolist.zarr"
+  )
+  expect_equal(unname(as.array(m_warn[["/temp"]])), matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), tolerance = 1e-12)
 })

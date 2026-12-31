@@ -136,7 +136,7 @@ NULL
   .Call(savvy_tr_mdim_local_source_path_impl__impl, `path`)
 }
 
-#' Preflight local-path and `.nc`/`.zarr` suffix check for `tr_mosaic_multidim(dst = ...)`.
+
 `tr_mdim_preflight_dst_impl` <- function(`dst`) {
   invisible(.Call(savvy_tr_mdim_preflight_dst_impl__impl, `dst`))
 }
@@ -493,8 +493,7 @@ class(`TrMdimArray`) <- c("terrio::TrMdimArray__bundle", "savvy_terrio__sealed")
 }
 
 
-#' Builder for coordinate-aligned multidimensional mosaics (`terrio::multidim::mosaic`,
-#' matching GDAL 3.13.3 `gdal mdim mosaic`).
+
 `TrMdimMosaicPlan` <- new.env(parent = emptyenv())
 
 ### associated functions for TrMdimMosaicPlan

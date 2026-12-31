@@ -262,17 +262,7 @@ tr_to_zarr_store <- function(x) {
       b[non_ws[length(non_ws)]] != as.raw(0x7d)) {
     return(FALSE)
   }
-  txt <- rawToChar(b)
-  if (!validUTF8(txt)) {
-    return(FALSE)
-  }
-  if (requireNamespace("jsonlite", quietly = TRUE)) {
-    return(tryCatch({
-      parsed <- jsonlite::fromJSON(txt, simplifyVector = FALSE)
-      is.list(parsed) && (!length(parsed) || !is.null(names(parsed)))
-    }, error = function(e) FALSE))
-  }
-  TRUE
+  validUTF8(rawToChar(b))
 }
 
 .is_zarr_store_list <- function(x) {
@@ -375,13 +365,16 @@ tr_mosaic_multidim <- function(
       is.raw(x) ||
       is.data.frame(x) ||
       .is_zarr_store_list(x) ||
-      (is.character(x) && length(x) <= 1L)) {
+      (is.character(x) && length(x) == 1L)) {
     stop(
       "`x` must be a `list` of multidimensional inputs or a character vector of 2 or more paths; wrap a single input in `list()`.",
       call. = FALSE
     )
   }
   items <- if (is.character(x)) {
+    if (!length(x)) {
+      stop("`x` must contain at least one multidimensional input.", call. = FALSE)
+    }
     if (anyNA(x) || any(!nzchar(trimws(x)))) {
       stop("`x` must contain non-empty multidimensional paths or URLs.", call. = FALSE)
     }
@@ -409,6 +402,7 @@ tr_mosaic_multidim <- function(
     )
   }
 
+  invisible(tr_take_warnings_impl())
   on.exit({
     for (w in tr_take_warnings_impl()) {
       warning(w, call. = FALSE)
