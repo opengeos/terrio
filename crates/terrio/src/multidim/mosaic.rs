@@ -273,6 +273,7 @@ fn axis(inputs: &[(usize, Dimension, Option<Array>)]) -> Result<Axis> {
     info.dimensions = vec![dimension.clone()];
     // A per-tile range describes only that tile, not the mosaic. Remove it
     // rather than copying stale coordinate extrema to the output.
+    strip_storage_attributes(&mut info.attributes);
     if let Some(attributes) = info.attributes.as_object_mut() {
         attributes.remove("actual_range");
     }
@@ -398,6 +399,7 @@ fn group_mut<'a>(root: &'a mut Group, path: &str, datasets: &[Dataset]) -> &'a m
         let mut group = Group::new(path);
         if let Some(template) = datasets.iter().find_map(|d| find(&d.root, path)) {
             group.attributes.clone_from(&template.attributes);
+            strip_storage_attributes(&mut group.attributes);
             group.attribute_types.clone_from(&template.attribute_types);
         }
         root.groups.push(group);
@@ -431,9 +433,26 @@ fn same_nodata(a: &Array, b: &Array) -> bool {
         _ => false,
     }
 }
+/// Removes format-internal dimension and type bookkeeping attributes (matching
+/// `multidim/write.rs` and GDAL 3.13.3) so in-memory callers cannot carry stale per-tile
+/// dimension sizes across a mosaic.
+pub(super) fn strip_storage_attributes(attributes: &mut Value) {
+    if let Some(map) = attributes.as_object_mut() {
+        for name in ["_ARRAY_DIMENSIONS", "_terrio_dimensions", "_terrio_attribute_types"] {
+            map.remove(name);
+        }
+    }
+}
+pub(super) fn same_user_attributes(a: &Value, b: &Value) -> bool {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    strip_storage_attributes(&mut a);
+    strip_storage_attributes(&mut b);
+    same_value(&a, &b)
+}
 fn same_coordinate_metadata(a: &Array, b: &Array) -> bool {
     fn relevant(array: &Array) -> Value {
         let mut attributes = array.info.attributes.clone();
+        strip_storage_attributes(&mut attributes);
         if let Some(attributes) = attributes.as_object_mut() {
             for name in [
                 "actual_range",
@@ -532,6 +551,7 @@ pub fn mosaic(datasets: &[Dataset], options: &MosaicOptions) -> Result<Dataset> 
         .collect::<Result<_>>()?;
     let mut root = Group::new("/");
     root.attributes.clone_from(&datasets[0].root.attributes);
+    strip_storage_attributes(&mut root.attributes);
     root.attribute_types.clone_from(&datasets[0].root.attribute_types);
     for axis in axes.values() {
         group_mut(&mut root, parent(&axis.dimension.path), datasets).dimensions.push(axis.dimension.clone());
@@ -551,7 +571,7 @@ pub fn mosaic(datasets: &[Dataset], options: &MosaicOptions) -> Result<Dataset> 
                 || array.info.dimensions.len() != template.info.dimensions.len()
                 || !same_nodata(array, template)
                 || !same_encoding(array, template)
-                || (references.grids.contains_key(&path) && !same_value(&array.info.attributes, &template.info.attributes))
+                || (references.grids.contains_key(&path) && !same_user_attributes(&array.info.attributes, &template.info.attributes))
                 || array.info.dimensions.iter().zip(&template.info.dimensions).any(|(a, b)| a.path != b.path || a.name != b.name)
             {
                 return Err(bad(format!("incompatible array '{path}': dimensions, type, nodata or encoding metadata differ")));
@@ -560,6 +580,7 @@ pub fn mosaic(datasets: &[Dataset], options: &MosaicOptions) -> Result<Dataset> 
             pieces.push(Piece { array: array.clone(), starts });
         }
         let mut info = template.info.clone();
+        strip_storage_attributes(&mut info.attributes);
         if let Some(attributes) = info.attributes.as_object_mut() {
             attributes.remove("actual_range");
         }
@@ -573,7 +594,9 @@ pub fn mosaic(datasets: &[Dataset], options: &MosaicOptions) -> Result<Dataset> 
     }
     for (path, mapping) in &references.grids {
         if !root.arrays_recursive().iter().any(|array| array.info.path == *path) {
-            group_mut(&mut root, parent(path), datasets).arrays.push(mapping.clone());
+            let mut mapping = mapping.clone();
+            strip_storage_attributes(&mut mapping.info.attributes);
+            group_mut(&mut root, parent(path), datasets).arrays.push(mapping);
         }
     }
     references.apply(&mut root);

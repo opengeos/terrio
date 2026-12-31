@@ -285,6 +285,23 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
             }
         }
     }
+    // Strip format-internal dimension bookkeeping once dimensions are resolved and validated,
+    // matching `take_attribute_types` and GDAL 3.13.3 `ZarrV2Array::Load`.
+    fn strip_internal_attributes(group: &mut Group) {
+        if let Some(attrs) = group.attributes.as_object_mut() {
+            attrs.remove("_terrio_dimensions");
+        }
+        for array in &mut group.arrays {
+            if let Some(attrs) = array.info.attributes.as_object_mut() {
+                attrs.remove("_terrio_dimensions");
+                attrs.remove("_ARRAY_DIMENSIONS");
+            }
+        }
+        for child in &mut group.groups {
+            strip_internal_attributes(child);
+        }
+    }
+    strip_internal_attributes(&mut root);
     Ok(crate::multidim::Dataset { driver: "Zarr".into(), root })
 }
 
