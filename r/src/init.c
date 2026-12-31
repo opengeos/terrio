@@ -129,6 +129,11 @@ SEXP savvy_tr_mdim_local_source_path_impl__impl(SEXP c_arg__path) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_mdim_preflight_dst_impl__impl(SEXP c_arg__dst) {
+    SEXP res = savvy_tr_mdim_preflight_dst_impl__ffi(c_arg__dst);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_mdim_reopen_path_impl__impl(SEXP c_arg__path) {
     SEXP res = savvy_tr_mdim_reopen_path_impl__ffi(c_arg__path);
     return handle_result(res);
@@ -351,6 +356,21 @@ SEXP savvy_TrMdimArray_transpose_axes__impl(SEXP self__, SEXP c_arg__order0) {
 
 SEXP savvy_TrMdimArray_transpose_names__impl(SEXP self__, SEXP c_arg__names) {
     SEXP res = savvy_TrMdimArray_transpose_names__ffi(self__, c_arg__names);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimMosaicPlan_add__impl(SEXP self__, SEXP c_arg__ds) {
+    SEXP res = savvy_TrMdimMosaicPlan_add__ffi(self__, c_arg__ds);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimMosaicPlan_new__impl(void) {
+    SEXP res = savvy_TrMdimMosaicPlan_new__ffi();
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimMosaicPlan_run__impl(SEXP self__, SEXP c_arg__arrays) {
+    SEXP res = savvy_TrMdimMosaicPlan_run__ffi(self__, c_arg__arrays);
     return handle_result(res);
 }
 
@@ -638,6 +658,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_is_null_xptr_impl__impl", (DL_FUNC) &savvy_tr_is_null_xptr_impl__impl, 1},
     {"savvy_tr_list_layers_impl__impl", (DL_FUNC) &savvy_tr_list_layers_impl__impl, 1},
     {"savvy_tr_mdim_local_source_path_impl__impl", (DL_FUNC) &savvy_tr_mdim_local_source_path_impl__impl, 1},
+    {"savvy_tr_mdim_preflight_dst_impl__impl", (DL_FUNC) &savvy_tr_mdim_preflight_dst_impl__impl, 1},
     {"savvy_tr_mdim_reopen_path_impl__impl", (DL_FUNC) &savvy_tr_mdim_reopen_path_impl__impl, 1},
     {"savvy_tr_network_stats_impl__impl", (DL_FUNC) &savvy_tr_network_stats_impl__impl, 0},
     {"savvy_tr_open_bytes_impl__impl", (DL_FUNC) &savvy_tr_open_bytes_impl__impl, 3},
@@ -683,6 +704,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrMdimArray_slice_name__impl", (DL_FUNC) &savvy_TrMdimArray_slice_name__impl, 5},
     {"savvy_TrMdimArray_transpose_axes__impl", (DL_FUNC) &savvy_TrMdimArray_transpose_axes__impl, 2},
     {"savvy_TrMdimArray_transpose_names__impl", (DL_FUNC) &savvy_TrMdimArray_transpose_names__impl, 2},
+    {"savvy_TrMdimMosaicPlan_add__impl", (DL_FUNC) &savvy_TrMdimMosaicPlan_add__impl, 2},
+    {"savvy_TrMdimMosaicPlan_new__impl", (DL_FUNC) &savvy_TrMdimMosaicPlan_new__impl, 0},
+    {"savvy_TrMdimMosaicPlan_run__impl", (DL_FUNC) &savvy_TrMdimMosaicPlan_run__impl, 2},
     {"savvy_TrMosaicPlan_add_path__impl", (DL_FUNC) &savvy_TrMosaicPlan_add_path__impl, 2},
     {"savvy_TrMosaicPlan_add_rast__impl", (DL_FUNC) &savvy_TrMosaicPlan_add_rast__impl, 3},
     {"savvy_TrMosaicPlan_new__impl", (DL_FUNC) &savvy_TrMosaicPlan_new__impl, 0},

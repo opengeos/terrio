@@ -16,6 +16,7 @@ SEXP savvy_tr_is_geometry_text_impl__ffi(SEXP c_arg__text);
 SEXP savvy_tr_is_null_xptr_impl__ffi(SEXP c_arg__xptr);
 SEXP savvy_tr_list_layers_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_mdim_local_source_path_impl__ffi(SEXP c_arg__path);
+SEXP savvy_tr_mdim_preflight_dst_impl__ffi(SEXP c_arg__dst);
 SEXP savvy_tr_mdim_reopen_path_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_network_stats_impl__ffi(void);
 SEXP savvy_tr_open_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__filename, SEXP c_arg__lazy);
@@ -65,6 +66,11 @@ SEXP savvy_TrMdimArray_slice_axis__ffi(SEXP self__, SEXP c_arg__axis0, SEXP c_ar
 SEXP savvy_TrMdimArray_slice_name__ffi(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__start0, SEXP c_arg__count, SEXP c_arg__step);
 SEXP savvy_TrMdimArray_transpose_axes__ffi(SEXP self__, SEXP c_arg__order0);
 SEXP savvy_TrMdimArray_transpose_names__ffi(SEXP self__, SEXP c_arg__names);
+
+// methods and associated functions for TrMdimMosaicPlan
+SEXP savvy_TrMdimMosaicPlan_add__ffi(SEXP self__, SEXP c_arg__ds);
+SEXP savvy_TrMdimMosaicPlan_new__ffi(void);
+SEXP savvy_TrMdimMosaicPlan_run__ffi(SEXP self__, SEXP c_arg__arrays);
 
 // methods and associated functions for TrMosaicPlan
 SEXP savvy_TrMosaicPlan_add_path__ffi(SEXP self__, SEXP c_arg__path);

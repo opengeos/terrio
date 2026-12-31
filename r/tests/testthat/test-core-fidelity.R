@@ -249,4 +249,28 @@ test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   mos_cli <- tr_raster(cli_mos_tif)
   expect_identical(tr_read(mos_r), tr_read(mos_cli))
   expect_identical(as.numeric(tr_bounds(mos_r)), as.numeric(tr_bounds(mos_cli)))
+
+  # 11. tr_mosaic_multidim vs terrio mdmosaic
+  d1 <- tempfile()
+  d2 <- tempfile()
+  dir.create(d1)
+  dir.create(d2)
+  z1 <- file.path(d1, "tile.zarr")
+  z2 <- file.path(d2, "tile.zarr")
+  cli_md_zarr <- tempfile(fileext = ".zarr")
+  on.exit(unlink(c(d1, d2, cli_md_zarr), recursive = TRUE), add = TRUE)
+  r_m1 <- tr_raster(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  r_m2 <- tr_raster(matrix(c(20, 30, 40, 50), 2, 2, byrow = TRUE), ext = c(xmin = 1, ymin = 0, xmax = 3, ymax = 2), crs = "EPSG:4326")
+  tr_write(r_m1, z1, driver = "Zarr")
+  tr_write(r_m2, z2, driver = "Zarr")
+  expect_identical(system2(cli, c("mdmosaic", shQuote(z1), shQuote(z2), shQuote(cli_md_zarr))), 0L)
+  md_r <- tr_mosaic_multidim(c(z1, z2))
+  md_cli <- tr_multidim(cli_md_zarr)
+  expect_identical(sort(tr_arrays(md_r)), sort(tr_arrays(md_cli)))
+  expect_identical(sort(tr_arrays(md_r)), c("/X", "/Y", "/tile"))
+  for (arr_nm in c("/tile", "/X", "/Y")) {
+    expect_identical(as.array(md_r[[arr_nm]]), as.array(md_cli[[arr_nm]]))
+  }
+  expect_identical(dim(md_r[["/tile"]]), c(2L, 3L))
+  expect_equal(unname(as.array(md_r[["/tile"]])), matrix(c(1, 20, 30, 3, 40, 50), 2, 3, byrow = TRUE))
 })

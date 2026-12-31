@@ -137,6 +137,11 @@ NULL
 }
 
 
+`tr_mdim_preflight_dst_impl` <- function(`dst`) {
+  invisible(.Call(savvy_tr_mdim_preflight_dst_impl__impl, `dst`))
+}
+
+
 `tr_mdim_reopen_path_impl` <- function(`path`) {
   .Call(savvy_tr_mdim_reopen_path_impl__impl, `path`)
 }
@@ -460,6 +465,49 @@ class(`TrMdimArray`) <- c("terrio::TrMdimArray__bundle", "savvy_terrio__sealed")
 #' @export
 `print.terrio::TrMdimArray__bundle` <- function(x, ...) {
   cat('terrio::TrMdimArray\n')
+}
+
+### wrapper functions for TrMdimMosaicPlan
+
+`TrMdimMosaicPlan_add` <- function(self) {
+  function(`ds`) {
+    `ds` <- .savvy_extract_ptr(`ds`, "terrio::TrMdim")
+    invisible(.Call(savvy_TrMdimMosaicPlan_add__impl, `self`, `ds`))
+  }
+}
+
+`TrMdimMosaicPlan_run` <- function(self) {
+  function(`arrays`) {
+    .savvy_wrap_TrMdim(.Call(savvy_TrMdimMosaicPlan_run__impl, `self`, `arrays`))
+  }
+}
+
+`.savvy_wrap_TrMdimMosaicPlan` <- function(ptr) {
+  e <- new.env(parent = emptyenv())
+  e$.ptr <- ptr
+  e$`add` <- `TrMdimMosaicPlan_add`(ptr)
+  e$`run` <- `TrMdimMosaicPlan_run`(ptr)
+
+  class(e) <- c("terrio::TrMdimMosaicPlan", "TrMdimMosaicPlan", "savvy_terrio__sealed")
+  e
+}
+
+
+
+`TrMdimMosaicPlan` <- new.env(parent = emptyenv())
+
+### associated functions for TrMdimMosaicPlan
+
+`TrMdimMosaicPlan`$`new` <- function() {
+  .savvy_wrap_TrMdimMosaicPlan(.Call(savvy_TrMdimMosaicPlan_new__impl))
+}
+
+
+class(`TrMdimMosaicPlan`) <- c("terrio::TrMdimMosaicPlan__bundle", "savvy_terrio__sealed")
+
+#' @export
+`print.terrio::TrMdimMosaicPlan__bundle` <- function(x, ...) {
+  cat('terrio::TrMdimMosaicPlan\n')
 }
 
 ### wrapper functions for TrMosaicPlan
