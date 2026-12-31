@@ -78,6 +78,20 @@ pub(crate) enum FieldType {
     Number(DataType),
     Compound(CompoundType),
 }
+/// Reserved Zarr/snapshot storage bookkeeping attribute keys written by Zarr snapshots and
+/// consumed on reopen (Reference: GDAL 3.13.3 `ZarrV2Array::Load` for `_ARRAY_DIMENSIONS`).
+/// These keys never carry user attribute meaning in `Group::attributes` or `ArrayInfo::attributes`.
+pub(crate) const ZARR_STORAGE_ATTRIBUTES: [&str; 3] = ["_ARRAY_DIMENSIONS", "_terrio_dimensions", "_terrio_attribute_types"];
+
+/// Removes [`ZARR_STORAGE_ATTRIBUTES`] from a JSON attribute map.
+pub(crate) fn strip_zarr_storage_attributes(attributes: &mut Value) {
+    if let Some(map) = attributes.as_object_mut() {
+        for name in ZARR_STORAGE_ATTRIBUTES {
+            map.remove(name);
+        }
+    }
+}
+
 #[cfg(feature = "zarr")]
 pub(crate) fn attribute_type_metadata(types: &AttributeTypes) -> Value {
     Value::Object(

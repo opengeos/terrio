@@ -302,8 +302,29 @@ fn selected_zarr_subgroups_keep_external_dimension_references() {
     let expected = original.array("science/temperature").unwrap().read().unwrap().bytes;
     let group = terrio::multidim::open(&format!("ZARR:\"{}\":/science", path.display())).unwrap();
     assert_eq!(group.array("temperature").unwrap().read().unwrap().bytes, expected);
+    for key in ["_ARRAY_DIMENSIONS", "_terrio_dimensions", "_terrio_attribute_types"] {
+        assert_eq!(group.root.attributes.get(key), None, "selected subgroup root {key}");
+    }
     let array = terrio::multidim::open(&format!("ZARR:\"{}\":/science/temperature", path.display())).unwrap();
     assert_eq!(array.array("array").unwrap().read().unwrap().bytes, expected);
+    for key in ["_ARRAY_DIMENSIONS", "_terrio_dimensions", "_terrio_attribute_types"] {
+        assert_eq!(array.root.attributes.get(key), None, "selected array root {key}");
+        assert_eq!(array.array("array").unwrap().info.attributes.get(key), None, "selected array {key}");
+    }
+    let standalone = terrio::multidim::open_zarr_store(vec![
+        (
+            ".zarray".into(),
+            br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<i4","compressor":null,"fill_value":null,"order":"C","filters":null}"#
+                .to_vec(),
+        ),
+        (".zattrs".into(), br#"{"_ARRAY_DIMENSIONS":["x"],"units":"m"}"#.to_vec()),
+        ("0".into(), [1i32, 2].into_iter().flat_map(i32::to_le_bytes).collect()),
+    ])
+    .unwrap();
+    assert_eq!(standalone.root.attributes, json!({"units": "m"}));
+    let exported = standalone.to_zarr_store().unwrap();
+    let root_zattrs: serde_json::Value = serde_json::from_slice(&exported.iter().find(|(name, _)| name == ".zattrs").unwrap().1).unwrap();
+    assert_eq!(root_zattrs.get("_ARRAY_DIMENSIONS"), None);
 }
 
 #[test]
@@ -489,96 +510,97 @@ fn zero_length_attributes_are_null_and_left_out_of_snapshots() {
     }
 }
 
+#[cfg(feature = "zarr")]
+fn sample_multidim_slice(times: &[i64], values: &[i64]) -> Dataset {
+    let mut root = Group::new("/");
+    root.attributes = json!({"title": "era5 subset"});
+    let t = Dimension {
+        name: "time".into(),
+        path: "/time".into(),
+        size: times.len(),
+        unlimited: true,
+        indexing_variable: Some("/time".into()),
+    };
+    let x = Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: Some("/x".into()) };
+    root.dimensions = vec![t.clone(), x.clone()];
+    root.arrays.push(
+        Array::from_bytes(
+            ArrayInfo {
+                name: "time".into(),
+                path: "/time".into(),
+                data_type: DataType::I64,
+                dimensions: vec![t],
+                chunks: Some(vec![1]),
+                attributes: json!({"units": "hours since 2020-01-01"}),
+                coordinates: vec![],
+            },
+            times.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        )
+        .unwrap(),
+    );
+    root.arrays.push(
+        Array::from_bytes(
+            ArrayInfo {
+                name: "x".into(),
+                path: "/x".into(),
+                data_type: DataType::I64,
+                dimensions: vec![x],
+                chunks: Some(vec![2]),
+                attributes: json!({"units": "degrees_east"}),
+                coordinates: vec![],
+            },
+            [10i64, 20].into_iter().flat_map(i64::to_le_bytes).collect(),
+        )
+        .unwrap(),
+    );
+    root.arrays.push(
+        Array::from_bytes(
+            ArrayInfo {
+                name: "crs".into(),
+                path: "/crs".into(),
+                data_type: DataType::I32,
+                dimensions: vec![],
+                chunks: None,
+                attributes: json!({"grid_mapping_name": "latitude_longitude", "spatial_ref": "EPSG:4326"}),
+                coordinates: vec![],
+            },
+            0i32.to_le_bytes().to_vec(),
+        )
+        .unwrap(),
+    );
+    let mut subgroup = Group::new("/science");
+    subgroup.attributes = json!({"realm": "atmos"});
+    subgroup.arrays.push(
+        Array::from_bytes(
+            ArrayInfo {
+                name: "t2m".into(),
+                path: "/science/t2m".into(),
+                data_type: DataType::I64,
+                dimensions: root.dimensions.clone(),
+                chunks: Some(vec![1, 2]),
+                attributes: json!({"_FillValue": -9999, "units": "K", "grid_mapping": "/crs"}),
+                coordinates: vec!["/time".into(), "/x".into()],
+            },
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        )
+        .unwrap(),
+    );
+    root.groups.push(subgroup);
+    Dataset { driver: "Memory".into(), root }
+}
+
 /// Zarr snapshots store internal `_terrio_dimensions`, `_terrio_attribute_types` and
 /// `_ARRAY_DIMENSIONS` bookkeeping in `.zattrs` (Reference: GDAL 3.13.3 `ZarrV2Array::Load`).
 /// Reopening consumes and strips those storage keys so `multidim::mosaic` works across uneven
-/// coordinate axis lengths and mixed NetCDF + Zarr inputs (including CF `grid_mapping` variables),
-/// without leaving stale per-tile `_terrio_dimensions` on the mosaicked dataset (#2506).
+/// coordinate axis lengths without leaving stale per-tile `_terrio_dimensions` on the mosaicked
+/// dataset (#2506).
 #[cfg(feature = "zarr")]
 #[test]
-fn zarr_snapshots_with_uneven_axes_and_mixed_netcdf_sources_mosaic_cleanly() {
+fn zarr_snapshots_with_uneven_axes_mosaic_cleanly() {
     use terrio::multidim::{MosaicOptions, mosaic, open_zarr_store};
 
-    let build_slice = |times: &[i64], values: &[i64]| -> Dataset {
-        let mut root = Group::new("/");
-        root.attributes = json!({"title": "era5 subset"});
-        let t = Dimension {
-            name: "time".into(),
-            path: "/time".into(),
-            size: times.len(),
-            unlimited: true,
-            indexing_variable: Some("/time".into()),
-        };
-        let x = Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: Some("/x".into()) };
-        root.dimensions = vec![t.clone(), x.clone()];
-        root.arrays.push(
-            Array::from_bytes(
-                ArrayInfo {
-                    name: "time".into(),
-                    path: "/time".into(),
-                    data_type: DataType::I64,
-                    dimensions: vec![t],
-                    chunks: Some(vec![1]),
-                    attributes: json!({"units": "hours since 2020-01-01"}),
-                    coordinates: vec![],
-                },
-                times.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            )
-            .unwrap(),
-        );
-        root.arrays.push(
-            Array::from_bytes(
-                ArrayInfo {
-                    name: "x".into(),
-                    path: "/x".into(),
-                    data_type: DataType::I64,
-                    dimensions: vec![x],
-                    chunks: Some(vec![2]),
-                    attributes: json!({"units": "degrees_east"}),
-                    coordinates: vec![],
-                },
-                [10i64, 20].into_iter().flat_map(i64::to_le_bytes).collect(),
-            )
-            .unwrap(),
-        );
-        root.arrays.push(
-            Array::from_bytes(
-                ArrayInfo {
-                    name: "crs".into(),
-                    path: "/crs".into(),
-                    data_type: DataType::I32,
-                    dimensions: vec![],
-                    chunks: None,
-                    attributes: json!({"grid_mapping_name": "latitude_longitude", "spatial_ref": "EPSG:4326"}),
-                    coordinates: vec![],
-                },
-                0i32.to_le_bytes().to_vec(),
-            )
-            .unwrap(),
-        );
-        let mut subgroup = Group::new("/science");
-        subgroup.attributes = json!({"realm": "atmos"});
-        subgroup.arrays.push(
-            Array::from_bytes(
-                ArrayInfo {
-                    name: "t2m".into(),
-                    path: "/science/t2m".into(),
-                    data_type: DataType::I64,
-                    dimensions: root.dimensions.clone(),
-                    chunks: Some(vec![1, 2]),
-                    attributes: json!({"_FillValue": -9999, "units": "K", "grid_mapping": "/crs"}),
-                    coordinates: vec!["/time".into(), "/x".into()],
-                },
-                values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            )
-            .unwrap(),
-        );
-        root.groups.push(subgroup);
-        Dataset { driver: "Memory".into(), root }
-    };
-
-    let raw_a = build_slice(&[0, 6], &[10, 11, 12, 13]);
-    let raw_b = build_slice(&[12, 18, 24], &[14, 15, 16, 17, 18, 19]);
+    let raw_a = sample_multidim_slice(&[0, 6], &[10, 11, 12, 13]);
+    let raw_b = sample_multidim_slice(&[12, 18, 24], &[14, 15, 16, 17, 18, 19]);
     let zarr_a = open_zarr_store(raw_a.to_zarr_store().unwrap()).unwrap();
     let zarr_b = open_zarr_store(raw_b.to_zarr_store().unwrap()).unwrap();
 
@@ -591,8 +613,8 @@ fn zarr_snapshots_with_uneven_axes_and_mixed_netcdf_sources_mosaic_cleanly() {
         }
     }
 
-    // 1. Two Zarr snapshots with uneven `time` lengths (2 vs 3) mosaic into `[5, 2]`.
-    let out = mosaic(&[zarr_a, zarr_b.clone()], &MosaicOptions::default()).unwrap();
+    // Two Zarr snapshots with uneven `time` lengths (2 vs 3) mosaic into `[5, 2]`.
+    let out = mosaic(&[zarr_a, zarr_b], &MosaicOptions::default()).unwrap();
     assert_eq!(out.array("/time").unwrap().read().unwrap().values().unwrap(), json!([0, 6, 12, 18, 24]));
     assert_eq!(out.array("/science/t2m").unwrap().shape(), [5, 2]);
     assert_eq!(out.array("/science/t2m").unwrap().read().unwrap().values().unwrap(), json!((10..20).collect::<Vec<_>>()));
@@ -601,16 +623,7 @@ fn zarr_snapshots_with_uneven_axes_and_mixed_netcdf_sources_mosaic_cleanly() {
     let round_tripped = open_zarr_store(out.to_zarr_store().unwrap()).unwrap();
     assert_eq!(round_tripped.array("/science/t2m").unwrap().shape(), [5, 2]);
 
-    // 2. Mixed NetCDF + Zarr inputs with CF `grid_mapping` mosaic cleanly.
-    #[cfg(feature = "netcdf-hdf5")]
-    {
-        let nc_a = terrio::multidim::open_bytes(&raw_a.to_netcdf_bytes().unwrap()).unwrap();
-        let mixed = mosaic(&[nc_a, zarr_b], &MosaicOptions::default()).unwrap();
-        assert_eq!(mixed.array("/science/t2m").unwrap().read().unwrap().values().unwrap(), json!((10..20).collect::<Vec<_>>()));
-        assert_eq!(mixed.array("/crs").unwrap().info.attributes["spatial_ref"], json!("EPSG:4326"));
-    }
-
-    // 3. Direct in-memory callers carrying storage bookkeeping keys are also handled defensively.
+    // Direct in-memory callers carrying storage bookkeeping keys are also handled defensively.
     let mut mem_a = raw_a;
     let mut mem_b = raw_b;
     mem_a.root.arrays[0].info.attributes["_terrio_dimensions"] = json!([{"name": "time", "size": 2}]);
@@ -619,4 +632,18 @@ fn zarr_snapshots_with_uneven_axes_and_mixed_netcdf_sources_mosaic_cleanly() {
     let mem_out = mosaic(&[mem_a, mem_b], &MosaicOptions::default()).unwrap();
     assert_eq!(mem_out.array("/time").unwrap().info.attributes.get("_terrio_dimensions"), None);
     assert_eq!(mem_out.array("/crs").unwrap().info.attributes.get("_ARRAY_DIMENSIONS"), None);
+}
+
+#[cfg(all(feature = "netcdf-hdf5", feature = "zarr"))]
+#[test]
+fn mixed_netcdf_and_zarr_snapshots_mosaic_cleanly() {
+    use terrio::multidim::{MosaicOptions, mosaic, open_zarr_store};
+
+    let raw_a = sample_multidim_slice(&[0, 6], &[10, 11, 12, 13]);
+    let raw_b = sample_multidim_slice(&[12, 18, 24], &[14, 15, 16, 17, 18, 19]);
+    let nc_a = terrio::multidim::open_bytes(&raw_a.to_netcdf_bytes().unwrap()).unwrap();
+    let zarr_b = open_zarr_store(raw_b.to_zarr_store().unwrap()).unwrap();
+    let mixed = mosaic(&[nc_a, zarr_b], &MosaicOptions::default()).unwrap();
+    assert_eq!(mixed.array("/science/t2m").unwrap().read().unwrap().values().unwrap(), json!((10..20).collect::<Vec<_>>()));
+    assert_eq!(mixed.array("/crs").unwrap().info.attributes["spatial_ref"], json!("EPSG:4326"));
 }
