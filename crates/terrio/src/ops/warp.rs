@@ -760,8 +760,9 @@ impl GenImgProj {
         ))))
     }
 
-    /// Whether an inverse datum operation can change between samples of the output lattice.
-    fn requires_pointwise_source_bounds(&self) -> bool {
+    /// Whether the datum operation to the source's CRS can change between two output points near
+    /// one another, as at the edge of a grid.
+    fn position_dependent(&self) -> bool {
         self.ct.as_deref().is_some_and(|(_, inv)| inv.position_dependent_datum_operation())
     }
 
@@ -1942,6 +1943,16 @@ fn combine_masks(a: Option<Vec<bool>>, b: Option<Vec<bool>>) -> Option<Vec<bool>
     }
 }
 
+/// What a warp holds of a source ([`Plan::context`]).
+#[derive(Clone, Copy)]
+enum Held {
+    /// The window that all the chunks take: the whole source, or a part of it that is known to hold
+    /// it when the source is still to be `read`.
+    Whole { read: bool },
+    /// The window that the chunks take, with these bytes per pixel.
+    Window(usize),
+}
+
 /// A warp set up from the sources' metadata: the output grid, type and nodata.
 struct Plan<'a> {
     srcs: Vec<Source<'a>>,
@@ -2256,7 +2267,7 @@ impl<'a> Plan<'a> {
         k: usize,
         t: &'t GenImgProj,
         o: &WarpOptions,
-        source_bytes: Option<usize>,
+        held: Held,
         lattices: &mut Vec<(usize, reach::Lattice)>,
     ) -> (WarpContext<'t>, Vec<Chunk>, Storage) {
         let s = &self.srcs[k];
@@ -2274,12 +2285,15 @@ impl<'a> Plan<'a> {
             resampling: o.resampling,
             translation,
             memory_limit: o.memory_limit,
-            resident: source_bytes.is_none(),
+            resident: matches!(held, Held::Whole { .. }),
             guessed: false,
             missed: std::sync::atomic::AtomicBool::new(false),
             bands: self.bands,
             out_bits: self.out_type.size_bytes() * 8,
-            source_bits: source_bytes.map_or(self.out_type.size_bytes() * self.bands * 8, |bytes| bytes * 8),
+            source_bits: match held {
+                Held::Whole { .. } => self.out_type.size_bytes() * self.bands * 8,
+                Held::Window(bytes) => bytes * 8,
+            },
             src_has_nodata: nodata.iter().any(Option::is_some),
             src_has_alpha: self.alpha.src_alpha.is_some(),
             dst_has_alpha: self.alpha.dst_alpha.is_some(),
@@ -2305,7 +2319,6 @@ impl<'a> Plan<'a> {
             area_tolerance: std::sync::OnceLock::new(),
         };
         ctx.guessed = !ctx.resident
-            && (self.srcs.len() == 1 || !t.requires_pointwise_source_bounds())
             && ctx.grid_invariant
             && ctx.resampling != Resampling::Sum
             && !ctx.resampling.is_area_based()
@@ -2333,18 +2346,17 @@ impl<'a> Plan<'a> {
             avoid_all_nodata: unified_multiband,
         };
         let mut chunks = Vec::new();
-        match (self.rpc_window(k, t, o), self.reach(k, &ctx, lattices)) {
+        let read = matches!(held, Held::Whole { read: true });
+        let reach = self.reach(k, &ctx, read, lattices);
+        match (self.rpc_window(k, t, o), reach) {
             (None, _) | (_, Some(None)) => {}
             (Some((x, y, w, h)), None) => ctx.collect_chunks(x, y, w, h, &mut chunks),
             (Some((x, y, w, h)), Some(Some(reach))) => {
                 // Whether warped values are moved off the nodata value can depend on the values a
                 // chunk finds in the output: they are those of the chunk GDAL warps, though only
                 // the source's part of it is warped.
-                let framed = ctx.resident
-                    && self.bands == 1
-                    && !masked
-                    && storage.first_nodata().is_some()
-                    && has_no_mask_kernel(storage.work_type, o.resampling);
+                let framed =
+                    self.bands == 1 && !masked && storage.first_nodata().is_some() && has_no_mask_kernel(storage.work_type, o.resampling);
                 if framed {
                     ctx.collect_chunks(x, y, w, h, &mut chunks);
                     chunks.retain_mut(|c| c.cut(reach.output));
@@ -2356,12 +2368,15 @@ impl<'a> Plan<'a> {
                         ctx.collect_chunks(left, top, right - left, bottom - top, &mut chunks);
                     }
                 }
-                if ctx.resident && ctx.takes_whole_source() {
-                    let (sx, sy, sw, sh) = reach.source;
-                    chunks.iter_mut().for_each(|c| (c.sx, c.sy, c.sw, c.sh) = (sx, sy, sw, sh));
-                    ctx.shared_window = Some(reach.source);
+                if ctx.resident && ctx.takes_whole_source() && !t.position_dependent() {
+                    ctx.share_window(&mut chunks, reach.source);
                 }
             }
+        }
+        // For a position-dependent datum operation, the lattice can miss samples or span the whole
+        // source even when the warp samples only a small window. Read from the exact window.
+        if read && t.position_dependent() && ctx.takes_whole_source() {
+            ctx.share_exact_window(&mut chunks);
         }
         chunks.sort_by_key(|c| (c.dy, c.dx));
         // A chunk given the whole of a source in memory looks at all of it for invalid pixels (see
@@ -2377,14 +2392,11 @@ impl<'a> Plan<'a> {
     /// mosaic, and for one source in a large output. `None` when it is not known, when a missing
     /// grid anywhere in the output refuses the warp ([`crate::crs::TransformOptions::only_best`]),
     /// and when one source reaches most of the output. `lattices` holds those of other sources of
-    /// this plan, with the source each was made for: sources in the same CRS share one.
-    fn reach(&self, k: usize, ctx: &WarpContext, lattices: &mut Vec<(usize, reach::Lattice)>) -> Option<Option<reach::Reach>> {
+    /// this plan, with the source each was made for: sources in the same CRS share one. A source
+    /// that is still to be `read` is looked at more closely ([`WarpContext::checked_reach`]).
+    fn reach(&self, k: usize, ctx: &WarpContext, read: bool, lattices: &mut Vec<(usize, reach::Lattice)>) -> Option<Option<reach::Reach>> {
         #[cfg(test)]
         if WHOLE_OUTPUT.with(std::cell::Cell::get) {
-            return None;
-        }
-        // An inverse datum operation can cross a grid or operation boundary between lattice nodes.
-        if ctx.t.requires_pointwise_source_bounds() {
             return None;
         }
         /// The pixels of an output in which finding the part of its only source costs nothing beside
@@ -2409,7 +2421,18 @@ impl<'a> Plan<'a> {
             lattices.push((k, reach::Lattice::new(ctx.t, self.grid.width, self.grid.height)));
             lattices.len() - 1
         });
-        let reach = ctx.reach(&lattices[at].1)?;
+        let lattice = &mut lattices[at].1;
+        let reach = if !ctx.t.position_dependent() {
+            ctx.reach(lattice)?
+        } else if alone {
+            return None;
+        } else {
+            let sheets = || {
+                let grids = (0..self.srcs.len()).filter(|&j| shares(j)).map(|j| &self.srcs[j].grid);
+                grids.filter_map(|g| Some((invert_gt(&g.geo_transform)?, (g.width, g.height)))).collect()
+            };
+            ctx.checked_reach(lattice, (self.grid.width, self.grid.height), self.srcs.len() - 1 - k, read, sheets)?
+        };
         (!alone || reach.is_none_or(|r| r.output.2 * r.output.3 < pixels / 4 * 3)).then_some(reach)
     }
 }
@@ -2597,14 +2620,8 @@ fn warp_data_masked(
         if let Some(c) = cancel {
             c.check()?;
         }
-        // A lazy source with a position-dependent datum operation still needs only the source
-        // windows found from the actual samples in each output chunk.
-        let source_bytes =
-            (o.grid_invariant && matches!(sources, Pixels::Readers(..)) && t.requires_pointwise_source_bounds()).then(|| {
-                let raster = &p.srcs[k].ds.raster;
-                raster.data_type.size_bytes() * raster.bands
-            });
-        let (ctx, chunks, storage) = p.context(k, t, o, source_bytes, &mut lattices);
+        let read = matches!(sources, Pixels::Readers(..));
+        let (ctx, chunks, storage) = p.context(k, t, o, Held::Whole { read }, &mut lattices);
         t.check_policy()?;
         if o.resampling == Resampling::Sum && !chunks.is_empty() && matches!(sources, Pixels::Readers(..)) {
             let (window, raster) = (window_of(&chunks), &p.srcs[k].ds.raster);
@@ -3116,7 +3133,7 @@ fn warp_reader_selected(
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = band_len(grid.width, grid.height, out_bands, out_type)?;
     let t = p.transformer(0)?;
-    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes), &mut Vec::new());
+    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Held::Window(src_bytes), &mut Vec::new());
     // Preserve exact sequential tap accumulation when writing directly to typed outputs without
     // f64 staging so integer pixels match the previous f64-staged `warp_chunks` path bit-for-bit.
     ctx.seq_accum = true;
@@ -3562,7 +3579,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let w = grid.width;
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
-    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes), &mut Vec::new());
+    let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Held::Window(src_bytes), &mut Vec::new());
     // As in `warp_reader_selected`: the values are those of a chunk warped as `f64`.
     ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;

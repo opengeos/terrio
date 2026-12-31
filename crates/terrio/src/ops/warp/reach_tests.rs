@@ -218,7 +218,7 @@ fn each_sheet_of_a_mosaic_is_warped_where_it_lies() {
             let mut pixels = 0;
             for k in 0..refs.len() {
                 let t = p.transformer(k).unwrap();
-                let (_, chunks, _) = p.context(k, &t, &o, None, &mut lattices);
+                let (_, chunks, _) = p.context(k, &t, &o, Held::Whole { read: false }, &mut lattices);
                 pixels += chunks.iter().map(|c| c.dw * c.dh).sum::<usize>();
             }
             assert_eq!(lattices.len(), 1, "the sheets share a CRS");
@@ -243,8 +243,8 @@ fn one_small_source_is_not_warped_over_a_large_output() {
         assert_eq!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?}")), 2500);
         let p = Plan::new(&[&sources[0]], &o).unwrap();
         let t = p.transformer(0).unwrap();
-        for source_bytes in [None, Some(4)] {
-            let (_, chunks, _) = p.context(0, &t, &o, source_bytes, &mut Vec::new());
+        for held in [Held::Whole { read: false }, Held::Window(4)] {
+            let (_, chunks, _) = p.context(0, &t, &o, held, &mut Vec::new());
             let pixels: usize = chunks.iter().map(|c| c.dw * c.dh).sum();
             assert!((2500..20_000).contains(&pixels), "{resampling:?}: {pixels} pixels");
         }
@@ -391,8 +391,14 @@ fn mosaic_reach_keeps_the_suggested_window_of_the_first_source() {
     same_as_over_the_whole_output(&sources, &o, "suggested first source window");
 }
 
-/// An NTv2 grid of four nodes with a constant 180-arcsecond eastward shift.
+/// [`datum_grid`] over a part of a degree.
 fn narrow_datum_grid() -> Vec<u8> {
+    datum_grid((0.38, 0.42, 0.47, 0.46), [(0.0, -180.0); 4])
+}
+
+/// An NTv2 grid of four nodes at the corners of `(west, south, east, north)`, with their shifts in
+/// arcseconds, north and west, from the south-eastern one westward, then northward.
+fn datum_grid((west, south, east, north): (f64, f64, f64, f64), shifts: [(f32, f32); 4]) -> Vec<u8> {
     fn record(bytes: &mut Vec<u8>, name: &str, value: &[u8]) {
         bytes.extend_from_slice(name.as_bytes());
         bytes.resize(bytes.len() + 8 - name.len(), b' ');
@@ -414,13 +420,13 @@ fn narrow_datum_grid() -> Vec<u8> {
         record(&mut bytes, name, value.as_bytes());
     }
     for (name, degrees) in
-        [("S_LAT", 0.42_f64), ("N_LAT", 0.46), ("E_LONG", -0.47), ("W_LONG", -0.38), ("LAT_INC", 0.46 - 0.42), ("LONG_INC", 0.47 - 0.38)]
+        [("S_LAT", south), ("N_LAT", north), ("E_LONG", -east), ("W_LONG", -west), ("LAT_INC", north - south), ("LONG_INC", east - west)]
     {
         record(&mut bytes, name, &(degrees * 3600.0_f64).to_le_bytes());
     }
     record(&mut bytes, "GS_COUNT", &4_i64.to_le_bytes());
-    for _ in 0..4 {
-        for value in [0.0_f32, -180.0, 0.0, 0.0] {
+    for (northward, westward) in shifts {
+        for value in [northward, westward, 0.0, 0.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
@@ -473,4 +479,176 @@ fn narrow_grid_shifts_away_from_every_lattice_node() {
     let window = readers[0].read[0];
     assert!(window.width * window.height < 100, "{window:?}");
     assert!(readers[1].read.is_empty());
+}
+
+/// Sheets whose datum shift comes from a grid that covers a part of them are warped where they lie,
+/// from points found once for all of them.
+#[test]
+fn sheets_shifted_by_a_grid_share_the_points_that_bound_them() {
+    let grid = "terrio_test_mosaic_shared.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let (geographic, mercator) = (SpatialRef::from_epsg(4326).unwrap(), SpatialRef::from_epsg(3857).unwrap());
+    let mut sources = sheets((4, 4), 40, (0.2, 0.6), 0.002, &shifted);
+    for s in &mut sources {
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+    }
+    for (crs, step) in [(&geographic, 0.002), (&mercator, 222.0)] {
+        for resampling in METHODS {
+            let o = WarpOptions {
+                dst_srs: Some(crs.clone()),
+                resolution: Some((step, step)),
+                dst_nodata: Nodata::Values(vec![f64::NAN]),
+                output_type: Some(DataType::F64),
+                resampling,
+                ..Default::default()
+            };
+            assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} to {crs:?}")) > 0);
+        }
+    }
+    let o = WarpOptions { dst_srs: Some(geographic.clone()), resolution: Some((0.0005, 0.0005)), ..Default::default() };
+    let plan = Plan::new(&sources.iter().collect::<Vec<_>>(), &o).unwrap();
+    let pixels = plan.grid.width * plan.grid.height;
+    let mut lattices = Vec::new();
+    for k in 0..sources.len() {
+        let t = plan.transformer(k).unwrap();
+        assert!(t.position_dependent());
+        let (_, chunks, _) = plan.context(k, &t, &o, Held::Whole { read: false }, &mut lattices);
+        let warped: usize = chunks.iter().map(|c| c.dw * c.dh).sum();
+        assert!(warped > 0 && warped < pixels / 2, "sheet {k}: {warped} of {pixels} pixels");
+    }
+    assert_eq!(lattices.len(), 1);
+}
+
+/// Sheets that are read by window give only the part that the output takes, whatever the output's
+/// size and nodata, where a grid gives their datum shift.
+#[test]
+fn sheets_shifted_by_a_grid_are_read_where_the_output_takes_them() {
+    let grid = "terrio_test_mosaic_read.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let mut sources = sheets((2, 2), 200, (0.25, 0.63), 0.001, &shifted);
+    for s in &mut sources {
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+    }
+    let refs: Vec<_> = sources.iter().collect();
+    // Around the corner that the four sheets share, across the edges of the grid.
+    let extent = Some((0.43, 0.41, 0.48, 0.45));
+    for size in [(25, 20), (250, 200)] {
+        for (nodata, only_best) in [(Nodata::Auto, false), (Nodata::Values(vec![0.0]), false), (Nodata::Auto, true)] {
+            for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Average] {
+                let o = WarpOptions {
+                    dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                    extent,
+                    size: Some(size),
+                    dst_nodata: nodata.clone(),
+                    transform_options: crate::crs::TransformOptions { only_best, ..Default::default() },
+                    resampling,
+                    ..Default::default()
+                };
+                let what = format!("{size:?} {nodata:?} {only_best} {resampling:?}");
+                let expected = whole_output(|| warp(&refs, &o)).unwrap();
+                let mut readers: Vec<_> = sources.iter().map(watched).collect();
+                let actual = warp_sources(&mut readers.iter_mut().map(|r| r as &mut dyn WarpSource).collect::<Vec<_>>(), &o).unwrap();
+                assert_eq!(bits(&actual), bits(&expected), "{what}");
+                let read: Vec<usize> = readers.iter().map(|r| r.read.iter().map(|w| w.width * w.height).sum()).collect();
+                assert!(read.iter().sum::<usize>() > 0 && read.iter().all(|n| *n < 200 * 200 / 5), "{what}: {read:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_grid_shifted_warp_reads_narrow_windows() {
+    let grid = "terrio_test_mosaic_sparse_read.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let crs = SpatialRef::from_proj4(&src_proj).unwrap();
+    let size = 256;
+    let step = 0.012 / size as f64;
+    let sources = [(0.388, 0.448), (0.8, 0.8)].map(|(x, y)| {
+        let mut s = sheet(DataType::U16, (size, size), [x, step, 0.0, y, 0.0, -step], &crs, |r, c| (1 + r + c) as f64);
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+        s
+    });
+    let options = WarpOptions {
+        dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+        extent: Some((0.0, 0.0, 1.0, 1.0)),
+        size: Some((128, 128)),
+        resampling: Resampling::Nearest,
+        error_threshold: 0.0,
+        ..Default::default()
+    };
+    let expected = whole_output(|| warp(&[&sources[0], &sources[1]], &options)).unwrap();
+    let [mut west, mut east] = sources.each_ref().map(watched);
+    let actual = warp_sources(&mut [&mut west, &mut east], &options).unwrap();
+    let actual = bits(&actual);
+    assert_eq!(actual, bits(&expected));
+    assert_eq!(actual.into_iter().filter(|&v| v != 0).count(), 4);
+    for reader in [west, east] {
+        let read: usize = reader.read.iter().map(|w| w.width * w.height).sum();
+        assert!(read > 0 && read < size * size / 2, "read {read} pixels in {:?}", reader.read);
+    }
+}
+
+/// Around a pole, the footprints have vertices on the meridians of their sides' middles, which a
+/// grid can shift alone.
+#[test]
+fn a_grid_beside_a_pole_keeps_the_sheet_that_a_footprint_takes_there() {
+    let grid = "terrio_test_mosaic_pole.gsb";
+    crate::crs::register_grid(grid, datum_grid((-45.05, 89.994, -44.9, 89.997), [(0.0, -180.0); 4]));
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let mut sources = [
+        sheet(DataType::F64, (21, 50), [-45.049, 0.002, 0.0, 90.0, 0.0, -0.002], &shifted, |_, _| 23.0),
+        sheet(DataType::F64, (4, 4), [100.0, 0.01, 0.0, 10.0, 0.0, -0.01], &shifted, |_, _| 11.0),
+    ];
+    for s in &mut sources {
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+    }
+    for resampling in [Resampling::Average, Resampling::Mode] {
+        let o = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(3413).unwrap()),
+            extent: Some((0.0, -256_000.0, 256_000.0, 0.0)),
+            size: Some((256, 256)),
+            output_type: Some(DataType::F64),
+            dst_nodata: Nodata::Values(vec![f64::NAN]),
+            resampling,
+            ..Default::default()
+        };
+        assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} at a pole")) > 0);
+    }
+}
+
+/// Beside a sheet's edge, a pixel is sampled at its exact position, which can lie on the sheet when
+/// its approximation across a grid's edge is far from it.
+#[test]
+fn a_pixel_sampled_exactly_beside_an_edge_keeps_the_sheet_it_lies_on() {
+    let grid = "terrio_test_mosaic_edge.gsb";
+    crate::crs::register_grid(grid, datum_grid((0.38, 0.42, 0.47, 0.46), [(17.0, -110.0), (21.0, -170.0), (-13.0, -185.0), (9.0, -155.0)]));
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let shifted = SpatialRef::from_proj4(&src_proj).unwrap();
+    let sources: Vec<_> = [(0.28, 0.56, 11.0), (0.40, 0.56, 17.0), (0.28, 0.44, 23.0), (0.40, 0.44, 29.0)]
+        .into_iter()
+        .map(|(x, y, value)| {
+            let mut s = sheet(DataType::F64, (60, 60), [x, 0.002, 0.0, y, 0.0, -0.002], &shifted, |_, _| value);
+            s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+            s
+        })
+        .collect();
+    for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+        let o = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            extent: Some((0.24, 0.29, 0.57, 0.58)),
+            size: Some((105, 91)),
+            output_type: Some(DataType::F64),
+            dst_nodata: Nodata::Values(vec![f64::NAN]),
+            resampling,
+            error_threshold: 0.125,
+            ..Default::default()
+        };
+        assert!(same_as_over_the_whole_output(&sources, &o, &format!("{resampling:?} beside an edge")) > 0);
+    }
 }
