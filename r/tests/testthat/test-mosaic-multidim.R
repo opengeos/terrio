@@ -113,6 +113,15 @@ test_that("tr_mosaic_multidim() writes .nc and .zarr dst with overwrite and save
 
   m_z <- tr_mosaic_multidim(list(s1), dst = paste0(out_zarr, "/"))
   expect_true(dir.exists(out_zarr))
+  if (.Platform$OS.type == "unix") {
+    # On POSIX, `\` is a literal filename character rather than a path separator:
+    # `out.zarr\` must be refused at preflight without touching sibling `out.zarr`.
+    expect_error(
+      tr_mosaic_multidim(c("missing1.nc", "missing2.nc"), dst = paste0(out_zarr, "\\"), overwrite = TRUE),
+      "\\.nc.*\\.zarr"
+    )
+    expect_equal(unname(as.array(tr_multidim(out_zarr)[["/temp"]])), matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE))
+  }
   expect_error(tr_mosaic_multidim(list(s1, s2), dst = out_zarr), "already exists")
   # Overwrite a source Zarr store itself while expanding its domain (2x2 -> 2x4) via staged replacement:
   # returned handle must read from the newly written snapshot, and old handle must be flagged stale.

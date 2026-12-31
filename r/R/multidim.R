@@ -336,7 +336,7 @@ tr_mosaic_multidim <- function(
     if (startsWith(dst, "~")) {
       dst <- path.expand(dst)
     }
-    trimmed_dst <- sub("[/\\\\]+$", "", dst)
+    trimmed_dst <- if (.Platform$OS.type == "windows") sub("[/\\\\]+$", "", dst) else sub("/+$", "", dst)
     if (nzchar(trimmed_dst)) {
       dst <- trimmed_dst
     }
@@ -402,6 +402,8 @@ tr_mosaic_multidim <- function(
     )
   }
 
+  # Clear any warnings left queued by earlier operations so `on.exit` scopes
+  # emitted warnings strictly to opening and mosaicking this call's sources.
   invisible(tr_take_warnings_impl())
   on.exit({
     for (w in tr_take_warnings_impl()) {
