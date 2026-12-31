@@ -46,6 +46,7 @@ pub mod rasterize;
 pub mod rasterout;
 pub mod sieve;
 pub mod spatial_join;
+pub mod stac;
 pub mod tile_index;
 pub mod translate;
 pub mod update;

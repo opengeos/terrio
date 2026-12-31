@@ -1,0 +1,110 @@
+"""STAC items of rasters and point clouds."""
+
+import json
+
+import numpy as np
+import pytest
+
+import terrio
+
+
+@pytest.fixture
+def raster():
+    return terrio.Raster.from_array(
+        np.arange(32, dtype="uint8").reshape(4, 8),
+        (500000, 10, 0, 4000000, 0, -10),
+        crs="EPSG:32611",
+    )
+
+
+def test_item_of_a_path_is_returned_and_written(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    out = tmp_path / "a.json"
+    item = terrio.create_stac_raster(
+        tmp_path / "a.tif", out, datetime="2024-06-01", properties={"gsd": 10}, with_proj=True
+    )
+    assert json.loads(out.read_text()) == item
+    assert item["id"] == "a"
+    assert item["properties"]["proj:shape"] == [4, 8]
+    assert item["properties"]["gsd"] == 10
+    asset = item["assets"]["data"]
+    assert asset["href"] == "./a.tif"
+    assert asset["bands"][0]["statistics"]["maximum"] == 31
+
+
+def test_statistics_are_exact_sampled_or_none(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    for stats, found in [("exact", True), ("sample", True), ("none", False)]:
+        item = terrio.create_stac_raster(tmp_path / "a.tif", datetime="2024-06-01", stats=stats)
+        assert ("statistics" in item["assets"]["data"]["bands"][0]) == found
+    with pytest.raises(terrio.InvalidArgumentError, match="exact, sample or none"):
+        terrio.create_stac_raster(tmp_path / "a.tif", datetime="2024-06-01", stats="all")
+
+
+def test_extensions_are_added_on_request(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    plain = terrio.create_stac_raster(tmp_path / "a.tif", datetime="2024-06-01")
+    assert plain["stac_extensions"] == []
+    assert list(plain["properties"]) == ["datetime"]
+    full = terrio.create_stac_raster(
+        tmp_path / "a.tif", datetime="2024-06-01", with_proj=True, with_raster=True, with_eo=True
+    )
+    assert "/projection/" in full["stac_extensions"][0]
+    assert full["properties"]["proj:code"] == "EPSG:32611"
+
+
+def test_item_of_an_open_raster_needs_its_location(raster):
+    with pytest.raises(terrio.InvalidArgumentError, match="id is empty"):
+        terrio.create_stac_raster(raster, datetime="2024-06-01")
+    item = terrio.create_stac_raster(
+        raster, id="x", asset_href="https://example.com/x.tif", datetime="2024-06-01"
+    )
+    assert item["assets"]["data"]["href"] == "https://example.com/x.tif"
+
+
+def test_a_raster_without_a_time_needs_one(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    with pytest.raises(terrio.InvalidArgumentError, match="give a datetime"):
+        terrio.create_stac_raster(tmp_path / "a.tif")
+
+
+def test_a_datetime_can_stand_for_an_interval(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    interval = {"start_datetime": "2024-01-01", "end_datetime": "2024-03-01"}
+    item = terrio.create_stac_raster(tmp_path / "a.tif", datetime="2024-02-01", **interval)
+    assert item["properties"] == {
+        "datetime": "2024-02-01T00:00:00Z",
+        "start_datetime": "2024-01-01T00:00:00Z",
+        "end_datetime": "2024-03-01T00:00:00Z",
+    }
+    item = terrio.create_stac_raster(tmp_path / "a.tif", **interval)
+    assert item["properties"]["datetime"] is None
+    with pytest.raises(terrio.InvalidArgumentError, match="both the start and the end"):
+        terrio.create_stac_raster(tmp_path / "a.tif", start_datetime="2024-01-01")
+
+
+def test_item_of_a_point_cloud(tmp_path):
+    path = tmp_path / "a.las"
+    axis = np.arange(10, dtype="float64")
+    cloud = terrio.PointCloud.from_dict(
+        {"x": 500000 + axis, "y": 4000000 + axis, "z": axis}, crs="EPSG:32617"
+    )
+    cloud.write(str(path))
+    item = terrio.create_stac_pointcloud(
+        path, datetime="2024-06-01/2024-06-02", with_pointcloud=True
+    )
+    assert item["properties"]["pc:count"] == 10
+    assert item["properties"]["pc:statistics"][2]["maximum"] == 9
+    assert item["properties"]["end_datetime"] == "2024-06-02T00:00:00Z"
+    header = terrio.create_stac_pointcloud(
+        path, datetime="2024-06-01", with_pointcloud=True, stats="none"
+    )
+    assert header["properties"]["pc:count"] == 10
+    assert "pc:statistics" not in header["properties"]
+    classified = terrio.create_stac_pointcloud(
+        path, datetime="2024-06-01", with_classification=True
+    )
+    classes = classified["properties"]["classification:classes"]
+    assert sum(c["count"] for c in classes) == item["properties"]["pc:count"]
+    plain = terrio.create_stac_pointcloud(path, datetime="2024-06-01")
+    assert list(plain["properties"]) == ["datetime"]

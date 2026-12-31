@@ -313,6 +313,15 @@ impl PointCloudFile {
         to_js(&pointcloud::info::point_cloud_info(&mut self.inner, stats.unwrap_or(false)).map_err(js_err)?)
     }
 
+    /// The STAC 1.1 Item of the point cloud at `location`, with the options of a raster's
+    /// `stacItem`, but withPointcloud, which adds the point count, dimensions and statistics, in
+    /// place of withRaster and withEo. `datetime` is by default the time of the points, or the header's creation date.
+    #[wasm_bindgen(js_name = stacItem)]
+    pub fn stac_item(&mut self, location: &str, options: JsValue) -> Result<JsValue, JsError> {
+        let options = crate::stac_item::options(&options)?;
+        to_js(&terrio::stac_item::point_cloud_stac_item(&mut self.inner, location, &options).map_err(js_err)?)
+    }
+
     /// Reads the points. `options`: `bounds`, `zRange`, `classes`, `returns`, `maxLevel`,
     /// `resolution`, `maxPoints`.
     pub fn read(&mut self, options: JsValue) -> Result<JsPointCloud, JsError> {

@@ -707,6 +707,47 @@ fn lazy_band_statistics(r: &mut LazyRaster) -> crate::Result<Vec<Option<Statisti
     Ok(acc.iter().map(StatsAcc::finish).collect())
 }
 
+/// Each band's statistics over a sample of its pixels, and the number of pixels sampled: those of the
+/// most detailed overview of at most 1024 x 1024 pixels, else of the smallest overview, else one
+/// block in every `sqrt(blocks)`. A raster of at most 1024 x 1024 pixels, or without overviews and
+/// blocks, is read whole.
+pub(crate) fn sampled_band_statistics(r: &mut LazyRaster) -> crate::Result<(Vec<Option<Statistics>>, u64)> {
+    use crate::cog::{Window, WindowOptions};
+    const SIDE: usize = 1024;
+    let (w, h) = (r.width(), r.height());
+    let small = |(w, h): (usize, usize)| w <= SIDE && h <= SIDE;
+    let sizes = r.overviews();
+    // More pixels than a 32-bit `usize` counts, in WebAssembly.
+    let area = |(w, h): (usize, usize)| w as u64 * h as u64;
+    let levels = || sizes.iter().enumerate().filter(|(_, size)| area(**size) < area((w, h)));
+    let overview = levels()
+        .filter(|(_, size)| small(**size))
+        .max_by_key(|(_, size)| area(**size))
+        .or_else(|| levels().min_by_key(|(_, size)| area(**size)));
+    let (level, windows) = match (overview, r.block_size()) {
+        _ if small((w, h)) => (None, vec![(0, 0, w, h)]),
+        (Some((i, &(ow, oh))), _) => (Some(i), (0..oh).step_by(SIDE).map(|y| (0, y, ow, SIDE.min(oh - y))).collect()),
+        (None, Some(block)) => (None, crate::histogram::sampled_blocks(w, h, block)),
+        (None, None) => (None, vec![(0, 0, w, h)]),
+    };
+    let mut acc: Vec<StatsAcc> = Vec::new();
+    let mut pixels = 0;
+    for (x, y, w, h) in windows {
+        let read = r.read_window(Window::new(x, y, w, h), &WindowOptions { overview: level, ..Default::default() })?;
+        if acc.is_empty() {
+            // An overview's nodata value may be its own.
+            acc = (1..=read.raster.bands).map(|b| StatsAcc::new(read.band_nodata(b))).collect();
+        }
+        for (b, a) in acc.iter_mut().enumerate() {
+            a.add(read.raster.band_view(b).as_slice());
+        }
+        pixels += area((w, h));
+    }
+    // A complex band's statistics are those of its real parts, as GDAL's.
+    let part = if r.is_complex() { 2 } else { 1 };
+    Ok((acc.iter().step_by(part).map(StatsAcc::finish).collect(), pixels))
+}
+
 /// GDAL's name for a data type.
 pub fn gdal_type_name(t: crate::raster::DataType) -> &'static str {
     use crate::raster::DataType as T;

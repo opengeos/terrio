@@ -14,6 +14,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(refresh_overviews, m)?)?;
     m.add_function(wrap_pyfunction!(update_raster, m)?)?;
     m.add_function(wrap_pyfunction!(validate_cog, m)?)?;
+    m.add_function(wrap_pyfunction!(create_stac_pointcloud, m)?)?;
+    m.add_function(wrap_pyfunction!(create_stac_raster, m)?)?;
     Ok(())
 }
 
@@ -65,6 +67,261 @@ fn validate_cog(
         with_warnings(py, || terrio::validate_cog_with_options(&path, &options))?
     };
     Ok((v.is_valid, v.errors, v.warnings))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stac_options<'py>(
+    py: Python<'py>,
+    id: Option<String>,
+    datetime: Option<String>,
+    start_datetime: Option<String>,
+    end_datetime: Option<String>,
+    collection: Option<String>,
+    collection_url: Option<String>,
+    properties: Option<&Bound<'py, pyo3::types::PyDict>>,
+    a_srs: Option<&str>,
+    with_proj: bool,
+    extensions: Option<Vec<String>>,
+    asset_name: &str,
+    asset_href: Option<String>,
+    asset_media_type: Option<String>,
+    asset_roles: Option<Vec<String>>,
+    stats: &str,
+    densify_geom: usize,
+    geom_precision: Option<u8>,
+) -> PyResult<terrio::stac_item::StacItemOptions> {
+    let properties = match properties {
+        Some(p) => serde_json::from_str(&py.import("json")?.call_method1("dumps", (p,))?.extract::<String>()?)
+            .map_err(|e| invalid(e.to_string()))?,
+        None => serde_json::Map::new(),
+    };
+    Ok(terrio::stac_item::StacItemOptions {
+        id,
+        datetime,
+        start_datetime,
+        end_datetime,
+        collection,
+        collection_url,
+        properties,
+        assign_srs: crate::ops::srs(a_srs)?,
+        projection: with_proj,
+        extensions: extensions.unwrap_or_default(),
+        asset_name: asset_name.into(),
+        asset_href,
+        asset_media_type,
+        asset_roles: asset_roles.unwrap_or_else(|| vec!["data".into()]),
+        statistics: stats.parse().map_err(crate::to_py)?,
+        densify: densify_geom,
+        precision: geom_precision,
+        ..Default::default()
+    })
+}
+
+/// The path of the file an item is written to.
+fn stac_output(dst: &std::path::Path) -> PyResult<&str> {
+    dst.to_str().ok_or_else(|| invalid("dst is not valid Unicode"))
+}
+
+/// Creates the STAC 1.1 Item of a point cloud (LAS, LAZ, COPC, EPT, PLY or E57): its footprint in
+/// longitude and latitude, and its date. Only the header is read, unless `with_pointcloud` asks for
+/// statistics.
+///
+/// Args:
+///     src: The path or URL of a point cloud.
+///     dst: A local file to write the item to (replaced if it exists). A local `src` path is then
+///         linked relative to it.
+///     id: The item's id. By default, the file name without its extension.
+///     datetime: The acquisition time as text: a date-time, a date or `START/END`; UTC without an
+///         offset. By default, the GPS times of the points (from a COPC header or the statistics), else the
+///         header's creation date.
+///     start_datetime: The start of the interval the data were acquired in, given with
+///         `end_datetime`. `datetime` is then one time that stands for it, by default null.
+///     end_datetime: The end of that interval. A date is its midnight, at which the day starts.
+///     collection: The id of the item's collection.
+///     collection_url: The href of the collection's link (by default, its id).
+///     properties: Further properties of the item.
+///     a_srs: The CRS of the coordinates, in place of the file's (when it has none or a wrong one).
+///         Nothing is reprojected.
+///     with_proj: Add the projection extension: the CRS, and the grid or bounds in it.
+///     with_pointcloud: Add the pointcloud extension: the point count, the dimensions and their
+///         statistics.
+///     with_classification: Add the classification extension: the number of points of each class, for
+///         which every point is read.
+///     extensions: Schema URLs of further extensions.
+///     asset_name: The key of the dataset's asset.
+///     asset_href: The asset's href.
+///     asset_media_type: The asset's media type (by default, the format's).
+///     asset_roles: The asset's roles (by default, `["data"]`).
+///     stats: With `with_pointcloud`, the statistics of each dimension: `"exact"`, from every point,
+///         or `"none"`.
+///     densify_geom: Points added along each edge of the footprint.
+///     geom_precision: Decimals to round the footprint's coordinates to.
+///
+/// Returns:
+///     dict: The item.
+///
+/// Raises:
+///     TerrioError: If the dataset cannot be read, or has no time and none is given.
+#[pyfunction]
+#[pyo3(signature = (src, dst=None, *, id=None, datetime=None, start_datetime=None, end_datetime=None, collection=None, collection_url=None, properties=None, a_srs=None, with_proj=false, with_pointcloud=false, with_classification=false, extensions=None, asset_name="data", asset_href=None, asset_media_type=None, asset_roles=None, stats="exact", densify_geom=0, geom_precision=None))]
+#[allow(clippy::too_many_arguments)]
+fn create_stac_pointcloud<'py>(
+    py: Python<'py>,
+    src: std::path::PathBuf,
+    dst: Option<std::path::PathBuf>,
+    id: Option<String>,
+    datetime: Option<String>,
+    start_datetime: Option<String>,
+    end_datetime: Option<String>,
+    collection: Option<String>,
+    collection_url: Option<String>,
+    properties: Option<&Bound<'py, pyo3::types::PyDict>>,
+    a_srs: Option<&str>,
+    with_proj: bool,
+    with_pointcloud: bool,
+    with_classification: bool,
+    extensions: Option<Vec<String>>,
+    asset_name: &str,
+    asset_href: Option<String>,
+    asset_media_type: Option<String>,
+    asset_roles: Option<Vec<String>>,
+    stats: &str,
+    densify_geom: usize,
+    geom_precision: Option<u8>,
+) -> PyResult<Bound<'py, PyAny>> {
+    use terrio::stac_item as si;
+    let mut options = stac_options(
+        py,
+        id,
+        datetime,
+        start_datetime,
+        end_datetime,
+        collection,
+        collection_url,
+        properties,
+        a_srs,
+        with_proj,
+        extensions,
+        asset_name,
+        asset_href,
+        asset_media_type,
+        asset_roles,
+        stats,
+        densify_geom,
+        geom_precision,
+    )?;
+    options.pointcloud = with_pointcloud;
+    options.classification = with_classification;
+    let src = src.to_str().ok_or_else(|| invalid("src is not valid Unicode"))?;
+    let item = match &dst {
+        Some(dst) => {
+            let dst = stac_output(dst)?;
+            with_warnings(py, || si::write_stac_pointcloud(src, dst, &options))?
+        }
+        None => with_warnings(py, || si::create_stac_pointcloud(src, &options))?,
+    };
+    py.import("json")?.call_method1("loads", (item.to_string(),))
+}
+
+/// Creates the STAC 1.1 Item of a raster, as `rio stac` does: its footprint in longitude and
+/// latitude, its date and its bands. With `stats="none"`, only the header is read.
+///
+/// Args:
+///     src: The path or URL of a raster, or an open `terrio.Raster`, which needs `id` and `asset_href`.
+///     dst: A local file to write the item to (replaced if it exists). A local `src` path is then
+///         linked relative to it.
+///     id: The item's id. By default, the file name without its extension.
+///     datetime: The acquisition time as text: a date-time, a date or `START/END`; UTC without an
+///         offset. By default, the raster's `ACQUISITIONDATETIME` or `TIFFTAG_DATETIME`.
+///     start_datetime: The start of the interval the data were acquired in, given with
+///         `end_datetime`. `datetime` is then one time that stands for it, by default null.
+///     end_datetime: The end of that interval. A date is its midnight, at which the day starts.
+///     collection: The id of the item's collection.
+///     collection_url: The href of the collection's link (by default, its id).
+///     properties: Further properties of the item.
+///     a_srs: The CRS of the coordinates, in place of the file's (when it has none or a wrong one).
+///         Nothing is reprojected.
+///     with_proj: Add the projection extension: the CRS, and the grid or bounds in it.
+///     with_raster: Add the raster extension: the bands' scale, offset and sampling.
+///     with_eo: Add the EO extension: the bands' common names and the cloud cover.
+///     extensions: Schema URLs of further extensions.
+///     asset_name: The key of the dataset's asset.
+///     asset_href: The asset's href.
+///     asset_media_type: The asset's media type (by default, the format's).
+///     asset_roles: The asset's roles (by default, `["data"]`).
+///     stats: The statistics of each band: `"exact"`, from every pixel (best for elevations);
+///         `"sample"`, from a small overview or some blocks (enough for imagery); or `"none"`.
+///     densify_geom: Points added along each edge of the footprint.
+///     geom_precision: Decimals to round the footprint's coordinates to.
+///
+/// Returns:
+///     dict: The item.
+///
+/// Raises:
+///     TerrioError: If the dataset cannot be read, or has no time and none is given.
+#[pyfunction]
+#[pyo3(signature = (src, dst=None, *, id=None, datetime=None, start_datetime=None, end_datetime=None, collection=None, collection_url=None, properties=None, a_srs=None, with_proj=false, with_raster=false, with_eo=false, extensions=None, asset_name="data", asset_href=None, asset_media_type=None, asset_roles=None, stats="exact", densify_geom=0, geom_precision=None))]
+#[allow(clippy::too_many_arguments)]
+fn create_stac_raster<'py>(
+    py: Python<'py>,
+    src: &Bound<'py, PyAny>,
+    dst: Option<std::path::PathBuf>,
+    id: Option<String>,
+    datetime: Option<String>,
+    start_datetime: Option<String>,
+    end_datetime: Option<String>,
+    collection: Option<String>,
+    collection_url: Option<String>,
+    properties: Option<&Bound<'py, pyo3::types::PyDict>>,
+    a_srs: Option<&str>,
+    with_proj: bool,
+    with_raster: bool,
+    with_eo: bool,
+    extensions: Option<Vec<String>>,
+    asset_name: &str,
+    asset_href: Option<String>,
+    asset_media_type: Option<String>,
+    asset_roles: Option<Vec<String>>,
+    stats: &str,
+    densify_geom: usize,
+    geom_precision: Option<u8>,
+) -> PyResult<Bound<'py, PyAny>> {
+    use terrio::stac_item as si;
+    let mut options = stac_options(
+        py,
+        id,
+        datetime,
+        start_datetime,
+        end_datetime,
+        collection,
+        collection_url,
+        properties,
+        a_srs,
+        with_proj,
+        extensions,
+        asset_name,
+        asset_href,
+        asset_media_type,
+        asset_roles,
+        stats,
+        densify_geom,
+        geom_precision,
+    )?;
+    options.raster = with_raster;
+    options.eo = with_eo;
+    let item = match (raster_path(src)?, &dst) {
+        (Some(path), Some(dst)) => {
+            let dst = stac_output(dst)?;
+            with_warnings(py, || si::write_stac_raster(&path, dst, &options))?
+        }
+        (Some(path), None) => with_warnings(py, || si::create_stac_raster(&path, &options))?,
+        (None, Some(_)) => return Err(invalid("writing a STAC item to dst needs the path of the raster, not a terrio.Raster")),
+        (None, None) => {
+            let mut raster = src.cast::<PyRaster>()?.borrow_mut().inner.shared();
+            with_warnings(py, || si::stac_item(&mut raster, "", &options))?
+        }
+    };
+    py.import("json")?.call_method1("loads", (item.to_string(),))
 }
 
 fn source(py: Python<'_>, src: &Bound<'_, PyAny>) -> PyResult<terrio::LazyRaster> {

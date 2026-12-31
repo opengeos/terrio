@@ -49,6 +49,7 @@ mod raster_tile;
 mod remote;
 mod render;
 mod rpftoc;
+mod stac_item;
 #[cfg(feature = "threads")]
 mod threads;
 mod tile_index;
@@ -861,6 +862,20 @@ impl Dataset {
                 let ds = terrio::Dataset::Vector(terrio::VectorDataset::new(layers.clone(), *driver));
                 to_js(&terrio::info::info(&ds, &options))
             }
+        }
+    }
+
+    /// The STAC 1.1 Item of the raster at `location` (its URL or file name, which gives the item's
+    /// default id and its asset's href). Options: id, datetime (needed unless the file records its
+    /// time), startDatetime and endDatetime, collection, collectionUrl, properties, withProj, withRaster and withEo (which add
+    /// those extensions), extensions, assetName, assetMediaType, assetRoles, stats ("exact", the
+    /// default, "sample" or "none"), densifyGeom and geomPrecision.
+    #[wasm_bindgen(js_name = stacItem)]
+    pub fn stac_item(&self, location: &str, options: JsValue) -> Result<JsValue, JsError> {
+        let options = stac_item::options(&options)?;
+        match &mut *self.inner.borrow_mut() {
+            Inner::Raster(r) => to_js(&terrio::stac_item::stac_item(r, location, &options).map_err(js_err)?),
+            Inner::Vector(..) => Err(JsError::new("a STAC item describes a raster, not a vector dataset")),
         }
     }
 

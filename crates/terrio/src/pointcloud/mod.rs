@@ -41,6 +41,8 @@ pub mod las;
 pub mod names;
 mod ply;
 mod read;
+mod stac_fields;
+pub(crate) mod stac_item;
 mod values;
 pub mod vector;
 mod vpc;

@@ -4809,6 +4809,49 @@ test("palette XML nesting fails as an error without trapping", () => {
   assert.throws(() => terrio.readColorTable("<a>".repeat(100000), "colors.qml"), /256 element levels/);
 });
 
+test("stacItem describes a raster at its location", () => {
+  const raster = terrio.createRaster(null, {size: [8, 4], burn: [7], crs: "EPSG:32611", bbox: [500000, 3999960, 500080, 4000000]});
+  const item = raster.stacItem("https://example.com/a.tif", {datetime: "2024-06-01", collection: "c", properties: {gsd: 10}, withProj: true});
+  assert.equal(item.id, "a");
+  assert.equal(item.assets.data.href, "https://example.com/a.tif");
+  assert.deepEqual(item.properties["proj:shape"], [4, 8]);
+  assert.equal(item.properties.datetime, "2024-06-01T00:00:00Z");
+  assert.equal(item.properties.gsd, 10);
+  assert.equal(item.links[0].rel, "collection");
+  assert.equal(item.assets.data.bands[0].statistics.mean, 7);
+  assert.equal(raster.stacItem("a.tif", {datetime: "2024-06-01", stats: "sample"}).assets.data.bands[0].statistics.mean, 7);
+  assert.equal(raster.stacItem("a.tif", {datetime: "2024-06-01", stats: "none"}).assets.data.bands[0].statistics, undefined);
+  const plain = raster.stacItem("a.tif", {datetime: "2024-06-01"});
+  assert.deepEqual([plain.stac_extensions, Object.keys(plain.properties)], [[], ["datetime"]]);
+  assert.throws(() => raster.stacItem("a.tif", {datetime: "2024-06-01", withPointcloud: true}), /not for rasters/);
+  const season = raster.stacItem("a.tif", {datetime: "2024-02-01", startDatetime: "2024-01-01", endDatetime: "2024-03-01"}).properties;
+  assert.deepEqual([season.datetime, season.start_datetime, season.end_datetime], ["2024-02-01T00:00:00Z", "2024-01-01T00:00:00Z", "2024-03-01T00:00:00Z"]);
+  const linked = raster.stacItem("https://example.com/a.tif?sig=x", {datetime: "2024-06-01", assetHref: "../a.tif"});
+  assert.deepEqual([linked.id, linked.assets.data.href], ["a", "../a.tif"]);
+  assert.throws(() => raster.stacItem("a.tif", {}), /give a datetime/);
+  assert.throws(() => raster.stacItem("a.tif", {unknown: true}), /unknown field/);
+  raster.free();
+});
+
+test("stacItem describes a point cloud", { skip: needs("pointcloud") }, () => {
+  const axis = Float64Array.from({length: 10}, (_, i) => i);
+  const points = terrio.pointsFromArrays({x: axis.map(v => 500000 + v), y: axis.map(v => 4000000 + v), z: axis}, "EPSG:32617");
+  const file = terrio.openPoints(points.toBytes("a.las"), "a.las");
+  const item = file.stacItem("https://example.com/a.las", {datetime: "2024-06-01", withProj: true, withPointcloud: true});
+  assert.equal(item.properties["pc:count"], 10);
+  assert.equal(item.properties["proj:code"], "EPSG:32617");
+  assert.equal(item.assets.data.type, "application/vnd.las");
+  assert.equal(item.properties["pc:statistics"][2].average, 4.5);
+  const moved = file.stacItem("a.las", {datetime: "2024-06-01", withProj: true, aSrs: "EPSG:32618"});
+  assert.equal(moved.properties["proj:code"], "EPSG:32618");
+  const classes = file.stacItem("a.las", {datetime: "2024-06-01", withClassification: true}).properties["classification:classes"];
+  assert.equal(classes.reduce((n, c) => n + c.count, 0), item.properties["pc:count"]);
+  const header = file.stacItem("a.las", {datetime: "2024-06-01", withPointcloud: true, stats: "none"});
+  assert.deepEqual([header.properties["pc:count"], header.properties["pc:statistics"]], [10, undefined]);
+  assert.deepEqual(Object.keys(file.stacItem("a.las", {datetime: "2024-06-01"}).properties), ["datetime"]);
+  file.free(); points.free();
+});
+
 test("COG validation profiles inspect uploaded block trailers", () => {
   const raster = terrio.createRaster(null, {size: [64, 64], burn: [7]});
   const bytes = raster.toBytes("input.tif", {format: "COG", compress: "DEFLATE"});
