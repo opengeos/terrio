@@ -59,11 +59,14 @@ test_that("tr_mosaic_multidim() mosaics coordinate-aligned tiles with last-wins 
   expect_true("/temp" %in% tr_arrays(m_sub))
   expect_false("/extra" %in% tr_arrays(m_sub))
 
-  # Named list of raw NetCDF buffers must NOT be confused with a single Zarr store list
+  # Named list of raw NetCDF buffers must NOT be confused with a single Zarr store list,
+  # even if an outer list label collides with a Zarr metadata filename such as `.zgroup`.
   nc_raw1 <- tr_to_bytes(tr_multidim(s1))
   nc_raw2 <- tr_to_bytes(tr_multidim(s2))
   m_named_raw <- tr_mosaic_multidim(list(first = nc_raw1, second = nc_raw2))
   expect_equal(unname(as.array(m_named_raw[["/temp"]])), expected, tolerance = 1e-12)
+  m_collision_raw <- tr_mosaic_multidim(list(.zgroup = nc_raw1, second = nc_raw2))
+  expect_equal(unname(as.array(m_collision_raw[["/temp"]])), expected, tolerance = 1e-12)
 
   # Lazy hyperslab fetching: non-intersecting tile chunk is untouched until selected
   s_clean <- .make_mdim_tile(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), x_coords = c(0, 1), y_coords = c(10, 11))
@@ -108,7 +111,7 @@ test_that("tr_mosaic_multidim() writes .nc and .zarr dst with overwrite and save
   expect_error(tr_mosaic_multidim(list(s1), dst = non_zarr_dir, overwrite = TRUE), "non-Zarr")
   expect_identical(readLines(file.path(non_zarr_dir, "keep.txt")), "keep")
 
-  m_z <- tr_mosaic_multidim(list(s1), dst = out_zarr)
+  m_z <- tr_mosaic_multidim(list(s1), dst = paste0(out_zarr, "/"))
   expect_true(dir.exists(out_zarr))
   expect_error(tr_mosaic_multidim(list(s1, s2), dst = out_zarr), "already exists")
   # Overwrite a source Zarr store itself while expanding its domain (2x2 -> 2x4) via staged replacement:
@@ -162,6 +165,9 @@ test_that("tr_mosaic_multidim() validates preflight dst, tilde paths, and single
   expect_error(tr_mosaic_multidim(ds1[["/temp"]]), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim(list(ds1[["/temp"]])), "terrio_mdim_array")
   expect_error(tr_mosaic_multidim(s1), "wrap a single input in `list\\(\\)`")
+  ws_s1 <- s1
+  ws_s1[[".zgroup"]] <- charToRaw(" \n\t{\"zarr_format\": 2}\n ")
+  expect_error(tr_mosaic_multidim(ws_s1), "wrap a single input in `list\\(\\)`")
   prefixed_s1 <- stats::setNames(s1, paste0("cube.zarr/", names(s1)))
   expect_error(tr_mosaic_multidim(prefixed_s1), "wrap a single input in `list\\(\\)`")
   expect_error(tr_mosaic_multidim("single.nc"), "wrap a single input in `list\\(\\)`")

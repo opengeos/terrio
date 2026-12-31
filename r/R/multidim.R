@@ -248,15 +248,42 @@ tr_to_zarr_store <- function(x) {
   .mdim_handle(x)$to_zarr_store()
 }
 
+.is_zarr_json_object_raw <- function(b) {
+  if (!is.raw(b) || !length(b) || any(b == as.raw(0x00))) {
+    return(FALSE)
+  }
+  if (length(b) >= 3L && identical(b[1:3], as.raw(c(0xef, 0xbb, 0xbf)))) {
+    b <- b[-(1:3)]
+  }
+  ws <- as.raw(c(0x20, 0x09, 0x0a, 0x0d))
+  non_ws <- which(!(b %in% ws))
+  if (length(non_ws) < 2L ||
+      b[non_ws[1L]] != as.raw(0x7b) ||
+      b[non_ws[length(non_ws)]] != as.raw(0x7d)) {
+    return(FALSE)
+  }
+  txt <- rawToChar(b)
+  if (!validUTF8(txt)) {
+    return(FALSE)
+  }
+  if (requireNamespace("jsonlite", quietly = TRUE)) {
+    return(tryCatch({
+      parsed <- jsonlite::fromJSON(txt, simplifyVector = FALSE)
+      is.list(parsed) && (!length(parsed) || !is.null(names(parsed)))
+    }, error = function(e) FALSE))
+  }
+  TRUE
+}
+
 .is_zarr_store_list <- function(x) {
   nms <- names(x)
-  is.list(x) &&
-    !is.data.frame(x) &&
-    length(x) > 0L &&
-    !is.null(nms) &&
-    all(!is.na(nms) & nzchar(nms)) &&
-    any(sub("^.*/", "", nms) %in% c(".zgroup", ".zarray", ".zmetadata", "zarr.json")) &&
-    all(vapply(x, is.raw, logical(1L)))
+  if (!is.list(x) || is.data.frame(x) || !length(x) ||
+      is.null(nms) || any(is.na(nms) | !nzchar(nms)) ||
+      !all(vapply(x, is.raw, logical(1L)))) {
+    return(FALSE)
+  }
+  cand_idx <- which(sub("^.*/", "", nms) %in% c(".zgroup", ".zarray", ".zmetadata", "zarr.json"))
+  length(cand_idx) > 0L && any(vapply(x[cand_idx], .is_zarr_json_object_raw, logical(1L)))
 }
 
 #' Mosaic Coordinate-Aligned Multidimensional Datasets
@@ -269,10 +296,13 @@ tr_to_zarr_store <- function(x) {
 #' @details
 #' For overlapping coordinates, the last dataset in `x` wins. When `dst` is
 #' `NULL`, reading a view (`as.array()`, [tr_isel()], [tr_slice()]) fetches only
-#' intersecting source hyperslabs. When `dst` is given, a numeric NetCDF-4
-#' (`.nc`) or Zarr v2 (`.zarr`) snapshot is written to `dst` (staged beside
-#' `dst` when `overwrite = TRUE` replaces an existing target) and returned
-#' opened lazily via [tr_multidim()].
+#' intersecting source hyperslabs. Lazy mosaics reference live sources: staged or
+#' metadata-changing replacements invalidate the mosaic and its existing views,
+#' whereas external in-place chunk edits with unchanged metadata may be visible;
+#' write a snapshot via `dst` or [tr_write()] for an independent copy. When `dst`
+#' is given, a numeric NetCDF-4 (`.nc`) or Zarr v2 (`.zarr`) snapshot is written
+#' to `dst` (staged beside `dst` when `overwrite = TRUE` replaces an existing
+#' target) and returned opened lazily via [tr_multidim()].
 #'
 #' @param x A `list` of multidimensional inputs (`terrio_mdim`, file/Zarr paths
 #'   or URLs, `raw` NetCDF/HDF5 vectors, or named `list` Zarr stores), or a
@@ -315,6 +345,10 @@ tr_mosaic_multidim <- function(
     }
     if (startsWith(dst, "~")) {
       dst <- path.expand(dst)
+    }
+    trimmed_dst <- sub("[/\\\\]+$", "", dst)
+    if (nzchar(trimmed_dst)) {
+      dst <- trimmed_dst
     }
     tr_mdim_preflight_dst_impl(dst)
     if (dir.exists(dst)) {

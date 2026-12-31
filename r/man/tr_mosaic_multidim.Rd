@@ -37,11 +37,15 @@ more (or one wrapped in \code{list()}) multidimensional datasets
 \details{
 For overlapping coordinates, the last dataset in \code{x} wins. When \code{dst}
 is \code{NULL}, reading a view (\code{as.array()}, \code{\link{tr_isel}},
-\code{\link{tr_slice}}) fetches only intersecting source hyperslabs. When
-\code{dst} is given, a numeric NetCDF-4 (\code{.nc}) or Zarr v2 (\code{.zarr})
-snapshot is written to \code{dst} (staged beside \code{dst} when
-\code{overwrite = TRUE} replaces an existing target) and returned opened lazily
-via \code{\link[=tr_multidim]{tr_multidim()}}.
+\code{\link{tr_slice}}) fetches only intersecting source hyperslabs. Lazy
+mosaics reference live sources: staged or metadata-changing replacements
+invalidate the mosaic and its existing views, whereas external in-place chunk
+edits with unchanged metadata may be visible; write a snapshot via \code{dst}
+or \code{\link[=tr_write]{tr_write()}} for an independent copy. When \code{dst}
+is given, a numeric NetCDF-4 (\code{.nc}) or Zarr v2 (\code{.zarr}) snapshot is
+written to \code{dst} (staged beside \code{dst} when \code{overwrite = TRUE}
+replaces an existing target) and returned opened lazily via
+\code{\link[=tr_multidim]{tr_multidim()}}.
 }
 \examples{
 d1 <- tempfile()
