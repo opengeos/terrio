@@ -222,8 +222,52 @@ fn small_sheets_across_the_antimeridian_take_the_resolution_of_the_others() {
     // a resolution take their extent.
     assert!(warp(&refs[1..2], &o).is_err());
     let two = warp(&[refs[1], refs[4]], &WarpOptions { resolution: Some((50000.0, 50000.0)), ..o.clone() }).unwrap();
-    assert_eq!(two.raster.rows, 34);
-    assert!((777..=802).contains(&two.raster.cols), "{}", two.raster.cols);
+    assert_eq!(size(&two), (802, 34));
+    let gt = two.geo_transform();
+    // EPSG:3857 easting at the eastern sheets' start (177.5 degrees).
+    let east = ((19_755_609.615805123 - gt[0]) / gt[1]).ceil() as usize;
+    let samples = bits(&two);
+    let (rows, _) = samples.as_chunks::<802>();
+    assert!(rows.iter().any(|row| row[..10].iter().any(|&v| v != 0)));
+    assert!(rows.iter().any(|row| row[east..].iter().any(|&v| v != 0)));
+}
+
+#[test]
+fn a_thin_sheet_keeps_its_finite_resolution_in_a_mosaic() {
+    let crs = SpatialRef::from_epsg(4326).unwrap();
+    let ordinary = sheet(DataType::F32, (15, 15), [170.0, 0.5, 0.0, 10.0, 0.0, -0.5], &crs, |_, _| 1.0);
+    let thin = sheet(DataType::F32, (15, 2), [168.0, 0.5, 0.0, 15.0, 0.0, -0.000005], &crs, |_, _| 2.0);
+    let options = WarpOptions { dst_srs: Some(SpatialRef::from_epsg(3857).unwrap()), ..Default::default() };
+    // GDAL 3.13.3 uses the thin sheet's resolution even though its natural grid has zero rows.
+    let mosaic = warp(&[&ordinary, &thin], &options).unwrap();
+    assert_eq!((mosaic.raster.cols, mosaic.raster.rows), (19, 26));
+    let expected = [18_701_674.453269962, 55_171.492582090665, 0.0, 1_689_200.1396078935, 0.0, -55_171.492582090665];
+    assert!(mosaic.geo_transform().iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", mosaic.geo_transform());
+}
+
+#[test]
+fn automatic_overviews_keep_a_thin_rotated_sheet_across_the_antimeridian() {
+    let crs = SpatialRef::from_epsg(4326).unwrap();
+    let size = (15, 15);
+    let western = sheet(DataType::F32, size, [170.0, 0.5, 0.0, 10.0, 0.0, -0.5], &crs, |y, x| (1 + x + y) as f64);
+    let mut crossing = sheet(DataType::F32, size, [177.5, 0.5, 0.0, 0.45, 0.0, -0.05], &crs, |y, x| (31 + x + y) as f64);
+    crossing.set_geo_transform([177.5, 0.5, 0.001, 0.45, 0.0, -0.05]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crossing.tif");
+    let mut mask = vec![255; size.0 * size.1];
+    mask[0] = 0;
+    let write = crate::RasterWriteOptions { overviews: vec![2], mask: Some(mask), ..Default::default() };
+    crate::write_raster_dataset(&crossing, path.to_str().unwrap(), &write).unwrap();
+    let mut western = crate::LazyRaster::from(western);
+    let mut crossing = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+    assert_eq!(crossing.overviews(), [(8, 8)]);
+    assert!(crossing.has_mask());
+    let options = WarpOptions { dst_srs: Some(SpatialRef::from_epsg(3857).unwrap()), ..Default::default() };
+    let no_overviews = WarpOptions { overview: OverviewSelection::None, ..options.clone() };
+    let expected = warp_lazy_many(&mut [&mut western, &mut crossing], &no_overviews).unwrap();
+    let actual = warp_lazy_many(&mut [&mut western, &mut crossing], &options).unwrap();
+    assert_eq!(actual.geo_transform(), expected.geo_transform());
+    assert_eq!(bits(&actual), bits(&expected));
 }
 
 #[test]
