@@ -259,7 +259,9 @@ AWS_NO_SIGN_REQUEST=YES terrio info 'ZARR:"/vsis3/hrrrzarr/sfc/20240101/20240101
 terrio translate 'ZARR:"gs://cmip6/CMIP6/CMIP/NOAA-GFDL/GFDL-CM4/historical/r1i1p1f1/Amon/tas/gr1/v20180701":/tas' tas.tif -b 1980 --srcwin 0 0 288 180
 AZURE_STORAGE_SAS_TOKEN=... terrio info 'ZARR:"az://daymeteuwest/daymet-zarr/daily/hi.zarr":/tmax'
 # ECMWF AIFS forecasts, runs of 61 lead times: one run at one of them.
-terrio info 'ZARR:"https://data.dynamical.org/ecmwf/aifs-single/forecast/latest.zarr":/temperature_2m:3990:4'
+aifs_store=$(curl -fsS https://stac.dynamical.org/ecmwf-aifs-single-forecast/collection.json \
+  | jq -er '.assets["icechunk-https"].href') &&
+  terrio info "ZARR:\"$aifs_store\":/temperature_2m:3990:4"
 ```
 
 From Python, `terrio.open_raster(url, lazy=True).read(1, window=(x, y, w, h), overview=0)`; Zarr
