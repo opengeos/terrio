@@ -25,10 +25,12 @@ use terrio::{
         polygonize::{PolygonizeOptions, polygonize},
         raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
-        rpc::{Rpc, RpcOptions, read_rpc},
+        rpc::{Rpc, RpcOptions},
         vector_clip::{ClipRegion, ClipTemplateOptions, clip as clip_vector},
         vector_filter::{WriteMode, open_layers as open_vector_layers, select_layers, write_vector_with_mode},
-        warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path, with_file_gcps},
+        warp::{
+            AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, resolve_source_warp_options, warp_lazy, warp_onto, warp_to_path,
+        },
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
@@ -192,7 +194,7 @@ fn build_warp_options(
     }
     let rpc = if !rpc_keys.is_empty() {
         let rpc_pairs = zip_pairs(rpc_keys, rpc_vals, "rpc")?;
-        Some(Rpc::from_metadata(&rpc_pairs).map_err(to_err)?)
+        Some(Rpc::from_validated_metadata(&rpc_pairs).map_err(to_err)?)
     } else {
         None
     };
@@ -277,77 +279,23 @@ fn build_warp_options(
     Ok((opts, is_vrt))
 }
 
-fn rpc_from_header(header: &terrio::RasterDataset) -> savvy::Result<Option<Rpc>> {
-    for (band, domain, items) in &header.metadata_domains {
-        if band.is_none() && domain.eq_ignore_ascii_case("RPC") && !items.is_empty() {
-            return Rpc::from_metadata(items).map(Some).map_err(to_err);
-        }
-    }
-    Ok(None)
-}
-
-fn prepare_source_warp_options_with_header(
-    header: &terrio::RasterDataset,
-    mut opts: WarpOptions,
-    force_file_rpc: bool,
-    src_path: Option<&str>,
-    in_memory_rpc: Option<Rpc>,
-) -> savvy::Result<WarpOptions> {
-    if force_file_rpc {
-        if opts.rpc.is_none() {
-            let rpc = match src_path {
-                Some(path) => match read_rpc(path).map_err(to_err)? {
-                    Some(rpc) => Some(rpc),
-                    None => rpc_from_header(header)?,
-                },
-                None => match in_memory_rpc {
-                    Some(rpc) => Some(rpc),
-                    None => rpc_from_header(header)?,
-                },
-            };
-            opts.rpc = Some(rpc.ok_or_else(|| savvy::Error::new("source raster has no RPC metadata"))?);
-        }
-        return Ok(opts);
-    }
-    if opts.gcps.is_empty() && (opts.gcp_method != GcpMethod::Auto || opts.order != 0) {
-        let gcps = if !header.gcps.is_empty() {
-            header.gcps.clone()
-        } else if let Some(path) = src_path {
-            terrio::read_gcps(path).map_err(to_err)?
-        } else {
-            Vec::new()
-        };
-        if gcps.is_empty() {
-            return Err(savvy::Error::new("source raster has no GCPs; supply `gcps` or omit `order` and `gcp_method`"));
-        }
-        opts.gcps = gcps;
-        return Ok(opts);
-    }
-    let mut resolved = with_file_gcps(&opts, src_path.unwrap_or(""), header).map_err(to_err)?.into_owned();
-    if resolved.gcps.is_empty()
-        && resolved.rpc.is_none()
-        && !resolved.geoloc
-        && resolved.geolocation.is_none()
-        && header.geolocation.is_none()
-        && header.geotransform_present == Some(false)
-        && let Some(rpc) = in_memory_rpc
-    {
-        resolved.rpc = Some(rpc);
-    }
-    Ok(resolved)
-}
-
 fn prepare_source_warp_options(r: &TrRast, opts: WarpOptions, force_file_rpc: bool) -> savvy::Result<WarpOptions> {
     let src_path = r.metadata_source_path();
     let allow_in_memory_rpc = !r.has_any_source();
     match &r.inner {
-        crate::rast::RastInner::Eager { ds, .. } => prepare_source_warp_options_with_header(ds, opts, force_file_rpc, src_path, None),
+        // Eager datasets already carry RPC domains in `ds.metadata_domains`; only lazy in-memory
+        // TIFFs (`TrRast::open_bytes(..., lazy = true)`) hold an unexpanded `RPCCoefficientTag` on `LazyRaster`.
+        crate::rast::RastInner::Eager { ds, .. } => {
+            resolve_source_warp_options(&opts, src_path, ds, None, force_file_rpc).map(std::borrow::Cow::into_owned).map_err(to_err)
+        }
         crate::rast::RastInner::Lazy { lazy, .. } => {
             let guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
             let header = guard.header();
-            let in_memory_rpc = if allow_in_memory_rpc { guard.rpc().map_err(to_err)? } else { None };
+            let embedded_rpc = if allow_in_memory_rpc { guard.rpc().map_err(to_err)? } else { None };
             drop(guard);
-            prepare_source_warp_options_with_header(&header, opts, force_file_rpc, src_path, in_memory_rpc)
+            resolve_source_warp_options(&opts, src_path, &header, embedded_rpc, force_file_rpc)
+                .map(std::borrow::Cow::into_owned)
+                .map_err(to_err)
         }
     }
 }

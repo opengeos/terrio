@@ -151,6 +151,78 @@ impl Rpc {
         })
     }
 
+    /// Parses explicit user-supplied `RPC` metadata items, requiring all 14 mandatory GDAL 3.13.3
+    /// `GDALExtractRPCInfoV2` keys (`*_OFF`, `*_SCALE`, and 20-coefficient `*_COEFF` lists),
+    /// validating finite numeric values (and non-zero `*_SCALE` denominators), and rejecting
+    /// unknown keys so typos or truncated coefficient vectors cannot fall back silently.
+    ///
+    /// # Errors
+    /// When an unknown key is supplied, a mandatory item is missing, a scalar is non-finite (or a
+    /// scale is zero), or a `*_COEFF` item does not contain 20 finite numbers.
+    pub fn from_validated_metadata(items: &[(String, String)]) -> Result<Self> {
+        const REQUIRED_SCALARS: [&str; 10] = [
+            "LINE_OFF",
+            "SAMP_OFF",
+            "LAT_OFF",
+            "LONG_OFF",
+            "HEIGHT_OFF",
+            "LINE_SCALE",
+            "SAMP_SCALE",
+            "LAT_SCALE",
+            "LONG_SCALE",
+            "HEIGHT_SCALE",
+        ];
+        const REQUIRED_COEFFS: [&str; 4] = ["LINE_NUM_COEFF", "LINE_DEN_COEFF", "SAMP_NUM_COEFF", "SAMP_DEN_COEFF"];
+        const OPTIONAL_SCALARS: [&str; 7] = ["ERR_BIAS", "ERR_RAND", "MIN_LONG", "MIN_LAT", "MAX_LONG", "MAX_LAT", "HEIGHT_DEFAULT"];
+
+        for (k, _) in items {
+            let known =
+                REQUIRED_SCALARS.iter().chain(&REQUIRED_COEFFS).chain(&OPTIONAL_SCALARS).any(|allowed| k.eq_ignore_ascii_case(allowed));
+            if !known {
+                return Err(Error::InvalidArgument(format!("unknown RPC metadata item '{k}'")));
+            }
+        }
+        let get = |k: &str| items.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+        for key in REQUIRED_SCALARS {
+            let Some(raw) = get(key) else {
+                return Err(Error::InvalidArgument(format!("missing required RPC metadata item '{key}'")));
+            };
+            let toks = tokens(raw);
+            if toks.len() != 1 {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' must be a single number, found {} tokens", toks.len())));
+            }
+            let val = toks[0]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| Error::InvalidArgument(format!("RPC item '{key}' must be a finite number")))?;
+            if key.ends_with("_SCALE") && val == 0.0 {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' must be non-zero")));
+            }
+        }
+        for key in OPTIONAL_SCALARS {
+            if let Some(raw) = get(key) {
+                let toks = tokens(raw);
+                if toks.len() != 1 || toks[0].parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
+                    return Err(Error::InvalidArgument(format!("RPC item '{key}' must be a single finite number")));
+                }
+            }
+        }
+        for key in REQUIRED_COEFFS {
+            let Some(raw) = get(key) else {
+                return Err(Error::InvalidArgument(format!("missing required RPC metadata item '{key}'")));
+            };
+            let toks = tokens(raw);
+            if toks.len() != 20 {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' requires 20 coefficients, found {}", toks.len())));
+            }
+            if toks.iter().any(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()).is_none()) {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' coefficients must be finite numbers")));
+            }
+        }
+        Self::from_metadata(items)
+    }
+
     /// Reads the 92 values of a GeoTIFF `RPCCoefficientTag`, as GDAL reads them: turned into its
     /// metadata items with 15 significant digits.
     ///

@@ -340,7 +340,10 @@ fn forced_geotransform(ds: &RasterDataset, path: &str, alone: bool) -> Result<Op
     Ok(Some(ds.geo_transform()))
 }
 
-/// Whether a raster has a geotransform, rather than the default one of pixels and lines.
+/// Whether a raster has a geotransform, rather than the default one of pixels and lines
+/// (Reference: GDAL 3.13.3; aligns with [`crate::LazyRaster::has_geo_transform`], as unreferenced
+/// drivers populate `ds.affine = Some(NO_GEOTRANSFORM)` alongside `geotransform_present = Some(false)`,
+/// while [`RasterDataset::set_geo_transform`] sets `geotransform_present = Some(true)`).
 fn has_geotransform(ds: &RasterDataset) -> bool {
     if ds.geotransform_present == Some(false) {
         return false;
@@ -3943,7 +3946,8 @@ pub(crate) fn virtual_source_overview(source: &RasterDataset, levels: &[(usize, 
     plan.select_overview(0, levels, o)
 }
 
-/// RPC coefficients stored in a dataset's `RPC` metadata domain (for example, VRT `<Metadata domain="RPC">`).
+/// RPC coefficients stored in a dataset's `RPC` metadata domain, such as VRT `<Metadata domain="RPC">`
+/// (Reference: GDAL 3.13.3 `GDALExtractRPCInfoV2`).
 fn dataset_rpc(ds: &RasterDataset) -> Result<Option<super::rpc::Rpc>> {
     for (band, domain, items) in &ds.metadata_domains {
         if band.is_none() && domain.eq_ignore_ascii_case("RPC") && !items.is_empty() {
@@ -3954,8 +3958,8 @@ fn dataset_rpc(ds: &RasterDataset) -> Result<Option<super::rpc::Rpc>> {
 }
 
 /// `o`, with the GCPs of the raster at `path` (opened as `ds`) when `o` has neither GCPs nor RPCs
-/// and the raster has no geotransform; else with its RPCs, as GDAL picks a geotransform, then
-/// GCPs, then RPCs. An empty `path` consults only `ds` (embedded GCPs and `RPC` metadata domain).
+/// and the raster has no geotransform; else with its RPCs, as GDAL 3.13.3 picks a geotransform,
+/// then GCPs, then RPCs. An empty `path` consults only `ds` (embedded GCPs and `RPC` metadata domain).
 pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) -> Result<std::borrow::Cow<'a, WarpOptions>> {
     if o.geoloc
         || o.geolocation.is_some()
@@ -3986,6 +3990,72 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
         return Ok(std::borrow::Cow::Borrowed(o));
     }
     Ok(std::borrow::Cow::Owned(WarpOptions { gcps, ..o.clone() }))
+}
+
+/// Resolves `o` against a source raster's embedded or sidecar GCPs and RPCs (Reference: GDAL 3.13.3
+/// `gdalwarp` source georeferencing selection):
+/// - When `force_rpc` is `true` (as `gdalwarp -rpc`) and `o.rpc` is `None`, reads RPCs from `path`
+///   (GeoTIFF tag or `_RPC.TXT`/`.RPB` sidecar), else `embedded_rpc`, else `ds`'s `RPC` metadata
+///   domain, returning [`Error::InvalidArgument`] when none are present.
+/// - Else when `o.gcps` is empty and a non-default GCP method or polynomial `order != 0` was
+///   requested (as `gdalwarp -order` / `-tps`), reads GCPs from `ds.gcps` else `path`, returning
+///   [`Error::InvalidArgument`] when none are present.
+/// - Else delegates to [`with_file_gcps`], falling back to `embedded_rpc` when the source has no
+///   geotransform, geolocation arrays, or GCPs.
+///
+/// # Errors
+/// When forced RPCs or GCPs are missing, or reading metadata from `path` or `ds` fails.
+pub fn resolve_source_warp_options<'a>(
+    o: &'a WarpOptions,
+    path: Option<&str>,
+    ds: &RasterDataset,
+    embedded_rpc: Option<super::rpc::Rpc>,
+    force_rpc: bool,
+) -> Result<std::borrow::Cow<'a, WarpOptions>> {
+    let path_opt = path.filter(|p| !p.is_empty());
+    if force_rpc {
+        if o.rpc.is_some() {
+            return Ok(std::borrow::Cow::Borrowed(o));
+        }
+        let rpc = match path_opt.map(super::rpc::read_rpc).transpose()?.flatten() {
+            Some(rpc) => Some(rpc),
+            None => match embedded_rpc {
+                Some(rpc) => Some(rpc),
+                None => dataset_rpc(ds)?,
+            },
+        };
+        let rpc = rpc.ok_or_else(|| Error::InvalidArgument("source raster has no RPC metadata".into()))?;
+        return Ok(std::borrow::Cow::Owned(WarpOptions { rpc: Some(rpc), ..o.clone() }));
+    }
+    if o.gcps.is_empty() && (o.gcp_method != super::gcp::GcpMethod::Auto || o.order != 0) {
+        let gcps = if !ds.gcps.is_empty() {
+            ds.gcps.clone()
+        } else if let Some(p) = path_opt {
+            crate::read_gcps(p)?
+        } else {
+            Vec::new()
+        };
+        if gcps.is_empty() {
+            return Err(Error::InvalidArgument("source raster has no GCPs; supply `gcps` or omit `order` and `gcp_method`".into()));
+        }
+        return Ok(std::borrow::Cow::Owned(WarpOptions { gcps, ..o.clone() }));
+    }
+    let resolved = with_file_gcps(o, path_opt.unwrap_or(""), ds)?;
+    if resolved.gcps.is_empty()
+        && resolved.rpc.is_none()
+        && !resolved.geoloc
+        && resolved.geolocation.is_none()
+        && ds.geolocation.is_none()
+        && resolved.homography.is_none()
+        && resolved.src_transform.is_none()
+        && !has_geotransform(ds)
+        && let Some(rpc) = embedded_rpc
+    {
+        let mut owned = resolved.into_owned();
+        owned.rpc = Some(rpc);
+        return Ok(std::borrow::Cow::Owned(owned));
+    }
+    Ok(resolved)
 }
 
 /// Whether the destination grid is the source grid shifted by whole pixels, as GDAL 3.12's

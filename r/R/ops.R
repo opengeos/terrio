@@ -773,7 +773,8 @@ tr_warp <- function(
   }
   if (is.list(rpc) && !is.data.frame(rpc)) {
     rpc <- lapply(rpc, function(v) {
-      if (is.numeric(v) && !is.logical(v) && length(v) >= 1L) {
+      if (is.numeric(v) && !is.logical(v)) {
+        if (!length(v)) stop("`rpc` numeric values cannot be empty.", call. = FALSE)
         if (any(!is.finite(v))) stop("`rpc` numeric values must be finite.", call. = FALSE)
         return(paste(format(as.double(v), digits = 17L, trim = TRUE, decimal.mark = "."), collapse = " "))
       }

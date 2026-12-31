@@ -118,7 +118,7 @@ test_that("tr_warp() distinguishes homography, TPS, and polynomial orders 1..3 o
   expect_gt(abs(as.numeric(tr_read(w_c3_val)) - as.numeric(tr_read(w_c2_val))), 0.9)
 })
 
-test_that("tr_warp() supports explicit RPC metadata, OutDec = ',' locales, ~ expansion, and transformer_options", {
+test_that("tr_warp() supports explicit RPC metadata, OutDec = ',' locales, and transformer_options", {
   m <- matrix(as.double(seq_len(100)), 10, 10, byrow = TRUE)
   r <- tr_raster(m, datatype = "float64")
 
@@ -144,40 +144,75 @@ test_that("tr_warp() supports explicit RPC metadata, OutDec = ',' locales, ~ exp
   options(old_dec)
   expect_equal(tr_read(rw_comma), tr_read(rw), tolerance = 1e-12)
 
-  # Height-dependent RPC + RPC_HEIGHT and `~`-expanded `RPC_DEM` & `dst`
+  # Height-dependent RPC + RPC_HEIGHT shifts output extent
   rpc_h <- rpc_list
   rpc_h$SAMP_NUM_COEFF <- c(0, 1, 0, 0.5, rep(0, 16))
   rw_h0 <- tr_warp(r, rpc = rpc_h, res = 0.01)
   rw_h500 <- tr_warp(r, rpc = rpc_h, res = 0.01, transformer_options = c(RPC_HEIGHT = "500"))
   expect_false(isTRUE(all.equal(as.numeric(tr_bounds(rw_h0)), as.numeric(tr_bounds(rw_h500)))))
 
-  if (.Platform$OS.type == "unix") {
-    tmp_home <- tempfile("tr_home_")
-    dir.create(tmp_home)
-    old_home <- Sys.getenv("HOME", unset = NA_character_)
-    on.exit({
-      if (is.na(old_home)) Sys.unsetenv("HOME") else Sys.setenv(HOME = old_home)
-      unlink(tmp_home, recursive = TRUE)
-    }, add = TRUE)
-    Sys.setenv(HOME = tmp_home)
-    if (identical(path.expand("~"), tmp_home)) {
-      dem_path <- file.path(tmp_home, "dem.tif")
-      tr_write(
-        tr_raster(matrix(500, 8, 8), ext = c(xmin = 9.5, ymin = 44.5, xmax = 10.5, ymax = 45.5), crs = "EPSG:4326"),
-        dem_path
-      )
-      rw_dem <- tr_warp(
-        r,
-        res = 0.01,
-        transformer_options = c(RPC_DEM = "~/dem.tif"),
-        dst = "~/warped_rpc.tif",
-        rpc = rpc_h
-      )
-      expect_true(file.exists(file.path(tmp_home, "warped_rpc.tif")))
-      expect_equal(as.numeric(tr_bounds(rw_dem)), as.numeric(tr_bounds(rw_h500)), tolerance = 1e-4)
-      expect_equal(tr_read(rw_dem), tr_read(rw_h500), tolerance = 1e-6)
-    }
+  # Malformed or incomplete explicit RPC metadata lists are rejected
+  rpc_missing <- rpc_list
+  rpc_missing$LINE_OFF <- NULL
+  expect_error(tr_warp(r, rpc = rpc_missing, res = 0.01), "LINE_OFF")
+
+  rpc_typo <- rpc_missing
+  rpc_typo$LINE_OFFS <- 5
+  expect_error(tr_warp(r, rpc = rpc_typo, res = 0.01), "LINE_OFFS")
+
+  rpc_short <- rpc_list
+  rpc_short$LINE_NUM_COEFF <- line_num[1:19]
+  expect_error(tr_warp(r, rpc = rpc_short, res = 0.01), "20 coefficients")
+
+  rpc_zero_scale <- rpc_list
+  rpc_zero_scale$LINE_SCALE <- 0
+  expect_error(tr_warp(r, rpc = rpc_zero_scale, res = 0.01), "non-zero")
+
+  rpc_empty_num <- rpc_list
+  rpc_empty_num$LINE_OFF <- numeric(0)
+  expect_error(tr_warp(r, rpc = rpc_empty_num, res = 0.01), "empty")
+})
+
+test_that("tr_warp() expands ~ in dst and RPC_DEM", {
+  skip_on_os("windows")
+  m <- matrix(as.double(seq_len(100)), 10, 10, byrow = TRUE)
+  r <- tr_raster(m, datatype = "float64")
+  rpc_h <- list(
+    LINE_OFF = 5, SAMP_OFF = 5, LAT_OFF = 45, LONG_OFF = 10, HEIGHT_OFF = 0,
+    LINE_SCALE = 5, SAMP_SCALE = 5, LAT_SCALE = 0.05, LONG_SCALE = 0.05, HEIGHT_SCALE = 500,
+    LINE_NUM_COEFF = c(0, 0, -1, rep(0, 17)),
+    LINE_DEN_COEFF = c(1, rep(0, 19)),
+    SAMP_NUM_COEFF = c(0, 1, 0, 0.5, rep(0, 16)),
+    SAMP_DEN_COEFF = c(1, rep(0, 19))
+  )
+
+  tmp_home <- tempfile("tr_home_")
+  dir.create(tmp_home)
+  old_home <- Sys.getenv("HOME", unset = NA_character_)
+  on.exit({
+    if (is.na(old_home)) Sys.unsetenv("HOME") else Sys.setenv(HOME = old_home)
+    unlink(tmp_home, recursive = TRUE)
+  }, add = TRUE)
+  Sys.setenv(HOME = tmp_home)
+  if (!identical(path.expand("~"), tmp_home)) {
+    skip("path.expand('~') cached initial HOME on this platform")
   }
+  dem_path <- file.path(tmp_home, "dem.tif")
+  tr_write(
+    tr_raster(matrix(500, 8, 8), ext = c(xmin = 9.5, ymin = 44.5, xmax = 10.5, ymax = 45.5), crs = "EPSG:4326"),
+    dem_path
+  )
+  rw_h500 <- tr_warp(r, res = 0.01, transformer_options = c(RPC_HEIGHT = "500"), rpc = rpc_h)
+  rw_dem <- tr_warp(
+    r,
+    res = 0.01,
+    transformer_options = c(RPC_DEM = "~/dem.tif"),
+    dst = "~/warped_rpc.tif",
+    rpc = rpc_h
+  )
+  expect_true(file.exists(file.path(tmp_home, "warped_rpc.tif")))
+  expect_equal(as.numeric(tr_bounds(rw_dem)), as.numeric(tr_bounds(rw_h500)), tolerance = 1e-4)
+  expect_equal(tr_read(rw_dem), tr_read(rw_h500), tolerance = 1e-6)
 })
 
 test_that("tr_warp() reads VRT GCPs, VRT RPC domains, and sidecars, and rejects stale native sources", {
