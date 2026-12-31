@@ -340,10 +340,8 @@ fn forced_geotransform(ds: &RasterDataset, path: &str, alone: bool) -> Result<Op
     Ok(Some(ds.geo_transform()))
 }
 
-/// Whether a raster has a geotransform, rather than the default one of pixels and lines
-/// (Reference: GDAL 3.13.3; aligns with [`crate::LazyRaster::has_geo_transform`], as unreferenced
-/// drivers populate `ds.affine = Some(NO_GEOTRANSFORM)` alongside `geotransform_present = Some(false)`,
-/// while [`RasterDataset::set_geo_transform`] sets `geotransform_present = Some(true)`).
+/// Whether a raster declares an affine geotransform rather than an unreferenced pixel grid
+/// (Reference: GDAL 3.13.3).
 fn has_geotransform(ds: &RasterDataset) -> bool {
     if ds.geotransform_present == Some(false) {
         return false;
@@ -3960,8 +3958,8 @@ fn dataset_rpc(ds: &RasterDataset) -> Result<Option<super::rpc::Rpc>> {
 /// `o`, with the GCPs of the raster at `path` (opened as `ds`) when `o` has neither GCPs nor RPCs
 /// and the raster has no geotransform; else with its RPCs, as GDAL 3.13.3 picks a geotransform,
 /// then GCPs, then RPCs. An empty `path` consults only `ds` (embedded GCPs and `RPC` metadata
-/// domain); an incomplete or malformed `RPC` metadata domain is ignored on this automatic path (just
-/// as `parse_rpc_file` ignores incomplete sidecars), whereas [`resolve_source_warp_options`] with
+/// domain); an incomplete or malformed `RPC` metadata domain is ignored on this automatic path (as
+/// incomplete `_RPC.TXT` sidecars are), whereas [`resolve_source_warp_options`] with
 /// `force_rpc = true` surfaces the validation error.
 pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) -> Result<std::borrow::Cow<'a, WarpOptions>> {
     if o.geoloc
@@ -4016,6 +4014,9 @@ pub fn resolve_source_warp_options<'a>(
     force_rpc: bool,
 ) -> Result<std::borrow::Cow<'a, WarpOptions>> {
     let path_opt = path.filter(|p| !p.is_empty());
+    if (force_rpc || o.rpc.is_some()) && (o.gcp_method != super::gcp::GcpMethod::Auto || o.order != 0) {
+        return Err(Error::InvalidArgument("`order` and `gcp_method` cannot be combined with `rpc`".into()));
+    }
     if force_rpc {
         if o.rpc.is_some() {
             return Ok(std::borrow::Cow::Borrowed(o));

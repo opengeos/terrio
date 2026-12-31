@@ -19,9 +19,12 @@ def _coeff_line(one_based_index: int, value: str = "1") -> str:
 
 
 def test_warp_uses_vrt_rpc_metadata_domain_when_unreferenced(tmp_path: Path) -> None:
+    """Automatic warp uses a valid VRT RPC metadata domain and ignores a truncated one."""
     raw_tif = tmp_path / "raw.tif"
     data = np.arange(1, 17, dtype="float64").reshape((1, 4, 4))
-    terrio.Raster.from_array(data).write(str(raw_tif), options={"GEOREFERENCED": "NO"})
+    terrio.Raster.from_array(data, (0.0, 1.0, 0.0, 4.0, 0.0, -1.0)).write(
+        str(raw_tif), options={"GEOREFERENCED": "NO"}
+    )
 
     rpc_items = {
         "LINE_OFF": "2",
@@ -45,12 +48,12 @@ def test_warp_uses_vrt_rpc_metadata_domain_when_unreferenced(tmp_path: Path) -> 
         f'<VRTDataset rasterXSize="4" rasterYSize="4">\n'
         f'  <Metadata domain="RPC">\n{mdi_xml}\n  </Metadata>\n'
         f'  <VRTRasterBand dataType="Float64" band="1">\n'
-        f'    <SimpleSource>\n'
+        f"    <SimpleSource>\n"
         f'      <SourceFilename relativeToVRT="1">{raw_tif.name}</SourceFilename>\n'
-        f'      <SourceBand>1</SourceBand>\n'
-        f'    </SimpleSource>\n'
-        f'  </VRTRasterBand>\n'
-        f'</VRTDataset>\n',
+        f"      <SourceBand>1</SourceBand>\n"
+        f"    </SimpleSource>\n"
+        f"  </VRTRasterBand>\n"
+        f"</VRTDataset>\n",
         encoding="utf-8",
     )
 
@@ -68,13 +71,15 @@ def test_warp_uses_vrt_rpc_metadata_domain_when_unreferenced(tmp_path: Path) -> 
         f'<VRTDataset rasterXSize="4" rasterYSize="4">\n'
         f'  <Metadata domain="RPC">\n{bad_mdi}\n  </Metadata>\n'
         f'  <VRTRasterBand dataType="Float64" band="1">\n'
-        f'    <SimpleSource>\n'
+        f"    <SimpleSource>\n"
         f'      <SourceFilename relativeToVRT="1">{raw_tif.name}</SourceFilename>\n'
-        f'      <SourceBand>1</SourceBand>\n'
-        f'    </SimpleSource>\n'
-        f'  </VRTRasterBand>\n'
-        f'</VRTDataset>\n',
+        f"      <SourceBand>1</SourceBand>\n"
+        f"    </SimpleSource>\n"
+        f"  </VRTRasterBand>\n"
+        f"</VRTDataset>\n",
         encoding="utf-8",
     )
     unreferenced_warped = terrio.warp(str(bad_vrt), ts=(4, 4))
-    assert (unreferenced_warped.width, unreferenced_warped.height) == (4, 4)
+    assert unreferenced_warped.crs is None
+    assert unreferenced_warped.bounds == (0.0, -4.0, 4.0, 0.0)
+    np.testing.assert_array_equal(unreferenced_warped.read(1), data[0])
