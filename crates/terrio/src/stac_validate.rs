@@ -14,7 +14,7 @@ use jsonschema::error::ValidationErrorKind;
 use jsonschema::{ValidationError, Validator};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// The schemas that are part of terrio, by URL without `https://`.
@@ -164,7 +164,7 @@ pub fn validate_stac_document(document: &Value, location: &str, options: &StacVa
             )));
         }
     };
-    let mut run = Run { schemas: Schemas::new(location), errors: Vec::new(), warnings: Vec::new() };
+    let mut run = Run { schemas: Schemas::new(location), unusable: HashSet::new(), errors: Vec::new(), warnings: Vec::new() };
     // What a list is of.
     let member = match kind {
         "ItemCollection" => Some("Feature"),
@@ -220,6 +220,8 @@ pub fn shown_location(location: &str) -> String {
 
 struct Run {
     schemas: Schemas,
+    /// The schemas reported as unusable, which every member of a list can declare.
+    unusable: HashSet<String>,
     errors: Vec<StacIssue>,
     warnings: Vec<StacIssue>,
 }
@@ -264,10 +266,11 @@ impl Run {
                         fail(&path, message, Some(&url));
                     }
                 }
-                Err(e) => {
+                Err(e) if self.unusable.insert(url.clone()) => {
                     let declared = if declared.is_empty() { "stac_version" } else { &declared };
                     fail(declared, format!("its schema could not be used: {e}"), Some(&url));
                 }
+                Err(_) => {}
             }
         }
     }
@@ -362,7 +365,7 @@ fn look(document: &str, href: &str) -> Look {
         return Look::Unchecked(e.to_string());
     }
     let exists = crate::stac::with_asset_read(document, href, || match &at {
-        Location::Local(path) => match std::fs::metadata(path) {
+        Location::Local(path) => match std::fs::metadata(file_uri_path(href).as_ref().unwrap_or(path)) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
@@ -379,6 +382,20 @@ fn look(document: &str, href: &str) -> Look {
         Ok(false) => Look::Missing,
         Err(e) => Look::Failed(redact_url(&e.to_string()).into_owned()),
     }
+}
+
+/// The path that a `file://` URI names.
+fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost/").map_or(rest, |_| &rest["localhost".len()..]);
+    let path = crate::vsi::listing::percent_decoded(rest.split(['?', '#']).next().unwrap_or(rest));
+    let drive = |p: &str| p.as_bytes().get(1) == Some(&b':') && p.as_bytes()[0].is_ascii_alphabetic();
+    Some(match path.strip_prefix('/') {
+        Some(p) if cfg!(windows) && drive(p) => p.into(),
+        // The host of a network share.
+        None if cfg!(windows) && !drive(&path) => format!("//{path}").into(),
+        _ => path.into(),
+    })
 }
 
 /// The schemas read for one validation, by URL.
@@ -398,8 +415,7 @@ impl Schemas {
         if let Some(known) = self.validators.get(url) {
             return known.clone();
         }
-        let base = url.trim_end_matches('#');
-        let built = self.source.get(base).and_then(|schema| {
+        let built = self.source.get(url.trim_end_matches('#')).and_then(|(schema, base)| {
             jsonschema::options()
                 .with_base_uri(base)
                 .with_retriever(self.source.clone())
@@ -420,13 +436,17 @@ impl Schemas {
 #[derive(Clone)]
 struct Source {
     document: String,
-    read: Arc<Mutex<HashMap<String, std::result::Result<Value, String>>>>,
+    read: Arc<Mutex<HashMap<String, std::result::Result<Schema, String>>>>,
 }
 
+/// A schema and where it was read from, which its relative references are resolved from: another URL
+/// than was asked for after a redirect.
+type Schema = (Value, String);
+
 impl Source {
-    fn get(&self, url: &str) -> std::result::Result<Value, String> {
+    fn get(&self, url: &str) -> std::result::Result<Schema, String> {
         if let Some(text) = builtin(url) {
-            return serde_json::from_str(text).map_err(|e| e.to_string());
+            return serde_json::from_str(text).map(|schema| (schema, url.to_string())).map_err(|e| e.to_string());
         }
         if let Some(known) = self.read.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
             return known.clone();
@@ -436,24 +456,25 @@ impl Source {
         read
     }
 
-    fn fetch(&self, url: &str) -> std::result::Result<Value, String> {
+    fn fetch(&self, url: &str) -> std::result::Result<Schema, String> {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err(format!("'{}' is not an HTTP(S) URL", quoted(url)));
         }
-        let (bytes, _) = crate::stac::with_asset_read(&self.document, url, || crate::stac::fetch_link(url))
+        let (bytes, location) = crate::stac::with_asset_read(&self.document, url, || crate::stac::fetch_link(url))
             .map_err(|e| redact_url(&e.to_string()).into_owned())?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("it is not JSON: {e}"))
+        let base = location.split('#').next().unwrap_or(&location).to_string();
+        serde_json::from_slice(&bytes).map(|schema| (schema, base)).map_err(|e| format!("it is not JSON: {e}"))
     }
 }
 
 impl jsonschema::Retrieve for Source {
     fn retrieve(&self, uri: &jsonschema::Uri<String>) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.get(uri.as_str().trim_end_matches('#'))?)
+        Ok(self.get(uri.as_str().trim_end_matches('#'))?.0)
     }
 }
 
 fn builtin(url: &str) -> Option<&'static str> {
-    let name = url.strip_prefix("https://")?;
+    let name = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
     SCHEMAS.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
 }
 
@@ -552,11 +573,11 @@ fn distance(branch: &[ValidationError<'static>], here: &str) -> (bool, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{StacValidationOptions, shown_location, validate_stac_document};
+    use super::{StacValidationOptions, builtin, file_uri_path, shown_location, validate_stac_document};
 
-    /// A server that answers every request with one byte, and the requests it was sent.
+    /// A server that gives each request, in lower case, its `answer`, and the requests it was sent.
     #[cfg(remote)]
-    fn serve() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    fn serve(answer: fn(&str) -> String) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -574,11 +595,11 @@ mod tests {
                             _ => return,
                         }
                     }
-                    requests.lock().unwrap().push(String::from_utf8_lossy(&request).to_ascii_lowercase());
+                    let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let answer = answer(&request);
+                    requests.lock().unwrap().push(request);
                     // Long enough for the other threads to ask for the other links.
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    let answer =
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
                     let _ = stream.write_all(answer.as_bytes());
                 });
             }
@@ -589,7 +610,9 @@ mod tests {
     #[cfg(remote)]
     #[test]
     fn links_are_checked_with_the_options_of_the_caller() {
-        let (url, seen) = serve();
+        let (url, seen) = serve(|_| {
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".into()
+        });
         let links: Vec<_> = (0..12).map(|i| serde_json::json!({ "rel": "child", "href": format!("{i}.json") })).collect();
         let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
         let report = crate::config::with_options(&[("GDAL_HTTP_HEADERS", "X-Scoped: yes")], || {
@@ -599,6 +622,59 @@ mod tests {
         assert_eq!((report.links_checked, report.errors, report.warnings), (Some(12), vec![], vec![]));
         let seen = seen.lock().unwrap();
         assert!(seen.len() >= 12 && seen.iter().all(|r| r.contains("x-scoped: yes")), "{seen:?}");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn schemas_are_read_through_redirects() {
+        let (url, _) = serve(|request| {
+            let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            match request.split(' ').nth(1).unwrap() {
+                "/moved.json" => "HTTP/1.1 302 Found\r\nLocation: /v2/schema.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                "/v2/schema.json" => ok(r#"{"$ref": "defs.json"}"#),
+                "/v2/defs.json" => ok(r#"{"required": ["x:field"]}"#),
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            }
+        });
+        let collection = |id: &str| {
+            serde_json::json!({
+                "type": "Collection", "stac_version": "1.1.0", "id": id, "description": "d", "license": "CC0-1.0", "links": [],
+                "extent": { "spatial": { "bbox": [[0, 0, 1, 1]] }, "temporal": { "interval": [["2024-01-01T00:00:00Z", null]] } },
+                "stac_extensions": [format!("{url}/moved.json"), format!("{url}/gone.json")],
+            })
+        };
+        let list = serde_json::json!({ "collections": [collection("a"), collection("b")] });
+        let report = validate_stac_document(&list, "", &Default::default()).unwrap();
+        let errors: Vec<_> = report.errors.iter().map(|e| (e.path.as_str(), e.message.contains("could not be used"))).collect();
+        // A schema that cannot be read is reported once.
+        assert_eq!(errors, [("collections[0]", false), ("collections[0].stac_extensions[1]", true), ("collections[1]", false)]);
+        assert!(report.errors[0].message.contains("x:field"), "{report:?}");
+    }
+
+    #[test]
+    fn schemas_of_terrio_are_known_by_either_scheme() {
+        let name = "stac-extensions.github.io/raster/v2.0.0/schema.json";
+        assert!(builtin(&format!("https://{name}")).is_some() && builtin(&format!("http://{name}")).is_some());
+    }
+
+    #[test]
+    fn file_uris_name_paths() {
+        let path = |uri: &str| file_uri_path(uri).map(|p| p.to_str().unwrap().to_string());
+        assert_eq!(path("file:///data/a%20b.tif").as_deref(), Some("/data/a b.tif"));
+        assert_eq!(path("file://localhost/data/a.tif").as_deref(), Some("/data/a.tif"));
+        assert_eq!(path("/data/a.tif"), None);
+        if cfg!(windows) {
+            assert_eq!(path("file:///C:/data/a.tif").as_deref(), Some("C:/data/a.tif"));
+            assert_eq!(path("file://server/share/a.tif").as_deref(), Some("//server/share/a.tif"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a b.json"), "{}").unwrap();
+        let folder = dir.path().to_str().unwrap().replace('\\', "/");
+        let link = |name: &str| serde_json::json!({ "rel": "child", "href": format!("file:///{}/{name}", folder.trim_start_matches('/')) });
+        let links = [link("a%20b.json"), link("gone.json")];
+        let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
+        let report = validate_stac_document(&catalog, "", &StacValidationOptions { check_links: true }).unwrap();
+        assert_eq!((report.links_checked, report.errors.len(), report.errors[0].path.as_str()), (Some(1), 1, "links[1].href"));
     }
 
     #[test]

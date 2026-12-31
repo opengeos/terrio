@@ -599,10 +599,13 @@ be read.
 
 - The schemas of STAC 1.0.0 and 1.1.0 and of the extensions that `stac raster` and `stac pointcloud`
   write (projection, raster, EO, pointcloud and classification 2.0.0) are part of terrio, so their items
-  are validated offline. Others are downloaded from the URL that the document declares; one that cannot be is an error.
+  are validated offline. Others are downloaded from the URL that the document declares, with or without
+  `--check-links`, so a document can have terrio send requests to the servers it names. One that cannot
+  be downloaded is an error, given once for a list.
 - Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
 - Newline-delimited JSON is validated as a list of its items.
-- `--check-links` also checks that each asset and link exists, local or remote, from one byte of it.
+- `--check-links` also checks that each asset and link exists, local or remote; of a remote
+  file, one byte is read.
   Links that are templates or need a request other than `GET`, such as a `POST` search, are passed over;
   those that name no file, such as `mailto:`, give a warning.
   A remote document's assets that would be read with your credentials are left unchecked, with a warning,
