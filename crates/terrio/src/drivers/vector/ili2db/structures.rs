@@ -111,7 +111,7 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize], foreign: &Foreign
     }
     while let Some((m, topic, class, ancestor)) = work.pop() {
         let at = Scope { model: &catalog.models[m], topic };
-        for attribute in class.attributes.iter().filter(|a| !a.transient) {
+        for attribute in class.attributes.iter().filter(|a| !a.transient && !a.extended) {
             let Some(found) = named(attribute).and_then(|n| catalog.model_structure(at, n)) else { continue };
             // A structure of the main model is no foreign one, but one of an imported model may hold it.
             if found.model.name == at.model.name && mains.contains(&m) {
@@ -181,7 +181,7 @@ pub(super) fn keys(
     // and belong to another topic's scope, so skip them here.
     for (i, class) in topic.classes.iter().enumerate().take(own_classes) {
         // A transient attribute is no column, and `ili2gpkg` writes no reference for it either.
-        for attribute in class.attributes.iter().filter(|a| !a.transient && !is_geometry(catalog, scope, a)) {
+        for attribute in class.attributes.iter().filter(|a| !a.transient && !a.extended && !is_geometry(catalog, scope, a)) {
             let local = target(topic, model_name, attribute);
             let other =
                 if local.is_none() && outside_of(model, topic, attribute).is_none() { foreign(catalog, scope, attribute) } else { None };
@@ -216,7 +216,7 @@ pub(super) fn keys(
     // The structures that the attributes of an association with a table have as their types.
     for (association, table) in topic.associations.iter().zip(associations) {
         let Some(table) = table else { continue };
-        for attribute in association.attributes.iter().filter(|a| !a.transient && !is_geometry(catalog, scope, a)) {
+        for attribute in association.attributes.iter().filter(|a| !a.transient && !a.extended && !is_geometry(catalog, scope, a)) {
             let Some(structure) = target(topic, model_name, attribute) else {
                 if catalog.structure_of(scope, &attribute.ty).is_some() {
                     return Err(unsupported(format_args!(
@@ -236,7 +236,7 @@ pub(super) fn keys(
         let i = own_classes + k;
         let (bm, bt) = sub.at;
         let at = Scope { model: &catalog.models[bm], topic: Some(&catalog.models[bm].topics[bt]) };
-        for attribute in sub.class.attributes.iter().filter(|a| !a.transient && !is_geometry(catalog, at, a)) {
+        for attribute in sub.class.attributes.iter().filter(|a| !a.transient && !a.extended && !is_geometry(catalog, at, a)) {
             let Some(found) = catalog.structure_of(at, &attribute.ty) else { continue };
             for j in plan.tables_holding(i) {
                 let table = names::shorten(&named[j], MAX_TABLE)?;

@@ -2598,9 +2598,10 @@ impl Catalog {
         let [value] = item.class.attributes.as_slice() else { return Ok(None) };
         let held = Scope { model: item.model, topic: item.topic };
         Ok(self.geometry_at(held, &value.ty, depth + 1)?.and_then(|g| {
-            let kind = match g.kind {
-                GeometryKind::Surface => GeometryKind::MultiSurface,
-                GeometryKind::Polyline => GeometryKind::MultiPolyline,
+            // The mapping says what the structure is: one that holds the other kind of item is not written as a geometry.
+            let kind = match (g.kind, outer.class.mapping.as_deref()) {
+                (GeometryKind::Surface, Some("MultiSurface")) => GeometryKind::MultiSurface,
+                (GeometryKind::Polyline, Some("MultiLine")) => GeometryKind::MultiPolyline,
                 _ => return None,
             };
             Some(GeometryShape { kind, ..g })
@@ -2724,12 +2725,12 @@ impl Catalog {
         }
     }
 
-    /// The type that the domain `name` has, with the place that defines it: the names inside the type are read there.
-    pub(crate) fn domain_type<'a>(&'a self, scope: Scope<'a>, name: &str) -> Option<(Scope<'a>, &'a Type)> {
-        match self.named(scope, name) {
-            Ok(Named::Domain(at, Some(ty), _)) => Some((at, ty)),
-            _ => None,
-        }
+    /// The type that the domain `name` has, with the place that defines it (the names inside the type are read there) and its
+    /// qualified name.
+    pub(crate) fn domain_type<'a>(&'a self, scope: Scope<'a>, name: &str) -> Option<(Scope<'a>, &'a Type, String)> {
+        let Ok(Named::Domain(at, Some(ty), _)) = self.named(scope, name) else { return None };
+        let Ok((Defined::Domain(own, domain), _)) = self.lookup_with_topic(scope, name) else { return None };
+        Some((at, ty, qualified(own, &domain.name)))
     }
 
     /// The values of a domain: those of the enumeration it is, with its extensions applied,

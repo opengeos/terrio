@@ -353,7 +353,9 @@ pub(super) fn table(
         let column = column_name(&attribute.name, &association.name, &mut seen, false)?;
         let mut mandatory = false;
         let (sql_type, kind) = column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?;
-        if mandatory || matches!(kind, ColumnKind::Boolean | ColumnKind::Enumeration { .. }) || matches!(attribute.ty, Type::Enumeration(_))
+        if mandatory
+            || matches!(kind, ColumnKind::Boolean(_) | ColumnKind::Enumeration { .. })
+            || matches!(attribute.ty, Type::Enumeration(_))
         {
             return Err(unsupported(format_args!("a boolean or an enumeration in an association ({path})")));
         }
@@ -389,6 +391,7 @@ pub(super) fn table(
         oid: false,
         kind: "ASSOCIATION",
         foreign_keys,
+        lead: 0,
         autoindexes,
         side: None,
         base: None,

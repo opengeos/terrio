@@ -138,22 +138,37 @@ struct CrossKeys {
     /// The classes (`Model.Topic.Class`) that extend one of another topic and have a table of their own, which the topic of the
     /// base writes: the roles that point to them refer to that table, and not to the one of the base.
     own_tables: BTreeSet<String>,
+    /// The classes that a role of another model points to and that the topic of the base may merge into its table: the second
+    /// pass knows whether it does.
+    role_targets: BTreeSet<String>,
+    /// By `Model.Topic.Class`, the columns that an embedded association of a later round adds to the table of a class.
+    classes: HashMap<String, Vec<associations::Key>>,
 }
 
 impl CrossKeys {
     fn is_empty(&self) -> bool {
-        self.topics.is_empty() && self.outside.is_empty() && self.own_tables.is_empty()
+        self.topics.is_empty()
+            && self.outside.is_empty()
+            && self.classes.is_empty()
+            && self.own_tables.is_empty()
+            && self.role_targets.is_empty()
     }
 
     /// Whether `other` holds as many columns for each structure.
     fn same_count(&self, other: &Self) -> bool {
         let count = |m: &HashMap<_, Vec<associations::Key>>| m.iter().map(|(k, v)| (format!("{k:?}"), v.len())).collect::<BTreeMap<_, _>>();
-        count(&self.topics) == count(&other.topics) && {
-            let outside = |m: &HashMap<(String, usize), Vec<associations::Key>>| {
-                m.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>()
-            };
-            outside(&self.outside) == outside(&other.outside)
-        }
+        count(&self.topics) == count(&other.topics)
+            && {
+                let by_name =
+                    |m: &HashMap<String, Vec<associations::Key>>| m.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>();
+                by_name(&self.classes) == by_name(&other.classes)
+            }
+            && {
+                let outside = |m: &HashMap<(String, usize), Vec<associations::Key>>| {
+                    m.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>()
+                };
+                outside(&self.outside) == outside(&other.outside)
+            }
     }
 }
 
@@ -271,8 +286,9 @@ fn build(
     let used_foreign = structures::used_foreign(&catalog, &mains, &foreign)?;
     let mut foreign_keys = carried.outside.clone();
     let mut topic_keys = carried.topics.clone();
-    let mut class_keys: HashMap<String, Vec<associations::Key>> = HashMap::new();
+    let mut class_keys: HashMap<String, Vec<associations::Key>> = carried.classes.clone();
     let mut own_tables: BTreeSet<String> = BTreeSet::new();
+    let mut role_targets: BTreeSet<String> = BTreeSet::new();
     let rounds: Vec<(usize, bool)> = mains
         .iter()
         .map(|&at| (at, false))
@@ -444,6 +460,21 @@ fn build(
                     .map(|i| (plan.kinds[i] != Kind::Sub).then(|| if own(i) { named[i].clone() } else { plan.table_of(i, &named) }))
                     .collect(),
             );
+            // A role of another model points to the table of its class: not to a class that is merged into the table of another.
+            for (i, class) in topic.classes.iter().enumerate().take(own_classes) {
+                let ili = names::ili(&model.name, &topic.name, &class.name);
+                let actual = if own(i) { named[i].clone() } else { plan.table_of(i, &named) };
+                if actual != named[i] && foreign.roles.values().any(|b| b.ili == ili) {
+                    // Whether the topic of the base gives it a table of its own is known in the second pass.
+                    if plan.foreign[plan.root_of(i)].is_some() && !carried.role_targets.contains(&ili) {
+                        role_targets.insert(ili);
+                    } else {
+                        return Err(unsupported(format_args!(
+                            "a role of another model that points to a class merged into the table of another ({ili})"
+                        )));
+                    }
+                }
+            }
             let mut layout = associations::layout(model, t, &plan, &roots, &foreign)?;
             for (base, key) in layout.cross.drain(..) {
                 class_keys.entry(base).or_default().push(key);
@@ -602,15 +633,12 @@ fn build(
     for name in &ancestors {
         let _ = take(name);
     }
-    if !class_keys.is_empty() {
-        return Err(unsupported("a structure of another model used by a structure of a third, or by a main model"));
-    }
     // The domains of the imported models that the tables use get a table too; the others do not.
     let used_domains: HashSet<&str> = tables
         .iter()
         .flat_map(|t| &t.columns)
         .filter_map(|c| match &c.kind {
-            ColumnKind::Enumeration { domain: Some(d), .. } => Some(d.as_str()),
+            ColumnKind::Enumeration { domain: Some(d), .. } | ColumnKind::Extension(d) => Some(d.as_str()),
             _ => None,
         })
         .collect();
@@ -671,7 +699,7 @@ fn build(
     let sources: Vec<Source> = sources.iter().map(|(name, file_name, content)| Source { name, file_name, content }).collect();
     Ok((
         (system::database(&sources, tables, members, enums, epsg)?, report),
-        CrossKeys { topics: topic_keys, outside: foreign_keys, own_tables },
+        CrossKeys { topics: topic_keys, outside: foreign_keys, own_tables, role_targets, classes: class_keys },
     ))
 }
 
@@ -795,6 +823,9 @@ fn class_table(
     // Linked tables use the type discriminator of the table they refer to.
     let typed = plan.links[root].is_none() && (!group.merged.is_empty() || !group.linked.is_empty());
     let mut columns: Vec<Column> = Vec::new();
+    // The name that each attribute got in the table, to name the column an extension narrows, and those extensions.
+    let mut declared: HashMap<(usize, String), String> = HashMap::new();
+    let mut extensions: Vec<(usize, usize, String)> = Vec::new();
     let mut enums = Vec::new();
     // A GeoPackage table has one geometry column: the first one, and a table for each of the others.
     let (mut sides, mut has_geometry) = (Vec::<ClassTable>::new(), false);
@@ -824,6 +855,22 @@ fn class_table(
     // The columns of the associations embedded in the table follow the attributes of the class they are embedded in.
     let mut foreign_keys = Vec::new();
     let mut leading = String::new();
+    let (mut leads, mut firsts) = (0, Vec::<bool>::new());
+    // The class, from `j` up, that narrows the enumeration of the attribute `name`: it has the domain of the extension.
+    let nearest = |j: usize, name: &str| {
+        std::iter::successors(Some(j), |&c| plan.parents[c]).find(|&c| {
+            classes[c].attributes.iter().any(|a| {
+                let at = owners[c];
+                let unqualified = at.model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
+                a.extended
+                    && a.name == name
+                    && matches!(
+                        column_type(catalog, at, a, "", unqualified, &mut false),
+                        Ok((_, ColumnKind::Enumeration { domain: Some(_), tree: false }))
+                    )
+            })
+        })
+    };
     let items = order.iter().flat_map(|&i| {
         let attributes = classes[i].attributes.iter().map(move |a| Item::Attribute(i, a));
         attributes.chain(keys.iter().filter(move |k| !k.last && k.holder == i).map(Item::Key))
@@ -840,19 +887,24 @@ fn class_table(
                 let null = if embedded.not_null { "NOT NULL" } else { "NULL" };
                 let declared =
                     format!("{column} INTEGER {null} CONSTRAINT {constraint} REFERENCES {} DEFERRABLE INITIALLY DEFERRED", embedded.target);
-                if embedded.first {
+                // A leading column is the first of the table: the others are one position further.
+                let position = if embedded.first {
                     leading.push_str(&format!("{declared}\n  ,"));
+                    leads += 1;
+                    leads - 1
                 } else {
                     declarations.push_str(&format!("\n  ,{declared}"));
-                }
+                    width += 1;
+                    width - 1
+                };
+                firsts.push(embedded.first);
                 foreign_keys.push(ForeignKey {
                     ili: embedded.ili.clone(),
                     column,
                     target: embedded.target.clone(),
                     index: key_index,
-                    position: width,
+                    position,
                 });
-                width += 1;
                 continue;
             }
         };
@@ -902,13 +954,13 @@ fn class_table(
             if let (_, ColumnKind::Enumeration { domain: Some(domain), tree: false }) =
                 column_type(catalog, at, attribute, &path, owner_unqualified, &mut mandatory)?
             {
-                let name = column_name(&attribute.name, of, &mut HashSet::new(), typed)?;
+                extensions.push((columns.len(), owner_at, attribute.name.clone()));
                 columns.push(Column {
                     ili: attribute.name.clone(),
                     owner,
                     subtype: None,
-                    tables: vec![tables[owner_at].clone()],
-                    name,
+                    tables: Vec::new(),
+                    name: String::new(),
                     kind: ColumnKind::Extension(domain),
                     display_name: None,
                 });
@@ -957,6 +1009,7 @@ fn class_table(
                 oid: false,
                 kind: "",
                 foreign_keys: Vec::new(),
+                lead: 0,
                 autoindexes: Vec::new(),
                 base: None,
                 side: Some(Side { parent: table.clone(), trafo: format!("{ili}:{srid}({root_ili})"), ili: format!("{ili}({root_ili})") }),
@@ -980,12 +1033,12 @@ fn class_table(
         width += 1;
         // The classes with a table that have the column: the declaring one and those below it.
         // A class that extends the attribute narrows it: its table has the domain of the extension.
-        let narrowed = |j: usize| {
-            std::iter::successors(Some(j), |&c| plan.parents[c])
-                .take_while(|&c| c != owner_at)
-                .any(|c| classes[c].attributes.iter().any(|a| a.extended && a.name == attribute.name))
-        };
-        let tables_with = shared.iter().filter(|&&j| plan.descends(j, owner_at) && !narrowed(j)).map(|&j| tables[j].clone()).collect();
+        let tables_with = shared
+            .iter()
+            .filter(|&&j| plan.descends(j, owner_at) && nearest(j, &attribute.name).is_none())
+            .map(|&j| tables[j].clone())
+            .collect();
+        declared.insert((owner_at, attribute.name.clone()), column.clone());
         columns.push(Column {
             ili: attribute.name.clone(),
             owner,
@@ -995,6 +1048,22 @@ fn class_table(
             kind,
             display_name: attribute.display_name.clone(),
         });
+    }
+    for (key, first) in foreign_keys.iter_mut().zip(&firsts) {
+        if !first {
+            key.position += leads;
+        }
+    }
+    // The column that an extension narrows is the one of the attribute it extends, in the tables that have no class between.
+    for (i, owner_at, name) in extensions {
+        let base = std::iter::successors(plan.parents[owner_at], |&c| plan.parents[c]).find_map(|c| declared.get(&(c, name.clone())));
+        let own: Vec<String> = shared
+            .iter()
+            .filter(|&&j| plan.descends(j, owner_at) && nearest(j, &name) == Some(owner_at))
+            .map(|&j| tables[j].clone())
+            .collect();
+        columns[i].name = base.cloned().unwrap_or(name);
+        columns[i].tables = if own.is_empty() { vec![tables[owner_at].clone()] } else { own };
     }
     let (fkey, index) = (
         names::first_free(&format!("{key}_T_basket_fkey"), &mut used.keys),
@@ -1038,6 +1107,7 @@ fn class_table(
             oid: uuid,
             kind: if class.is_structure { "STRUCTURE" } else { "CLASS" },
             foreign_keys,
+            lead: leads,
             autoindexes: Vec::new(),
             side: None,
             base,
@@ -1111,7 +1181,7 @@ fn column_type(
         }
         // Whole bounds give an integer, as `ili2gpkg` does, however large.
         Type::Numeric { integer, unit } => (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() }),
-        Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
+        Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean("INTERLIS.BOOLEAN".into())),
         Type::Enumeration(_) => ("TEXT(255)".into(), ColumnKind::Enumeration { domain: None, tree: false }),
         // Only the types of the predefined model, which `ili2gpkg` maps as the types they are, and the
         // enumeration domains of the model.
@@ -1119,7 +1189,7 @@ fn column_type(
             // A definition of the model hides the predefined one of the same name.
             let predefined = interlis_unqualified && !name.contains('.') && !catalog.defines(at, name);
             match (if predefined { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
-                "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
+                "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean("INTERLIS.BOOLEAN".into())),
                 "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
                 "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
                 "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
@@ -1137,12 +1207,15 @@ fn column_type(
                     }
                     // A domain that is a number, a text or a boolean is a column of that type.
                     None => {
-                        if let Some((scope, ty)) = catalog.domain_type(at, name)
+                        if let Some((scope, ty, qualified)) = catalog.domain_type(at, name)
                             && matches!(ty, Type::Numeric { .. } | Type::String { .. } | Type::Boolean)
                         {
                             let mut typed = attribute.clone();
                             typed.ty = ty.clone();
-                            return column_type(catalog, scope, &typed, path, interlis_unqualified, mandatory);
+                            *mandatory |= catalog.mandatory_domain(at, &attribute.ty);
+                            let (sql, kind) = column_type(catalog, scope, &typed, path, interlis_unqualified, mandatory)?;
+                            let kind = if let ColumnKind::Boolean(_) = kind { ColumnKind::Boolean(qualified) } else { kind };
+                            return Ok((sql, kind));
                         }
                         return Err(unsupported(format_args!(
                             "an attribute typed by a domain or a structure that is not an enumeration ({path})"
@@ -1339,6 +1412,89 @@ mod tests {
                 && r[2] == text("tipo")
                 && r[4] == text("M1.Kind2"))
         );
+    }
+
+    #[test]
+    fn ili2db_narrows_domains_and_keeps_mandatory_ones_as_ili2gpkg() {
+        // Probes Q1, Q3, Q9 and Q10 (`ili2gpkg` 5.3.1).
+        let text = |s: &str| Value::Text(s.into());
+        let props = |bytes: &[u8]| -> Vec<(String, String, String, String)> {
+            rows(bytes, "T_ILI2DB_COLUMN_PROP")
+                .iter()
+                .filter(|r| r[3] == text("ch.ehi.ili2db.enumDomain"))
+                .map(|r| {
+                    let s = |v: &Value| if let Value::Text(t) = v { t.clone() } else { String::new() };
+                    (s(&r[0]), s(&r[1]), s(&r[2]), s(&r[4]))
+                })
+                .collect()
+        };
+        let t = |a: &str, b: &str, c: &str, d: &str| (a.to_string(), b.to_string(), c.to_string(), d.to_string());
+        // A domain that is mandatory makes its column `NOT NULL`; a boolean one is its own domain, with no table of booleans.
+        let bytes = import_model(
+            "DOMAIN D = MANDATORY TEXT*5; DOMAIN B = MANDATORY BOOLEAN; DOMAIN N = MANDATORY 0 .. 9;",
+            "TOPIC T = CLASS C = x : D; y : B; z : N; END C; END T;",
+        )
+        .unwrap();
+        let sql = Db::new(bytes.clone()).unwrap().schema().unwrap().iter().find(|r| r.1 == "t_c").map(|r| r.4.clone()).unwrap();
+        assert!(sql.ends_with("\n  ,x TEXT(5) NOT NULL\n  ,y BOOLEAN NOT NULL\n  ,z INTEGER NOT NULL\n)"), "{sql}");
+        assert_eq!(props(&bytes), [t("t_c", "t_c", "y", "M.B")]);
+        // The class under the one that narrows an enumeration has the narrowed domain too, and the base column does not list them.
+        let bytes = import_model(
+            "",
+            "TOPIC T = DOMAIN K = (a, b); DOMAIN K2 EXTENDS K = (a (a1, a2)); CLASS A = x : K; END A; \
+             CLASS B EXTENDS A = x (EXTENDED) : K2; END B; CLASS C EXTENDS B = c : TEXT*3; END C; END T;",
+        )
+        .unwrap();
+        let mut found = props(&bytes);
+        found.sort();
+        assert_eq!(found, [t("t_a", "t_a", "x", "M.T.K"), t("t_a", "t_b", "x", "M.T.K2"), t("t_a", "t_c", "x", "M.T.K2")]);
+        // The narrowed column is the one the attribute has in the table, also when it is the second of two names that differ in case.
+        let bytes = import_model(
+            "",
+            "TOPIC T = DOMAIN K = (a, b); DOMAIN K2 EXTENDS K = (a (a1, a2)); CLASS A = x : TEXT*3; X : K; END A; \
+             CLASS B EXTENDS A = X (EXTENDED) : K2; END B; END T;",
+        )
+        .unwrap();
+        let mut found = props(&bytes);
+        found.sort();
+        assert_eq!(found, [t("t_a", "t_a", "x1", "M.T.K"), t("t_a", "t_b", "x1", "M.T.K2")]);
+        // A boolean that is extended keeps the domain for every table.
+        let bytes =
+            import_model("", "TOPIC T = CLASS A = f : BOOLEAN; END A; CLASS B EXTENDS A = f (EXTENDED) : MANDATORY BOOLEAN; END B; END T;")
+                .unwrap();
+        let mut found = props(&bytes);
+        found.sort();
+        assert_eq!(found, [t("t_a", "t_a", "f", "INTERLIS.BOOLEAN"), t("t_a", "t_b", "f", "INTERLIS.BOOLEAN")]);
+        // A structure that an attribute extends with itself has one column that refers to the table, not two.
+        let bytes = import_model(
+            "",
+            "TOPIC T = STRUCTURE S = s1 : TEXT*5; END S; CLASS A = s : S; END A; CLASS B EXTENDS A = s (EXTENDED) : S; END B; END T;",
+        )
+        .unwrap();
+        let sql = Db::new(bytes).unwrap().schema().unwrap().iter().find(|r| r.1 == "t_s").map(|r| r.4.clone()).unwrap();
+        assert_eq!(sql.matches("REFERENCES t_a").count(), 1, "{sql}");
+    }
+
+    #[test]
+    fn ili2db_refuses_a_role_of_another_model_to_a_class_merged_into_another_table() {
+        // `ili2gpkg` refers the role to the table of the class above, which terrio does not write for the role yet.
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="R1" VERSION="1" URI="u"/><MODEL NAME="R2" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><R1.U BID="b"/><R2.T BID="c"/></DATASECTION></TRANSFER>"#;
+        let files = vec![
+            (
+                "R1.ili".to_string(),
+                b"INTERLIS 2.3; MODEL R1 (en) AT \"u\" VERSION \"1\" = IMPORTS R2; TOPIC U = DEPENDS ON R2.T; CLASS K = k : TEXT*5; END K; \
+                  ASSOCIATION kc = k -- {0..*} K; ch (EXTERNAL) -- {0..1} R2.T.Child; END kc; END U; END R1."
+                    .to_vec(),
+            ),
+            (
+                "R2.ili".to_string(),
+                b"INTERLIS 2.3; MODEL R2 (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS Parent = p : TEXT*5; END Parent; \
+                  CLASS Child EXTENDS Parent = c : TEXT*5; END Child; END T; END R2."
+                    .to_vec(),
+            ),
+        ];
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &files).unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("R2.T.Child"), "{e}");
     }
 
     #[test]

@@ -159,7 +159,7 @@ impl Plan {
     }
 
     /// The class whose table holds `class`: itself, or the first above it that has one, or whose base is of another topic.
-    fn root_of(&self, mut class: usize) -> usize {
+    pub(super) fn root_of(&self, mut class: usize) -> usize {
         while self.kinds[class] == Kind::Super && self.parents[class].is_some() {
             class = self.parents[class].expect("a class that has a concrete base class");
         }
