@@ -6,7 +6,7 @@
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, OwnedStringSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
-    DataType, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions,
+    DataType, Gcp, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions,
     crs::{SpatialRef, TransformOptions, Transformer},
     formats::{RasterDriver, VectorDriver},
     ops::{
@@ -17,6 +17,7 @@ use terrio::{
             color_relief_to_path, dem, dem_lazy, dem_to_path,
         },
         fill_nodata::{FillNodataOptions, Interpolation, fill_nodata, fill_nodata_lazy, raster_mask, raster_mask_lazy},
+        gcp::GcpMethod,
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         mosaic::{MosaicOptions, MosaicSource, ResolutionStrategy, build_vrt, mosaic, mosaic_to_path, output_survives_a_failed_mosaic},
         overview::OverviewSelection,
@@ -24,10 +25,10 @@ use terrio::{
         polygonize::{PolygonizeOptions, polygonize},
         raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
-        rpc::RpcOptions,
+        rpc::{Rpc, RpcOptions, read_rpc},
         vector_clip::{ClipRegion, ClipTemplateOptions, clip as clip_vector},
         vector_filter::{WriteMode, open_layers as open_vector_layers, select_layers, write_vector_with_mode},
-        warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
+        warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path, with_file_gcps},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
@@ -85,6 +86,18 @@ fn build_warp_options(
     to_vals: StringSexp,
     wo_keys: StringSexp,
     wo_vals: StringSexp,
+    gcp_pixel: RealSexp,
+    gcp_line: RealSexp,
+    gcp_x: RealSexp,
+    gcp_y: RealSexp,
+    gcp_z: RealSexp,
+    gcp_id: StringSexp,
+    gcp_info: StringSexp,
+    order: i32,
+    gcp_method: &str,
+    force_file_rpc: bool,
+    rpc_keys: StringSexp,
+    rpc_vals: StringSexp,
     dst: &str,
     format: &str,
     compress: &str,
@@ -101,6 +114,9 @@ fn build_warp_options(
     let is_vrt = fmt_trimmed.eq_ignore_ascii_case("VRT") || (fmt_trimmed.is_empty() && ends_vrt);
     if ends_vrt && !is_vrt {
         return Err(savvy::Error::new("a `.vrt` output needs `format = \"VRT\"` or no format"));
+    }
+    if has_dst {
+        terrio::__private::ensure_vrt_local_output(dst, (!fmt_trimmed.is_empty()).then_some(fmt_trimmed)).map_err(to_err)?;
     }
     if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || has_creation_options) {
         return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
@@ -126,6 +142,57 @@ fn build_warp_options(
     let to_pairs = zip_pairs(to_keys, to_vals, "transformer_options")?;
     terrio::__private::check_transformer_options(to_pairs.iter().map(|(k, _)| k.as_str()), &[]).map_err(to_err)?;
     let wo_pairs = zip_pairs(wo_keys, wo_vals, "warp_options")?;
+    let has_gcps = !gcp_pixel.is_empty();
+    let has_rpc = force_file_rpc || !rpc_keys.is_empty();
+    if has_gcps && has_rpc {
+        return Err(savvy::Error::new("Specify either `gcps` or `rpc`, not both"));
+    }
+    if !(0..=3).contains(&order) {
+        return Err(savvy::Error::new("`order` must be 0, 1, 2, or 3"));
+    }
+    let gcp_method = GcpMethod::parse(gcp_method).map_err(to_err)?;
+    if has_rpc && (gcp_method != GcpMethod::Auto || order != 0) {
+        return Err(savvy::Error::new("`order` and `gcp_method` cannot be combined with `rpc`"));
+    }
+    let n_gcps = gcp_pixel.len();
+    if gcp_line.len() != n_gcps
+        || gcp_x.len() != n_gcps
+        || gcp_y.len() != n_gcps
+        || gcp_z.len() != n_gcps
+        || gcp_id.len() != n_gcps
+        || gcp_info.len() != n_gcps
+    {
+        return Err(savvy::Error::new("`gcps` columns must have equal length"));
+    }
+    let mut gcps = Vec::with_capacity(n_gcps);
+    for (i, (((((&pixel, &line), &x), &y), &z), (id, info))) in gcp_pixel
+        .iter()
+        .zip(gcp_line.iter())
+        .zip(gcp_x.iter())
+        .zip(gcp_y.iter())
+        .zip(gcp_z.iter())
+        .zip(gcp_id.iter().zip(gcp_info.iter()))
+        .enumerate()
+    {
+        if !pixel.is_finite() || !line.is_finite() || !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(savvy::Error::new("`gcps` coordinates must be finite numbers"));
+        }
+        gcps.push(Gcp {
+            id: if id.is_empty() { (i + 1).to_string() } else { id.to_string() },
+            info: info.to_string(),
+            pixel,
+            line,
+            x,
+            y,
+            z,
+        });
+    }
+    let rpc = if !rpc_keys.is_empty() {
+        let rpc_pairs = zip_pairs(rpc_keys, rpc_vals, "rpc")?;
+        Some(Rpc::from_metadata(&rpc_pairs).map_err(to_err)?)
+    } else {
+        None
+    };
     let mut opts = WarpOptions {
         src_srs: parse_srs_opt(src_crs)?,
         dst_srs: parse_srs_opt(dst_crs)?,
@@ -143,6 +210,10 @@ fn build_warp_options(
         overview: if overview.is_empty() { OverviewSelection::Auto } else { OverviewSelection::parse(overview).map_err(to_err)? },
         kernel_version: KernelVersion::parse_or_configured(if kernel_version.is_empty() { None } else { Some(kernel_version) })
             .map_err(to_err)?,
+        gcps,
+        order: order as u32,
+        gcp_method,
+        rpc,
         transform_options: TransformOptions::from_options(&to_pairs).map_err(to_err)?,
         rpc_options: RpcOptions::from_options(&to_pairs).map_err(to_err)?,
         ..Default::default()
@@ -203,6 +274,88 @@ fn build_warp_options(
     Ok((opts, is_vrt))
 }
 
+fn has_explicit_geotransform(ds: &terrio::RasterDataset) -> bool {
+    if ds.geotransform_present == Some(false) {
+        return false;
+    }
+    let default_gt = [0.0, 1.0, 0.0, ds.raster.rows as f64, 0.0, -1.0];
+    ds.affine.is_some() || ds.geotransform_present == Some(true) || ds.geo_transform() != default_gt
+}
+
+fn rpc_from_header(header: &terrio::RasterDataset) -> savvy::Result<Option<Rpc>> {
+    for (band, domain, items) in &header.metadata_domains {
+        if band.is_none() && domain.eq_ignore_ascii_case("RPC") && !items.is_empty() {
+            return Rpc::from_metadata(items).map(Some).map_err(to_err);
+        }
+    }
+    Ok(None)
+}
+
+fn prepare_source_warp_options_with_header(
+    header: &terrio::RasterDataset,
+    mut opts: WarpOptions,
+    force_file_rpc: bool,
+    src_path: Option<&str>,
+) -> savvy::Result<WarpOptions> {
+    if force_file_rpc {
+        if opts.rpc.is_none() {
+            let rpc = match src_path {
+                Some(path) => match read_rpc(path).map_err(to_err)? {
+                    Some(rpc) => Some(rpc),
+                    None => rpc_from_header(header)?,
+                },
+                None => rpc_from_header(header)?,
+            };
+            opts.rpc = Some(rpc.ok_or_else(|| savvy::Error::new("source raster has no RPC metadata"))?);
+        }
+        return Ok(opts);
+    }
+    let force_file_gcps = opts.gcps.is_empty() && (opts.gcp_method != GcpMethod::Auto || opts.order != 0);
+    if force_file_gcps {
+        let gcps = if !header.gcps.is_empty() {
+            header.gcps.clone()
+        } else if let Some(path) = src_path {
+            terrio::read_gcps(path).map_err(to_err)?
+        } else {
+            Vec::new()
+        };
+        if gcps.is_empty() {
+            return Err(savvy::Error::new("source raster has no GCPs; supply `gcps` or omit `order` and `gcp_method`"));
+        }
+        opts.gcps = gcps;
+        return Ok(opts);
+    }
+    if opts.gcps.is_empty() && opts.rpc.is_none() && header.geolocation.is_none() && !has_explicit_geotransform(header) {
+        if !header.gcps.is_empty() {
+            opts.gcps = header.gcps.clone();
+            return Ok(opts);
+        }
+        if src_path.is_none()
+            && let Some(rpc) = rpc_from_header(header)?
+        {
+            opts.rpc = Some(rpc);
+            return Ok(opts);
+        }
+    }
+    if let Some(path) = src_path {
+        return Ok(with_file_gcps(&opts, path, header).map_err(to_err)?.into_owned());
+    }
+    Ok(opts)
+}
+
+fn prepare_source_warp_options(r: &TrRast, opts: WarpOptions, force_file_rpc: bool, meta_path: &str) -> savvy::Result<WarpOptions> {
+    let src_path = r.source_path().or_else(|| (!meta_path.is_empty()).then_some(meta_path));
+    match &r.inner {
+        crate::rast::RastInner::Eager { ds } => prepare_source_warp_options_with_header(ds, opts, force_file_rpc, src_path),
+        crate::rast::RastInner::Lazy { lazy, .. } => {
+            let guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+            let header = guard.header();
+            drop(guard);
+            prepare_source_warp_options_with_header(&header, opts, force_file_rpc, src_path)
+        }
+    }
+}
+
 // Estimate uncompressed output bytes for a single-source warp without reading pixels.
 #[savvy]
 #[allow(clippy::too_many_arguments)]
@@ -231,6 +384,19 @@ pub fn tr_warp_planned_bytes_impl(
     to_vals: StringSexp,
     wo_keys: StringSexp,
     wo_vals: StringSexp,
+    gcp_pixel: RealSexp,
+    gcp_line: RealSexp,
+    gcp_x: RealSexp,
+    gcp_y: RealSexp,
+    gcp_z: RealSexp,
+    gcp_id: StringSexp,
+    gcp_info: StringSexp,
+    order: i32,
+    gcp_method: &str,
+    force_file_rpc: bool,
+    rpc_keys: StringSexp,
+    rpc_vals: StringSexp,
+    meta_path: &str,
     has_init: bool,
     cutline: Option<&TrVect>,
 ) -> savvy::Result<Sexp> {
@@ -258,6 +424,18 @@ pub fn tr_warp_planned_bytes_impl(
         to_vals,
         wo_keys,
         wo_vals,
+        gcp_pixel,
+        gcp_line,
+        gcp_x,
+        gcp_y,
+        gcp_z,
+        gcp_id,
+        gcp_info,
+        order,
+        gcp_method,
+        force_file_rpc,
+        rpc_keys,
+        rpc_vals,
         "",
         "",
         "",
@@ -267,6 +445,7 @@ pub fn tr_warp_planned_bytes_impl(
         cutline,
         has_init,
     )?;
+    let opts = prepare_source_warp_options(r, opts, force_file_rpc, meta_path)?;
     let bytes = r.dispatch(
         |ds| terrio::ops::warp::planned_output_bytes(ds, &opts).map_err(to_err),
         |g| {
@@ -310,6 +489,19 @@ pub fn tr_warp_impl(
     to_vals: StringSexp,
     wo_keys: StringSexp,
     wo_vals: StringSexp,
+    gcp_pixel: RealSexp,
+    gcp_line: RealSexp,
+    gcp_x: RealSexp,
+    gcp_y: RealSexp,
+    gcp_z: RealSexp,
+    gcp_id: StringSexp,
+    gcp_info: StringSexp,
+    order: i32,
+    gcp_method: &str,
+    force_file_rpc: bool,
+    rpc_keys: StringSexp,
+    rpc_vals: StringSexp,
+    meta_path: &str,
     dst: &str,
     format: &str,
     compress: &str,
@@ -346,6 +538,18 @@ pub fn tr_warp_impl(
         to_vals,
         wo_keys,
         wo_vals,
+        gcp_pixel,
+        gcp_line,
+        gcp_x,
+        gcp_y,
+        gcp_z,
+        gcp_id,
+        gcp_info,
+        order,
+        gcp_method,
+        force_file_rpc,
+        rpc_keys,
+        rpc_vals,
         dst,
         format,
         compress,
@@ -356,6 +560,7 @@ pub fn tr_warp_impl(
         init.is_some(),
     )?;
     opts.copy_metadata = copy_metadata;
+    let opts = prepare_source_warp_options(r, opts, force_file_rpc, meta_path)?;
     // Validate creation/write options before performing any warp work.
     let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
 
