@@ -1215,6 +1215,22 @@ pub fn suggested_grid_rpc(
     suggested_grid_with_options(width, height, GridSource::Rpc(rpc, options), &src, dst, &Default::default())
 }
 
+/// [`suggested_output_of_any_size`], refused when it is empty.
+fn suggested_warp_output(
+    t: &GenImgProj,
+    w: usize,
+    h: usize,
+    src_srs: &SpatialRef,
+    dst_srs: &SpatialRef,
+    round_up: bool,
+) -> Result<([f64; 6], usize, usize, [f64; 4])> {
+    let suggested = suggested_output_of_any_size(t, w, h, src_srs, dst_srs, round_up)?;
+    if suggested.1 == 0 || suggested.2 == 0 {
+        return Err(Error::InvalidData("the computed output size is empty".into()));
+    }
+    Ok(suggested)
+}
+
 /// GDAL's `GDALSuggestedWarpOutput2()`: the extent of the transformed source and a square pixel
 /// size that keeps the number of pixels along the diagonal. Returns the geotransform, the size and
 /// the extent `[min_x, min_y, max_x, max_y]`.
@@ -1222,7 +1238,12 @@ pub fn suggested_grid_rpc(
 /// `round_up` is GDAL's `GDAL_SWO_ROUND_UP_SIZE`, which `gdalwarp -r sum` passes so that the
 /// output covers every source pixel: the size is `ceil(n - 1e-5)` rather than `n` rounded to the
 /// nearest (GDAL 3.13.0).
-fn suggested_warp_output(
+///
+/// A small source on both sides of the antimeridian can be as wide as the world and less than a pixel
+/// high: a size is then zero and the pixel size infinite, which leaves the resolution to the other
+/// sources of a mosaic. GDAL 3.13.3 gives such a source no height, or a pixel size that is not a
+/// number.
+fn suggested_output_of_any_size(
     t: &GenImgProj,
     w: usize,
     h: usize,
@@ -1414,9 +1435,6 @@ fn suggested_warp_output(
     let size = |n: f64| if round_up { (n - 1e-5).ceil() as usize } else { (n + 0.5) as usize };
     let pixels = size((maxx - minx) / pixel);
     let lines = size((maxy - miny) / pixel);
-    if pixels == 0 || lines == 0 {
-        return Err(Error::InvalidData("the computed output size is empty".into()));
-    }
     let (mut psx, mut psy) = (pixel, pixel);
     let ratios = [0.0, 0.001, 0.01, 0.1, 1.0];
     let border_is_out = |ext: [f64; 4], right: bool, sx: f64, sy: f64| {
@@ -1432,7 +1450,8 @@ fn suggested_warp_output(
         }
         bad == 21
     };
-    for r in ratios {
+    // An axis without a pixel keeps the extent as it is.
+    for r in ratios.into_iter().filter(|_| pixels > 0) {
         let try_x = psx - psx * r / pixels as f64;
         let ext = [minx, maxy - lines as f64 * psy, minx + pixels as f64 * try_x, maxy];
         if !border_is_out(ext, true, try_x, psy) {
@@ -1440,7 +1459,7 @@ fn suggested_warp_output(
             break;
         }
     }
-    for r in ratios {
+    for r in ratios.into_iter().filter(|_| lines > 0) {
         let try_y = psy - psy * r / lines as f64;
         let ext = [minx, maxy - lines as f64 * try_y, minx + pixels as f64 * psx, maxy];
         if !border_is_out(ext, false, psx, try_y) {
@@ -1448,19 +1467,22 @@ fn suggested_warp_output(
             break;
         }
     }
-    let new_maxx = minx + pixels as f64 * psx;
+    let new_maxx = if pixels > 0 { minx + pixels as f64 * psx } else { maxx };
     if geographic_deg && ((maxx <= 180.0 && new_maxx > 180.0) || maxx == 180.0) {
         maxx = 180.0;
         psx = (maxx - minx) / pixels as f64;
     } else {
         maxx = new_maxx;
     }
-    let new_miny = maxy - lines as f64 * psy;
+    let new_miny = if lines > 0 { maxy - lines as f64 * psy } else { miny };
     if geographic_deg && miny >= -90.0 && new_miny < -90.0 {
         miny = -90.0;
         psy = (maxy - miny) / lines as f64;
     } else {
         miny = new_miny;
+    }
+    if pixels == 0 || lines == 0 {
+        (psx, psy) = (f64::INFINITY, f64::INFINITY);
     }
     Ok(([minx, psx, 0.0, maxy, 0.0, -psy], pixels, lines, [minx, miny, maxx, maxy]))
 }
@@ -1540,7 +1562,9 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
         }
         let (mut gt, mut ext) = ([0.0; 6], [0.0; 4]);
         if needs_suggested {
-            let (g, _, _, e) = suggested_warp_output(&t, s.grid.width, s.grid.height, &s.srs, dst_srs, o.resampling == Resampling::Sum)?;
+            let round_up = o.resampling == Resampling::Sum;
+            let suggested = if sources.len() == 1 { suggested_warp_output } else { suggested_output_of_any_size };
+            let (g, _, _, e) = suggested(&t, s.grid.width, s.grid.height, &s.srs, dst_srs, round_up)?;
             (gt, ext) = (g, e);
         }
         let sgt = s.grid.geo_transform;
@@ -1607,6 +1631,10 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
             max_x = gt[0] + gt[1] * pixels as f64;
             max_y = gt[3];
             min_y = gt[3] + gt[5] * lines as f64;
+            // No source gave a resolution to round the extent to.
+            if pixels == 0 || lines == 0 {
+                (max_x, min_y) = (wmax_x, wmin_y);
+            }
         }
         // As GDAL, a crop to the touched pixels takes multiples of the resolution too, unless it starts
         // from the source's pixel edges. It keeps blank borders: GDAL 3.13.3 enables the search for them

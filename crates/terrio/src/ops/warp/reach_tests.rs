@@ -205,6 +205,27 @@ fn a_mosaic_reads_of_each_sheet_what_the_output_takes() {
     }
 }
 
+/// Small sheets on both sides of the antimeridian, each as wide as the world in the output and less
+/// than a pixel high, take the resolution of the others. The expected grid is GDAL 3.13.3's
+/// (`gdalwarp -t_srs EPSG:3857` of the nine sheets).
+#[test]
+fn small_sheets_across_the_antimeridian_take_the_resolution_of_the_others() {
+    let sources = sheets((3, 3), 15, (170.0, 10.0), 0.5, &SpatialRef::from_epsg(4326).unwrap());
+    let o = WarpOptions { dst_srs: Some(SpatialRef::from_epsg(3857).unwrap()), ..Default::default() };
+    let refs: Vec<&RasterDataset> = sources.iter().collect();
+    let size = |ds: &RasterDataset| (ds.raster.cols, ds.raster.rows);
+    let whole = warp(&refs, &o).unwrap();
+    assert_eq!(size(&whole), (715, 45));
+    let expected = [-20037508.130464166, 55686.29012964919, 0.0, 1118889.9748579594, 0.0, -55686.29012964919];
+    assert!(whole.geo_transform().iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", whole.geo_transform());
+    // Alone, such a sheet gives no resolution (GDAL cannot create a 22 x 0 dataset). Two of them with
+    // a resolution take their extent.
+    assert!(warp(&refs[1..2], &o).is_err());
+    let two = warp(&[refs[1], refs[4]], &WarpOptions { resolution: Some((50000.0, 50000.0)), ..o.clone() }).unwrap();
+    assert_eq!(two.raster.rows, 34);
+    assert!((777..=802).contains(&two.raster.cols), "{}", two.raster.cols);
+}
+
 #[test]
 fn each_sheet_of_a_mosaic_is_warped_where_it_lies() {
     let utm = SpatialRef::from_epsg(32632).unwrap();
