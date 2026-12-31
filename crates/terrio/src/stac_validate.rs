@@ -415,7 +415,12 @@ impl Schemas {
         if let Some(known) = self.validators.get(url) {
             return known.clone();
         }
-        let built = self.source.get(url.trim_end_matches('#')).and_then(|(schema, base)| {
+        let schema = match url.split_once('#') {
+            // The part of a schema that the fragment names, asked for from a schema with another URL.
+            Some((_, part)) if !part.is_empty() => Ok((serde_json::json!({ "$ref": url }), "json-schema:///".to_string())),
+            _ => self.source.get(url.trim_end_matches('#')),
+        };
+        let built = schema.and_then(|(schema, base)| {
             jsonschema::options()
                 .with_base_uri(base)
                 .with_retriever(self.source.clone())
@@ -469,8 +474,28 @@ impl Source {
 
 impl jsonschema::Retrieve for Source {
     fn retrieve(&self, uri: &jsonschema::Uri<String>) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.get(uri.as_str().trim_end_matches('#'))?.0)
+        let asked = uri.as_str().trim_end_matches('#');
+        let (schema, location) = self.get(asked)?;
+        Ok(if location == asked { schema } else { with_location(schema, &location) })
     }
+}
+
+/// A schema that says where it was read from, for its relative references: the validator knows only the
+/// URL that it asked for.
+fn with_location(mut schema: Value, location: &str) -> Value {
+    if let Some(members) = schema.as_object_mut() {
+        let draft4 = members.get("$schema").and_then(Value::as_str).is_some_and(|s| s.contains("draft-04"));
+        let key = if draft4 { "id" } else { "$id" };
+        let id = match members.get(key).and_then(Value::as_str) {
+            None => Some(location.to_string()),
+            Some(id) if !id.contains(':') && !id.starts_with('#') => Some(crate::stac::resolve_href(location, id)),
+            Some(_) => None,
+        };
+        if let Some(id) = id {
+            members.insert(key.into(), id.into());
+        }
+    }
+    schema
 }
 
 fn builtin(url: &str) -> Option<&'static str> {
@@ -649,6 +674,44 @@ mod tests {
         // A schema that cannot be read is reported once.
         assert_eq!(errors, [("collections[0]", false), ("collections[0].stac_extensions[1]", true), ("collections[1]", false)]);
         assert!(report.errors[0].message.contains("x:field"), "{report:?}");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn references_and_parts_of_schemas_are_read_through_redirects() {
+        let (url, _) = serve(|request| {
+            let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            match request.split(' ').nth(1).unwrap() {
+                "/ext.json" => ok(r##"{"required": ["x:whole"], "$defs": {"part": {"$ref": "/latest/a.json"}}}"##),
+                "/latest/a.json" => {
+                    "HTTP/1.1 302 Found\r\nLocation: /v1/sub/a.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                }
+                "/v1/sub/a.json" => ok(r#"{"allOf": [{"$ref": "b.json"}]}"#),
+                "/v1/sub/b.json" => ok(r#"{"required": ["x:part"]}"#),
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            }
+        });
+        let errors = |extension: String| {
+            let catalog = serde_json::json!({
+                "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": [], "stac_extensions": [extension],
+            });
+            let report = validate_stac_document(&catalog, "", &Default::default()).unwrap();
+            report.errors.into_iter().map(|e| e.message).collect::<Vec<_>>()
+        };
+        assert_eq!(errors(format!("{url}/ext.json#/$defs/part")), ["\"x:part\" is required"]);
+        assert_eq!(errors(format!("{url}/ext.json#")), ["\"x:whole\" is required"]);
+        let missing = errors(format!("{url}/ext.json#/$defs/none"));
+        assert!(missing.len() == 1 && missing[0].contains("could not be used"), "{missing:?}");
+    }
+
+    #[test]
+    fn moved_schemas_keep_their_identifiers() {
+        let id = |schema| super::with_location(schema, "https://h/v1/a.json");
+        assert_eq!(id(serde_json::json!({}))["$id"], "https://h/v1/a.json");
+        assert_eq!(id(serde_json::json!({ "$id": "b.json" }))["$id"], "https://h/v1/b.json");
+        assert_eq!(id(serde_json::json!({ "$id": "https://x/c.json" }))["$id"], "https://x/c.json");
+        assert_eq!(id(serde_json::json!({ "$schema": "http://json-schema.org/draft-04/schema#" }))["id"], "https://h/v1/a.json");
+        assert_eq!(id(serde_json::json!(true)), true);
     }
 
     #[test]

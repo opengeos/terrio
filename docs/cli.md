@@ -613,7 +613,8 @@ be read.
 - `--json` prints an array with, for each input, `input`, `valid`, `type`, `count`, `errors`, `warnings`,
   `schemas` and `links_checked`, or for one that cannot be read or is not STAC, `input`, `valid` (false)
   and `error`.
-- Of search results in pages, the page given is validated: `next` links are not followed.
+- Of search results in pages, only the page given is validated; `--check-links` checks that its
+  `next` page exists.
 - URLs are shown with the search parameters `bbox`, `collections`, `datetime`, `ids` and `limit`; the
   values of any others, which could be credentials, are shown as `<redacted>`.
 
