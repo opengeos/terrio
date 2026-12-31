@@ -668,7 +668,7 @@ impl PyLayer {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`,
-    ///         `COVERING_BBOX_NAME` or `USE_PARQUET_GEO_TYPES`
+    ///         `COVERING_BBOX_NAME`, `USE_PARQUET_GEO_TYPES` or `GEOPARQUET_VERSION`
     ///         (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them
     ///         without the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
@@ -721,7 +721,7 @@ impl PyLayer {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`,
-    ///         `COVERING_BBOX_NAME` or `USE_PARQUET_GEO_TYPES`
+    ///         `COVERING_BBOX_NAME`, `USE_PARQUET_GEO_TYPES` or `GEOPARQUET_VERSION`
     ///         (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them
     ///         without the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
@@ -854,7 +854,7 @@ impl PyVectorDataset {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`,
-    ///         `COVERING_BBOX_NAME` or `USE_PARQUET_GEO_TYPES`
+    ///         `COVERING_BBOX_NAME`, `USE_PARQUET_GEO_TYPES` or `GEOPARQUET_VERSION`
     ///         (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them
     ///         without the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises

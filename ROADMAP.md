@@ -384,7 +384,7 @@ Command-group progress:
       GTiff and COG writers support packed unsigned samples, with compatible copies retaining
       stored bit widths, including selected overviews (#711, #860).
 - [x] Vector: Shapefile (with `.prj`, `.cpg` and zipped), FlatGeobuf (with its spatial index),
-      GeoParquet 1.1 (with bounding-box filtering), CSV with point or WKT columns, XLSX as GDAL's
+      GeoParquet 1.1 and 2.0 (with bounding-box filtering), CSV with point or WKT columns, XLSX as GDAL's
       driver reads and writes it.
 - [ ] XLSX layer layout options across Rust, CLI/MCP, Python and JavaScript/WASM,
       and a Rust workbook model beyond GDAL; `Workbook::add_layer` still needs

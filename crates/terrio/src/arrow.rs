@@ -1295,7 +1295,7 @@ pub fn write_geoparquet(
     options: &crate::VectorWriteOptions,
     mode: crate::ops::vector_filter::WriteMode,
 ) -> Result<bool> {
-    use crate::drivers::vector::{geoparquet_stored::StoredColumns, parquet_options::ParquetGeometryEncoding, profile};
+    use crate::drivers::vector::{geoparquet_stored::StoredColumns, parquet_options::ParquetGeometryEncoding};
     use crate::formats::VectorDriver;
     use crate::ops::vector_filter::{WriteMode, check_write_mode, overwrite_replaces_file};
     use crate::ops::vector_geom::{SortMethod, sorted};
@@ -1356,8 +1356,7 @@ pub fn write_geoparquet(
         // The `geo` metadata lists the types in the order of the input.
         if write.parquet.geometry_encoding == ParquetGeometryEncoding::Wkb {
             for g in features.iter().filter_map(|f| f.geometry.as_ref()) {
-                let (z, m) = crate::vector::geometry_dims(g);
-                profile::add_type_name(&mut stored.type_names, g.geom_type(), z, m);
+                write.parquet.add_listed_type(&mut stored.type_names, g);
             }
         }
         if !stored.write_in_any_order()? {

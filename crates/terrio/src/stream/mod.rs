@@ -4532,8 +4532,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
                 check_held(held.saturating_add(stored.bytes().saturating_mul(2)), count, crate::usable_memory())?;
                 if options.write.parquet.geometry_encoding == Default::default() {
                     for g in c.features.iter().filter_map(|f| f.geometry.as_ref()) {
-                        let (z, m) = crate::vector::geometry_dims(g);
-                        crate::drivers::vector::profile::add_type_name(&mut stored.type_names, g.geom_type(), z, m);
+                        options.write.parquet.add_listed_type(&mut stored.type_names, g);
                     }
                 }
             }
