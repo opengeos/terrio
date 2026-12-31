@@ -91,12 +91,13 @@ import { bestOperationGridsAt, registerGrid, takeWarnings, transformPoints } fro
 transformPoints([-100], [40], "EPSG:4267", "EPSG:4269");
 takeWarnings(); // ["best coordinate operation needs a missing grid (us_noaa_nadcon5_nad27_nad83_1986_conus.tif); ..."]
 
-while (true) {
+for (let round = 0; round < 3; round++) {
   const missing = bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4269").filter((g) => !g.available);
   if (missing.length === 0) break;
   for (const g of missing) {
     if (!g.url) throw new Error(`missing grid without download URL: ${g.name}`);
     const grid = await fetch(g.url);
+    if (!grid.ok) throw new Error(`cannot download ${g.name}: HTTP ${grid.status}`);
     registerGrid(g.name, new Uint8Array(await grid.arrayBuffer()));
   }
 }

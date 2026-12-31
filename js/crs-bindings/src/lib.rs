@@ -158,16 +158,7 @@ pub fn transform_points<B: CrsBackend>(
         return Err(JsError::new("xs, ys and zs differ in length"));
     }
     let o: TransformPointsOptions = parse_options(&options)?;
-    let src = B::parse_literal(src_crs).map_err(B::map_error)?;
-    let dst = B::parse_literal(dst_crs).map_err(B::map_error)?;
-    let opts = TransformOptions {
-        source_coordinate_epoch: o.s_coord_epoch,
-        target_coordinate_epoch: o.t_coord_epoch,
-        allow_ballpark: o.allow_ballpark,
-        only_best: o.only_best,
-        promote_to_3d: o.promote_to_3d,
-    };
-    let t = B::transformer(&src, &dst, &opts).map_err(B::map_error)?;
+    let t = build_transformer::<B>(src_crs, dst_crs, o)?;
     let (mut ox, mut oy, mut oz) =
         (Vec::with_capacity(xs.len()), Vec::with_capacity(ys.len()), Vec::with_capacity(if zs.is_some() { xs.len() } else { 0 }));
     for (i, (x, y)) in xs.iter().zip(&ys).enumerate() {

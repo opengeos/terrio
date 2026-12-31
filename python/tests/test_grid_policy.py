@@ -204,6 +204,30 @@ def test_transformer_operation_and_best_operation_grids(tmp_path, monkeypatch):
     assert tx_local_id.best_operation_grids_3d_at(12.0, 34.0, 5.0) == []
 
     # 3. 3D geoid grid discovery vs 2D horizontal grid discovery.
+    # Cross-datum pairs whose non-ballpark horizontal and geoid routes all require missing grids
+    # (`EPSG:6319 -> EPSG:4269+5703`) refuse `allow_ballpark=False` at construction (as in Rust),
+    # while same-datum geoid pairs (`EPSG:4979 -> EPSG:4326+5773`) build and still discover their
+    # geoid grid before per-point `ALLOW_BALLPARK=NO` checks run.
+    with pytest.raises(terrio.CRSError, match="ALLOW_BALLPARK"):
+        terrio.Transformer("EPSG:6319", "EPSG:4269+5703", allow_ballpark=False)
+    assert any(
+        g["name"] == "us_noaa_g2018u0.tif"
+        for g in terrio.Transformer("EPSG:6319", "EPSG:4269+5703").best_operation_grids_3d_at(
+            -100.0, 40.0, 100.0
+        )
+    )
+    tx_geoid_strict = terrio.Transformer("EPSG:4979", "EPSG:4326+5773", allow_ballpark=False)
+    assert tx_geoid_strict.best_operation_grids_3d_at(10.0, 50.0, 100.0)[0]["name"] == (
+        "us_nga_egm96_15.tif"
+    )
+    with pytest.raises(terrio.CRSError, match="ALLOW_BALLPARK"):
+        tx_geoid_strict.operation_at(10.0, 50.0, 100.0)
+    assert (
+        terrio.Transformer(
+            "EPSG:27700", "EPSG:4326", allow_ballpark=False, only_best=True
+        ).best_operation_grids_at(400000.0, 300000.0)[0]["name"]
+        == "uk_os_OSTN15_NTv2_OSGBtoETRS.tif"
+    )
     tx_geoid = terrio.Transformer("EPSG:4979", "EPSG:4326+5773")
     assert tx_geoid.best_operation_grids_at(10.0, 50.0, 100.0) == []
     assert tx_geoid.best_operation_grids_3d_at(10.0, 50.0, 100.0) == [

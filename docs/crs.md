@@ -928,11 +928,13 @@ a missing grid names it too. (Since terrio-crs 0.3.0.)
 For heights, `Transformer::best_operation_grids_3d_at(x, y, z)` lists the grids `transform_3d` needs:
 those of the geoid models too, with the horizontal grids of the operation through the geoid model's
 CRS (from `EPSG:6319` to `EPSG:4269+5703`, GEOID18's and four NADCON5 grids). It is used the same way,
-but ask a transformer built without `ALLOW_BALLPARK=NO`, which already refuses a pair of CRSs whose
-geoid models all miss their grids. Python exposes both on `terrio.Transformer`
-(`best_operation_grids_at(x, y, z=0.0)` and `best_operation_grids_3d_at(x, y, z=0.0)`), and
-JavaScript (`terrio-js` and `terrio-crs`) exposes `bestOperationGridsAt(x, y, src, dst, z?, options?)`
-and `bestOperationGrids3dAt(x, y, src, dst, z?, options?)`.
+but in Rust and Python ask a `Transformer` built without `allow_ballpark=False` (`ALLOW_BALLPARK=NO`),
+which already refuses construction for a pair of CRSs whose geoid models all miss their grids.
+Python exposes `best_operation_grids_at(x, y, z=0.0)` and `best_operation_grids_3d_at(x, y, z=0.0)`
+on `terrio.Transformer`, and JavaScript (`terrio-js` and `terrio-crs`) exposes standalone
+`bestOperationGridsAt(x, y, src, dst, z?, options?)` and
+`bestOperationGrids3dAt(x, y, src, dst, z?, options?)` (which ignore `allowBallpark` and `onlyBest`
+when passed a shared options object so missing grids can still be discovered).
 
 ```rust
 use terrio_crs::{SpatialRef, Transformer, register_grid};

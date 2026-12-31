@@ -3246,10 +3246,11 @@ fn route_grids(
 }
 
 /// Per-call diagnostics buffered on the calling thread during [`Transformer::operation_at`],
-/// committed to the [`Transformer`] only when the point succeeds so a failing inspection never
-/// mutates or clears concurrent strict-policy state (`ONLY_BEST=YES`) on a shared instance.
-#[derive(Default)]
+/// keyed to the active [`Transformer`] address and committed only when the point succeeds so a
+/// failing inspection never mutates or clears concurrent strict-policy state (`ONLY_BEST=YES`) on
+/// a shared instance.
 struct DeferredDiagnostics {
+    owner: usize,
     flags: u8,
     missing_grids: Option<String>,
     missing_grid_checked: bool,
@@ -3259,16 +3260,18 @@ thread_local! {
     static DEFERRED_DIAGNOSTICS: std::cell::RefCell<Option<DeferredDiagnostics>> = const { std::cell::RefCell::new(None) };
 }
 
-fn with_deferred_diagnostics<T>(f: impl FnOnce() -> T) -> (T, DeferredDiagnostics) {
+fn with_deferred_diagnostics<T>(owner: &Transformer, f: impl FnOnce() -> T) -> (T, DeferredDiagnostics) {
     struct Restore(Option<DeferredDiagnostics>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFERRED_DIAGNOSTICS.with(|cell| *cell.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(DEFERRED_DIAGNOSTICS.with(|cell| cell.replace(Some(DeferredDiagnostics::default()))));
+    let fresh =
+        DeferredDiagnostics { owner: std::ptr::from_ref(owner) as usize, flags: 0, missing_grids: None, missing_grid_checked: false };
+    let _restore = Restore(DEFERRED_DIAGNOSTICS.with(|cell| cell.replace(Some(fresh))));
     let out = f();
-    let deferred = DEFERRED_DIAGNOSTICS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+    let deferred = DEFERRED_DIAGNOSTICS.with(|cell| cell.borrow_mut().take()).expect("deferred diagnostics slot initialized");
     (out, deferred)
 }
 
@@ -3749,9 +3752,10 @@ impl Transformer {
             .map(|(n, _)| grid::diagnostic_grid_name(&grid::grid_use(&n, false).name))
             .collect();
         let names = names.join(", ");
+        let owner = std::ptr::from_ref(self) as usize;
         let buffered = DEFERRED_DIAGNOSTICS.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let Some(deferred) = slot.as_mut() else { return false };
+            let Some(deferred) = slot.as_mut().filter(|d| d.owner == owner) else { return false };
             if deferred.missing_grids.is_none() {
                 deferred.missing_grids = Some(names.clone());
             }
@@ -3786,9 +3790,10 @@ impl Transformer {
         if flags == 0 {
             return;
         }
+        let owner = std::ptr::from_ref(self) as usize;
         let buffered = DEFERRED_DIAGNOSTICS.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let Some(deferred) = slot.as_mut() else { return false };
+            let Some(deferred) = slot.as_mut().filter(|d| d.owner == owner) else { return false };
             deferred.flags |= flags;
             true
         });
@@ -3801,9 +3806,10 @@ impl Transformer {
         if self.route.same_datum() {
             return;
         }
+        let owner = std::ptr::from_ref(self) as usize;
         let deferring = DEFERRED_DIAGNOSTICS.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let deferred = slot.as_mut()?;
+            let deferred = slot.as_mut().filter(|d| d.owner == owner)?;
             let already = self.missing_grid_checked.load(std::sync::atomic::Ordering::Relaxed) || deferred.missing_grid_checked;
             deferred.missing_grid_checked = true;
             Some(!already)
@@ -4055,7 +4061,7 @@ impl Transformer {
     /// The point is transformed to find out, so this costs a transformation; the result is not
     /// kept, and the transformer is not changed (it can be shared between threads).
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
-        let ((result, mut used), deferred) = with_deferred_diagnostics(|| route::recording(|| self.transform_at(x, y, z, self.time)));
+        let ((result, mut used), deferred) = with_deferred_diagnostics(self, || route::recording(|| self.transform_at(x, y, z, self.time)));
         result?;
         self.commit_deferred_diagnostics(deferred);
         self.name_ballparks(&mut used);
@@ -6048,5 +6054,19 @@ mod gdal_proj4_tests {
         let t_rev = crate::Transformer::new(&src, &crate::SpatialRef::from_epsg(27700).unwrap()).unwrap().with_reverse_degree_division();
         assert!(t_rev.src.inverted_degrees);
         assert!(!crate::Def::shared(&src).unwrap().inverted_degrees);
+    }
+
+    #[test]
+    fn deferred_diagnostics_stay_scoped_to_owning_transformer() {
+        let outer =
+            crate::Transformer::new(&crate::SpatialRef::from_epsg(4326).unwrap(), &crate::SpatialRef::from_epsg(3857).unwrap()).unwrap();
+        let inner =
+            crate::Transformer::new(&crate::SpatialRef::from_epsg(4610).unwrap(), &crate::SpatialRef::from_epsg(4326).unwrap()).unwrap();
+        let (_, deferred) = super::with_deferred_diagnostics(&outer, || {
+            let _ = inner.transform(110.0, 35.0);
+        });
+        assert_eq!(deferred.flags, 0);
+        assert_ne!(inner.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & 1, 0);
+        inner.suppress_warnings_on_drop();
     }
 }

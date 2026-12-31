@@ -789,7 +789,9 @@ impl PyTransformer {
     }
 
     /// Returns the grids required by a 3D transformation at `(x, y, z)` (missing grids included),
-    /// including geoid model grids and horizontal routes through a geoid model's CRS.
+    /// including geoid model grids and horizontal routes through a geoid model's CRS. Query a
+    /// `Transformer` built without `allow_ballpark=False` when all geoid grids are missing, as
+    /// `allow_ballpark=False` refuses construction on a ballpark-only geoid pair.
     #[pyo3(signature = (x, y, z=0.0))]
     fn best_operation_grids_3d_at<'py>(&self, py: Python<'py>, x: f64, y: f64, z: f64) -> PyResult<Bound<'py, PyList>> {
         let Some(t) = &self.inner else {
