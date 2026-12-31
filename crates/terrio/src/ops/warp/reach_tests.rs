@@ -658,6 +658,41 @@ fn sparse_grid_shifted_warp_reads_narrow_windows() {
     }
 }
 
+/// The window of a sheet that a dense output takes whole is known from the output's first and last
+/// rows of it: the others are not transformed for it.
+#[test]
+fn a_sheet_taken_whole_has_its_window_from_its_first_and_last_rows() {
+    let grid = "terrio_test_mosaic_dense.gsb";
+    crate::crs::register_grid(grid, narrow_datum_grid());
+    let src_proj = format!("+proj=longlat +ellps=WGS84 +nadgrids={grid},null");
+    let mut sources = sheets((2, 1), 400, (0.05, 0.63), 0.001, &SpatialRef::from_proj4(&src_proj).unwrap());
+    for s in &mut sources {
+        s.raster.crs = crate::raster::CrsInfo { epsg: None, wkt: None, proj4: Some(src_proj.clone()) };
+    }
+    // The output's rows of the second sheet: all of them, or a part in its middle.
+    for (extent, whole) in [((0.0, 0.2, 0.9, 0.7), true), ((0.0, 0.3, 0.9, 0.6), false)] {
+        let rows = ((extent.3 - extent.1) / 0.0005_f64).round() as usize;
+        let o = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            extent: Some(extent),
+            size: Some((1800, rows)),
+            resampling: Resampling::Bilinear,
+            ..Default::default()
+        };
+        let expected = whole_output(|| warp(&sources.iter().collect::<Vec<_>>(), &o)).unwrap();
+        let mut readers: Vec<_> = sources.iter().map(watched).collect();
+        WINDOW_COMPUTATIONS.with(|n| n.set(0));
+        let actual = crate::par::with_thread_limit(1, || {
+            warp_sources(&mut readers.iter_mut().map(|r| r as &mut dyn WarpSource).collect::<Vec<_>>(), &o).unwrap()
+        });
+        let computed = WINDOW_COMPUTATIONS.with(std::cell::Cell::get);
+        assert_eq!(bits(&actual), bits(&expected));
+        assert_eq!(readers.iter().all(|r| r.read[0].width * r.read[0].height == 400 * 400), whole);
+        // 32 rows at a time: four times a sheet, or all of its rows.
+        assert_eq!(computed <= 8, whole, "{computed} windows");
+    }
+}
+
 /// Around a pole, the footprints have vertices on the meridians of their sides' middles, which a
 /// grid can shift alone.
 #[test]
