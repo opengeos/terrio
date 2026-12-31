@@ -66,7 +66,8 @@ fn is_remote_path(path: &str) -> bool {
         || path.starts_with("/vsihttp/")
 }
 
-/// Source path and optional local file stamp recorded when opening a lazy raster.
+/// Source path and optional local file stamp recorded when opening a path-backed raster.
+#[derive(Clone)]
 pub(crate) struct SourcePath {
     path: String,
     stamp: Option<LocalFileStamp>,
@@ -106,8 +107,8 @@ impl SourcePath {
 }
 
 pub(crate) enum RastInner {
-    Lazy { lazy: Mutex<LazyRaster>, source: Option<Box<SourcePath>> },
-    Eager { ds: Box<RasterDataset> },
+    Lazy { lazy: Mutex<LazyRaster>, source: Option<Box<SourcePath>>, meta_source: Option<Box<SourcePath>> },
+    Eager { ds: Box<RasterDataset>, meta_source: Option<Box<SourcePath>> },
 }
 
 /// Rows of a mask read and written at once by [`write_mask`].
@@ -143,15 +144,36 @@ pub struct TrRast {
 
 impl TrRast {
     pub(crate) fn from_dataset(ds: RasterDataset) -> Self {
-        Self { inner: RastInner::Eager { ds: Box::new(ds) } }
+        Self { inner: RastInner::Eager { ds: Box::new(ds), meta_source: None } }
     }
 
     pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
-        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: None } }
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: None, meta_source: None } }
     }
 
     pub(crate) fn from_lazy_with_source(lazy: LazyRaster, source: SourcePath) -> Self {
-        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: Some(Box::new(source)) } }
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: Some(Box::new(source)), meta_source: None } }
+    }
+
+    fn from_lazy_with_meta_source(lazy: LazyRaster, meta_source: Option<Box<SourcePath>>) -> Self {
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: None, meta_source } }
+    }
+
+    fn cloned_meta_source(&self) -> Option<Box<SourcePath>> {
+        match &self.inner {
+            RastInner::Lazy { source: Some(s), .. } => Some(s.clone()),
+            RastInner::Lazy { meta_source: Some(s), .. } | RastInner::Eager { meta_source: Some(s), .. } => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_any_source(&self) -> bool {
+        matches!(
+            &self.inner,
+            RastInner::Lazy { source: Some(_), .. }
+                | RastInner::Lazy { meta_source: Some(_), .. }
+                | RastInner::Eager { meta_source: Some(_), .. }
+        )
     }
 
     pub(crate) fn source_path(&self) -> Option<&str> {
@@ -168,14 +190,26 @@ impl TrRast {
         }
     }
 
+    pub(crate) fn metadata_source_path(&self) -> Option<&str> {
+        match &self.inner {
+            RastInner::Lazy { source: Some(s), .. } => s.as_fresh_str(),
+            RastInner::Lazy { meta_source: Some(s), .. } | RastInner::Eager { meta_source: Some(s), .. } => s.as_fresh_str(),
+            _ => None,
+        }
+    }
+
     // A raster in memory: without a mask, as its dataset, which holds everything.
     pub(crate) fn from_memory(raster: LazyRaster) -> savvy::Result<Self> {
+        Self::from_memory_with_meta_source(raster, None)
+    }
+
+    fn from_memory_with_meta_source(raster: LazyRaster, meta_source: Option<Box<SourcePath>>) -> savvy::Result<Self> {
         if raster.has_mask() {
-            return Ok(Self::from_lazy(raster));
+            return Ok(Self::from_lazy_with_meta_source(raster, meta_source));
         }
         let ds = raster.shared_dataset().ok_or_else(|| savvy::Error::new("the raster is not in memory"))?;
         drop(raster);
-        Ok(Self::from_dataset(Arc::unwrap_or_clone(ds)))
+        Ok(Self { inner: RastInner::Eager { ds: Box::new(Arc::unwrap_or_clone(ds)), meta_source } })
     }
 
     pub(crate) fn dispatch<T>(
@@ -184,7 +218,7 @@ impl TrRast {
         lazy: impl FnOnce(&mut LazyRaster) -> savvy::Result<T>,
     ) -> savvy::Result<T> {
         match &self.inner {
-            RastInner::Eager { ds } => eager(ds),
+            RastInner::Eager { ds, .. } => eager(ds),
             RastInner::Lazy { lazy: m, .. } => {
                 let mut guard = m.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
                 lazy(&mut guard)
@@ -278,10 +312,11 @@ fn build_write_options(
 impl TrRast {
     pub fn open_path(path: &str, lazy: bool) -> savvy::Result<Self> {
         // Core reads formats without a windowed reader whole, so its errors are real ones.
+        let source = SourcePath::from_open_path(path);
         if lazy {
-            Ok(Self::from_lazy_with_source(LazyRaster::open(path).map_err(to_err)?, SourcePath::from_open_path(path)))
+            Ok(Self::from_lazy_with_source(LazyRaster::open(path).map_err(to_err)?, source))
         } else {
-            Self::from_memory(LazyRaster::open_whole(path).map_err(to_err)?)
+            Self::from_memory_with_meta_source(LazyRaster::open_whole(path).map_err(to_err)?, Some(Box::new(source)))
         }
     }
 
@@ -380,7 +415,7 @@ impl TrRast {
     pub fn with_crs(&self, crs: &str) -> savvy::Result<Self> {
         let mut lazy = self.to_lazy_handle()?;
         lazy.assign_crs(&parse_srs_opt(crs)?.unwrap_or_default());
-        Ok(Self::from_lazy(lazy))
+        Ok(Self::from_lazy_with_meta_source(lazy, self.cloned_meta_source()))
     }
 
     pub fn band_names(&self) -> savvy::Result<Sexp> {
@@ -397,7 +432,7 @@ impl TrRast {
         let names: Vec<String> = names.iter().map(std::string::ToString::to_string).collect();
         let mut lazy = self.to_lazy_handle()?;
         lazy.assign_band_descriptions(&names).map_err(to_err)?;
-        Ok(Self::from_lazy(lazy))
+        Ok(Self::from_lazy_with_meta_source(lazy, self.cloned_meta_source()))
     }
 
     pub fn driver_name(&self) -> savvy::Result<Sexp> {

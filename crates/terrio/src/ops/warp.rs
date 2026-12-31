@@ -342,6 +342,9 @@ fn forced_geotransform(ds: &RasterDataset, path: &str, alone: bool) -> Result<Op
 
 /// Whether a raster has a geotransform, rather than the default one of pixels and lines.
 fn has_geotransform(ds: &RasterDataset) -> bool {
+    if ds.geotransform_present == Some(false) {
+        return false;
+    }
     let default_gt = [0.0, 1.0, 0.0, ds.raster.rows as f64, 0.0, -1.0];
     ds.affine.is_some() || ds.geotransform_present == Some(true) || ds.geo_transform() != default_gt
 }
@@ -3940,9 +3943,19 @@ pub(crate) fn virtual_source_overview(source: &RasterDataset, levels: &[(usize, 
     plan.select_overview(0, levels, o)
 }
 
+/// RPC coefficients stored in a dataset's `RPC` metadata domain (for example, VRT `<Metadata domain="RPC">`).
+fn dataset_rpc(ds: &RasterDataset) -> Result<Option<super::rpc::Rpc>> {
+    for (band, domain, items) in &ds.metadata_domains {
+        if band.is_none() && domain.eq_ignore_ascii_case("RPC") && !items.is_empty() {
+            return super::rpc::Rpc::from_metadata(items).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 /// `o`, with the GCPs of the raster at `path` (opened as `ds`) when `o` has neither GCPs nor RPCs
 /// and the raster has no geotransform; else with its RPCs, as GDAL picks a geotransform, then
-/// GCPs, then RPCs.
+/// GCPs, then RPCs. An empty `path` consults only `ds` (embedded GCPs and `RPC` metadata domain).
 pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) -> Result<std::borrow::Cow<'a, WarpOptions>> {
     if o.geoloc
         || o.geolocation.is_some()
@@ -3955,9 +3968,19 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
     {
         return Ok(std::borrow::Cow::Borrowed(o));
     }
-    let gcps = if !ds.gcps.is_empty() { ds.gcps.clone() } else { crate::read_gcps(path)? };
+    let gcps = if !ds.gcps.is_empty() {
+        ds.gcps.clone()
+    } else if !path.is_empty() {
+        crate::read_gcps(path)?
+    } else {
+        Vec::new()
+    };
     if gcps.is_empty() {
-        if let Some(rpc) = super::rpc::read_rpc(path)? {
+        let rpc = match (!path.is_empty()).then(|| super::rpc::read_rpc(path)).transpose()?.flatten() {
+            Some(rpc) => Some(rpc),
+            None => dataset_rpc(ds)?,
+        };
+        if let Some(rpc) = rpc {
             return Ok(std::borrow::Cow::Owned(WarpOptions { rpc: Some(rpc), ..o.clone() }));
         }
         return Ok(std::borrow::Cow::Borrowed(o));

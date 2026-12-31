@@ -383,21 +383,6 @@ tr_clip_vector <- function(
 #' @param grid_invariant Optional logical; `TRUE` keeps warped values
 #'   independent of tiling/windows, `FALSE` selects GDAL's chunk-dependent
 #'   sampling, and `NULL` (default) follows `TERRIO_WARP_GRID` / core default.
-#' @param gcps Optional ground control points georeferencing `x` in place of its
-#'   geotransform (in its CRS): a `data.frame` or numeric `matrix` with columns
-#'   named `pixel`, `line`, `x`, `y` (and optional `z`, `id`, `info`), or an
-#'   unnamed 4- or 5-column numeric matrix `(pixel, line, x, y[, z])`.
-#' @param order Integer GCP polynomial order (`1L`, `2L`, or `3L`; `0L` picks
-#'   GDAL's default), as `gdalwarp -order`.
-#' @param gcp_method How GCPs georeference `x`: `"auto"` (default: homography
-#'   from 4 or 5 GCPs, else polynomial), `"polynomial"`, `"tps"` (thin plate
-#'   splines, as `gdalwarp -tps`), or `"homography"`.
-#' @param rpc Optional rational polynomial coefficients georeferencing `x` in
-#'   place of its geotransform (CRS defaults to `EPSG:4326` unless `src_crs`
-#'   is set): `TRUE` to force reading RPCs from `x`'s file or sidecar (as
-#'   `gdalwarp -rpc`), or a named list, named vector, or `"KEY=VALUE"` strings
-#'   of GDAL `RPC` metadata items (numeric list/vector elements such as
-#'   20-element `*_COEFF` vectors are formatted automatically).
 #' @param transformer_options Optional named list, named vector, or `"KEY=VALUE"`
 #'   character strings of transformer options (matching `gdalwarp -to`): the
 #'   `RPC_*` ones, `ALLOW_BALLPARK`, `ONLY_BEST` and `PROMOTE_TO_3D`.
@@ -428,6 +413,23 @@ tr_clip_vector <- function(
 #'   existing file at `dst`.
 #' @param copy_metadata Logical; copy the metadata items, band descriptions and
 #'   units of `x` (default). `FALSE` leaves them out, as `gdalwarp -nomd`.
+#' @param gcps Optional ground control points georeferencing `x` in place of its
+#'   geotransform (in its CRS): a `data.frame` or numeric `matrix` with columns
+#'   named `pixel`, `line`, `x`, `y` (and optional `z`, `id`, `info`), or an
+#'   unnamed 4- or 5-column numeric matrix `(pixel, line, x, y[, z])`.
+#' @param order Integer GCP polynomial order (`1L`, `2L`, or `3L`; `0L` picks
+#'   GDAL's default), as `gdalwarp -order`. Applies to `gcp_method = "auto"`
+#'   (where 4 or 5 GCPs still use a homography, as `gdalwarp` does) and
+#'   `gcp_method = "polynomial"`.
+#' @param gcp_method How GCPs georeference `x`: `"auto"` (default: homography
+#'   from 4 or 5 GCPs, else polynomial), `"polynomial"`, `"tps"` (thin plate
+#'   splines, as `gdalwarp -tps`), or `"homography"`.
+#' @param rpc Optional rational polynomial coefficients georeferencing `x` in
+#'   place of its geotransform (CRS defaults to `EPSG:4326` unless `src_crs`
+#'   is set): `TRUE` to force reading RPCs from `x`'s file or sidecar (as
+#'   `gdalwarp -rpc`), or a named list, named vector, or `"KEY=VALUE"` strings
+#'   of GDAL `RPC` metadata items (numeric list/vector elements such as
+#'   20-element `*_COEFF` vectors are formatted automatically).
 #' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
@@ -457,10 +459,6 @@ tr_warp <- function(
     overview = NULL,
     kernel_version = NULL,
     grid_invariant = NULL,
-    gcps = NULL,
-    order = 0L,
-    gcp_method = "auto",
-    rpc = NULL,
     transformer_options = NULL,
     warp_options = NULL,
     init = NULL,
@@ -471,7 +469,11 @@ tr_warp <- function(
     bigtiff = FALSE,
     options = NULL,
     overwrite = FALSE,
-    copy_metadata = TRUE) {
+    copy_metadata = TRUE,
+    gcps = NULL,
+    order = 0L,
+    gcp_method = "auto",
+    rpc = NULL) {
   target_aligned_pixels <- .scalar_lgl(target_aligned_pixels, "target_aligned_pixels")
   crop_to_cutline <- .scalar_lgl(crop_to_cutline, "crop_to_cutline")
   cutline_all_touched <- .scalar_lgl(cutline_all_touched, "cutline_all_touched")
@@ -572,16 +574,6 @@ tr_warp <- function(
   order_int <- as.integer(order)
   gcp_method_str <- .scalar_str(gcp_method, "gcp_method")
   rpc_parsed <- .parse_warp_rpc(rpc)
-  rast_path <- .env_field(x, "path")
-  rast_stamp <- .env_field(x, "file_stamp")
-  meta_path <- if (inherits(x, "terrio_rast") &&
-      is.null(.env_field(x, "raw")) &&
-      is.character(rast_path) && length(rast_path) == 1L && !is.na(rast_path) && nzchar(rast_path) &&
-      (is.null(rast_stamp) || identical(rast_stamp, .file_stamp(rast_path)))) {
-    rast_path
-  } else {
-    ""
-  }
   init_h <- if (is.null(init)) NULL else .rast_handle(init)
   .check_tile_size(tile_size)
   co <- .pack_write_options(options, "options")
@@ -643,7 +635,6 @@ tr_warp <- function(
         rpc_parsed$force_file,
         rpc_parsed$keys,
         rpc_parsed$vals,
-        meta_path,
         !is.null(init_h),
         cut_h
       )
@@ -688,7 +679,6 @@ tr_warp <- function(
       rpc_parsed$force_file,
       rpc_parsed$keys,
       rpc_parsed$vals,
-      meta_path,
       opt_str(dst),
       fmt_str,
       cmp_str,

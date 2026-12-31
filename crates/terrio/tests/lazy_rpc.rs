@@ -132,16 +132,71 @@ fn with_file_gcps_reuses_vrt_gcp_list() {
     .unwrap();
 
     let vrt_str = vrt_path.to_str().unwrap();
-    let mut ds = terrio::open_raster(vrt_str).unwrap();
+    let ds = terrio::open_raster(vrt_str).unwrap();
     assert_eq!(ds.gcps.len(), 3);
-    ds.affine = None;
-    ds.raster.y_min = 0.0;
-    ds.geotransform_present = Some(false);
+    assert_eq!(ds.geotransform_present, Some(false));
     let opts = terrio::ops::warp::WarpOptions::default();
     let resolved = terrio::ops::warp::with_file_gcps(&opts, vrt_str, &ds).unwrap();
     assert_eq!(resolved.gcps.len(), 3);
     assert_eq!(resolved.gcps[0].x, 10.0);
     assert_eq!(resolved.gcps[2].y, 17.0);
+}
+
+#[test]
+fn with_file_gcps_falls_back_to_vrt_rpc_metadata_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let r = terrio::Raster::from_data_native(cfg, RasterData::U8(vec![0; 12])).unwrap();
+    let src_path = dir.path().join("raw.tif");
+    let mut raw_ds = RasterDataset::new(r, false);
+    raw_ds.geotransform_present = Some(false);
+    terrio::write_raster_dataset(&raw_ds, src_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    let coeff_str = |idx_one: usize| (1..=20).map(|i| if i == idx_one { "1" } else { "0" }).collect::<Vec<_>>().join(" ");
+    let vrt_path = dir.path().join("rpc.vrt");
+    std::fs::write(
+        &vrt_path,
+        format!(
+            r#"<VRTDataset rasterXSize="4" rasterYSize="3">
+  <Metadata domain="RPC">
+    <MDI key="LINE_OFF">50</MDI>
+    <MDI key="SAMP_OFF">60</MDI>
+    <MDI key="LAT_OFF">45</MDI>
+    <MDI key="LONG_OFF">10</MDI>
+    <MDI key="HEIGHT_OFF">100</MDI>
+    <MDI key="LINE_SCALE">50</MDI>
+    <MDI key="SAMP_SCALE">60</MDI>
+    <MDI key="LAT_SCALE">0.1</MDI>
+    <MDI key="LONG_SCALE">0.2</MDI>
+    <MDI key="HEIGHT_SCALE">500</MDI>
+    <MDI key="LINE_NUM_COEFF">{}</MDI>
+    <MDI key="LINE_DEN_COEFF">{}</MDI>
+    <MDI key="SAMP_NUM_COEFF">{}</MDI>
+    <MDI key="SAMP_DEN_COEFF">{}</MDI>
+  </Metadata>
+  <VRTRasterBand dataType="Byte" band="1">
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">{}</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>"#,
+            coeff_str(3),
+            coeff_str(1),
+            coeff_str(2),
+            coeff_str(1),
+            src_path.file_name().unwrap().to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let vrt_str = vrt_path.to_str().unwrap();
+    let header = terrio::open_raster_lazy(vrt_str).unwrap().header();
+    assert_eq!(header.geotransform_present, Some(false));
+    let opts = terrio::ops::warp::WarpOptions::default();
+    let resolved = terrio::ops::warp::with_file_gcps(&opts, vrt_str, &header).unwrap();
+    let rpc = resolved.rpc.as_ref().expect("expected RPC from VRT metadata domain");
+    assert_eq!((rpc.line_off, rpc.long_scale, rpc.line_num_coeff[2]), (50.0, 0.2, 1.0));
 }
 
 #[cfg(all(not(target_family = "wasm"), feature = "remote"))]

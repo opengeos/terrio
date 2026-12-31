@@ -151,6 +151,9 @@ fn build_warp_options(
         return Err(savvy::Error::new("`order` must be 0, 1, 2, or 3"));
     }
     let gcp_method = GcpMethod::parse(gcp_method).map_err(to_err)?;
+    if order != 0 && matches!(gcp_method, GcpMethod::Tps | GcpMethod::Homography) {
+        return Err(savvy::Error::new("`order` applies only to `gcp_method = \"auto\"` or `\"polynomial\"`"));
+    }
     if has_rpc && (gcp_method != GcpMethod::Auto || order != 0) {
         return Err(savvy::Error::new("`order` and `gcp_method` cannot be combined with `rpc`"));
     }
@@ -274,14 +277,6 @@ fn build_warp_options(
     Ok((opts, is_vrt))
 }
 
-fn has_explicit_geotransform(ds: &terrio::RasterDataset) -> bool {
-    if ds.geotransform_present == Some(false) {
-        return false;
-    }
-    let default_gt = [0.0, 1.0, 0.0, ds.raster.rows as f64, 0.0, -1.0];
-    ds.affine.is_some() || ds.geotransform_present == Some(true) || ds.geo_transform() != default_gt
-}
-
 fn rpc_from_header(header: &terrio::RasterDataset) -> savvy::Result<Option<Rpc>> {
     for (band, domain, items) in &header.metadata_domains {
         if band.is_none() && domain.eq_ignore_ascii_case("RPC") && !items.is_empty() {
@@ -296,6 +291,7 @@ fn prepare_source_warp_options_with_header(
     mut opts: WarpOptions,
     force_file_rpc: bool,
     src_path: Option<&str>,
+    in_memory_rpc: Option<Rpc>,
 ) -> savvy::Result<WarpOptions> {
     if force_file_rpc {
         if opts.rpc.is_none() {
@@ -304,14 +300,16 @@ fn prepare_source_warp_options_with_header(
                     Some(rpc) => Some(rpc),
                     None => rpc_from_header(header)?,
                 },
-                None => rpc_from_header(header)?,
+                None => match in_memory_rpc {
+                    Some(rpc) => Some(rpc),
+                    None => rpc_from_header(header)?,
+                },
             };
             opts.rpc = Some(rpc.ok_or_else(|| savvy::Error::new("source raster has no RPC metadata"))?);
         }
         return Ok(opts);
     }
-    let force_file_gcps = opts.gcps.is_empty() && (opts.gcp_method != GcpMethod::Auto || opts.order != 0);
-    if force_file_gcps {
+    if opts.gcps.is_empty() && (opts.gcp_method != GcpMethod::Auto || opts.order != 0) {
         let gcps = if !header.gcps.is_empty() {
             header.gcps.clone()
         } else if let Some(path) = src_path {
@@ -325,33 +323,31 @@ fn prepare_source_warp_options_with_header(
         opts.gcps = gcps;
         return Ok(opts);
     }
-    if opts.gcps.is_empty() && opts.rpc.is_none() && header.geolocation.is_none() && !has_explicit_geotransform(header) {
-        if !header.gcps.is_empty() {
-            opts.gcps = header.gcps.clone();
-            return Ok(opts);
-        }
-        if src_path.is_none()
-            && let Some(rpc) = rpc_from_header(header)?
-        {
-            opts.rpc = Some(rpc);
-            return Ok(opts);
-        }
+    let mut resolved = with_file_gcps(&opts, src_path.unwrap_or(""), header).map_err(to_err)?.into_owned();
+    if resolved.gcps.is_empty()
+        && resolved.rpc.is_none()
+        && !resolved.geoloc
+        && resolved.geolocation.is_none()
+        && header.geolocation.is_none()
+        && header.geotransform_present == Some(false)
+        && let Some(rpc) = in_memory_rpc
+    {
+        resolved.rpc = Some(rpc);
     }
-    if let Some(path) = src_path {
-        return Ok(with_file_gcps(&opts, path, header).map_err(to_err)?.into_owned());
-    }
-    Ok(opts)
+    Ok(resolved)
 }
 
-fn prepare_source_warp_options(r: &TrRast, opts: WarpOptions, force_file_rpc: bool, meta_path: &str) -> savvy::Result<WarpOptions> {
-    let src_path = r.source_path().or_else(|| (!meta_path.is_empty()).then_some(meta_path));
+fn prepare_source_warp_options(r: &TrRast, opts: WarpOptions, force_file_rpc: bool) -> savvy::Result<WarpOptions> {
+    let src_path = r.metadata_source_path();
+    let allow_in_memory_rpc = !r.has_any_source();
     match &r.inner {
-        crate::rast::RastInner::Eager { ds } => prepare_source_warp_options_with_header(ds, opts, force_file_rpc, src_path),
+        crate::rast::RastInner::Eager { ds, .. } => prepare_source_warp_options_with_header(ds, opts, force_file_rpc, src_path, None),
         crate::rast::RastInner::Lazy { lazy, .. } => {
             let guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
             let header = guard.header();
+            let in_memory_rpc = if allow_in_memory_rpc { guard.rpc().map_err(to_err)? } else { None };
             drop(guard);
-            prepare_source_warp_options_with_header(&header, opts, force_file_rpc, src_path)
+            prepare_source_warp_options_with_header(&header, opts, force_file_rpc, src_path, in_memory_rpc)
         }
     }
 }
@@ -396,7 +392,6 @@ pub fn tr_warp_planned_bytes_impl(
     force_file_rpc: bool,
     rpc_keys: StringSexp,
     rpc_vals: StringSexp,
-    meta_path: &str,
     has_init: bool,
     cutline: Option<&TrVect>,
 ) -> savvy::Result<Sexp> {
@@ -445,7 +440,7 @@ pub fn tr_warp_planned_bytes_impl(
         cutline,
         has_init,
     )?;
-    let opts = prepare_source_warp_options(r, opts, force_file_rpc, meta_path)?;
+    let opts = prepare_source_warp_options(r, opts, force_file_rpc)?;
     let bytes = r.dispatch(
         |ds| terrio::ops::warp::planned_output_bytes(ds, &opts).map_err(to_err),
         |g| {
@@ -501,7 +496,6 @@ pub fn tr_warp_impl(
     force_file_rpc: bool,
     rpc_keys: StringSexp,
     rpc_vals: StringSexp,
-    meta_path: &str,
     dst: &str,
     format: &str,
     compress: &str,
@@ -560,7 +554,7 @@ pub fn tr_warp_impl(
         init.is_some(),
     )?;
     opts.copy_metadata = copy_metadata;
-    let opts = prepare_source_warp_options(r, opts, force_file_rpc, meta_path)?;
+    let opts = prepare_source_warp_options(r, opts, force_file_rpc)?;
     // Validate creation/write options before performing any warp work.
     let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
 
