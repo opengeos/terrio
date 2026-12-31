@@ -4059,7 +4059,9 @@ impl Transformer {
     /// `transform_3d` fails for the point, under the same options.
     ///
     /// The point is transformed to find out, so this costs a transformation; the result is not
-    /// kept, and the transformer is not changed (it can be shared between threads).
+    /// kept. On success, the point's diagnostics are recorded as [`Self::transform_3d`] records
+    /// them (and the transformer remains safe to share across threads); on failure, nothing is
+    /// recorded, so a failing inspection never affects a shared transformer.
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
         let ((result, mut used), deferred) = with_deferred_diagnostics(self, || route::recording(|| self.transform_at(x, y, z, self.time)));
         result?;

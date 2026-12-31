@@ -73,4 +73,26 @@ fn fails_as_the_transformation_fails() {
     assert!(xy[0].0.is_nan());
     assert!(shared.operation_at(565000.0, 5935000.0, 0.0).is_err());
     assert!(shared.check_policy().unwrap_err().to_string().contains("ONLY_BEST=YES"));
+
+    // Two concurrent threads sharing `&Transformer`: failing `operation_at` calls on one thread
+    // must not clobber `ONLY_BEST=YES` diagnostics recorded by `transform_slice_or_nan` on another.
+    let concurrent = Transformer::with_options(&etrs, &dhdn, &opts).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..32 {
+                let mut pts = [(565000.0, 5935000.0)];
+                assert_eq!(concurrent.transform_slice_or_nan(&mut pts).unwrap(), 1);
+                assert!(pts[0].0.is_nan());
+            }
+        });
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..32 {
+                assert!(concurrent.operation_at(565000.0, 5935000.0, 0.0).is_err());
+            }
+        });
+    });
+    assert!(concurrent.check_policy().unwrap_err().to_string().contains("ONLY_BEST=YES"));
 }
