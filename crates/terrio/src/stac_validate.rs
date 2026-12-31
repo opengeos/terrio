@@ -488,8 +488,11 @@ fn with_location(mut schema: Value, location: &str) -> Value {
         let key = if draft4 { "id" } else { "$id" };
         let id = match members.get(key).and_then(Value::as_str) {
             None => Some(location.to_string()),
-            Some(id) if !id.contains(':') && !id.starts_with('#') => Some(crate::stac::resolve_href(location, id)),
-            Some(_) => None,
+            Some(id) if id.starts_with('#') => None,
+            Some(id) => jsonschema::uri::from_str(location)
+                .and_then(|base| jsonschema::uri::resolve_against(&base.borrow(), id))
+                .ok()
+                .map(|id| id.to_string()),
         };
         if let Some(id) = id {
             members.insert(key.into(), id.into());
@@ -710,6 +713,10 @@ mod tests {
         assert_eq!(id(serde_json::json!({}))["$id"], "https://h/v1/a.json");
         assert_eq!(id(serde_json::json!({ "$id": "b.json" }))["$id"], "https://h/v1/b.json");
         assert_eq!(id(serde_json::json!({ "$id": "https://x/c.json" }))["$id"], "https://x/c.json");
+        assert_eq!(id(serde_json::json!({ "$id": "//x/v2/c.json" }))["$id"], "https://x/v2/c.json");
+        assert_eq!(id(serde_json::json!({ "$id": "/c.json" }))["$id"], "https://h/c.json");
+        assert_eq!(id(serde_json::json!({ "$id": "urn:x:c" }))["$id"], "urn:x:c");
+        assert_eq!(id(serde_json::json!({ "$id": "#c" }))["$id"], "#c");
         assert_eq!(id(serde_json::json!({ "$schema": "http://json-schema.org/draft-04/schema#" }))["id"], "https://h/v1/a.json");
         assert_eq!(id(serde_json::json!(true)), true);
     }

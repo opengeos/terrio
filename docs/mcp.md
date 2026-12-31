@@ -79,6 +79,9 @@ you intend to allow, and review source and destination arguments before permitti
 - Read-only tools still return what they read: `gpkg-tables` returns the rows of any SQLite
   database the server process can read, not only GeoPackages, so limit the server's filesystem
   access to the files an agent may see.
+- `stac validate` writes nothing, but quotes the values that are not valid in a STAC document. It
+  downloads the schemas that a document declares and are not part of terrio, so a
+  document can have the server send requests to the hosts it names.
 - These annotations are hints for the client, not enforcement. terrio requires no separate
   confirmation argument.
 - The `vsi` tool also copies local files to S3 or Azure destinations, without restricting them,
