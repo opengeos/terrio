@@ -281,21 +281,41 @@ impl WarpContext<'_> {
     }
 
     /// [`Self::share_window`] with the window that holds every source pixel the chunks take, found
-    /// from every output pixel ([`Self::source_window`]). Chunks that take none are left out.
+    /// from the output pixels ([`Self::source_window`]): from its first and last rows, then from all
+    /// the others unless those take the whole source already, as those of a dense output do. Chunks
+    /// found to take nothing are left out.
     pub(super) fn share_exact_window(&mut self, chunks: &mut Vec<Chunk>) {
+        /// The strips of output rows looked at first, at each end.
+        const FIRST: usize = 2;
+        // The strips of rows of each chunk, `(chunk, y, rows)`, from the top of the output down.
+        let mut strips: Vec<(usize, usize, usize)> = (chunks.iter().enumerate())
+            .flat_map(|(k, c)| (0..c.dh).step_by(BLOCK).map(move |top| (k, c.dy + top, BLOCK.min(c.dh - top))))
+            .collect();
+        strips.sort_by_key(|s| s.1);
+        let mut tops: Vec<usize> = strips.iter().map(|s| s.1).collect();
+        tops.dedup();
+        let (first, last) = (tops.get(FIRST).copied(), tops.len().checked_sub(FIRST).map(|i| tops[i]));
+        let ends = |y: usize| first.is_none_or(|first| y < first) || last.is_none_or(|last| y >= last);
+        let (ends, middle): (Vec<_>, Vec<_>) = strips.into_iter().partition(|s| ends(s.1));
+
         let mut all = Bounds::EMPTY;
-        chunks.retain(|c| {
-            let parts = crate::par::map_range(c.dh.div_ceil(BLOCK), |j| {
-                let top = j * BLOCK;
-                self.source_window(c.dx, c.dy + top, c.dw, BLOCK.min(c.dh - top))
+        let mut taken = vec![false; chunks.len()];
+        for strips in [ends, middle] {
+            let parts = crate::par::map_range(strips.len(), |i| {
+                let (k, y, rows) = strips[i];
+                self.source_window(chunks[k].dx, y, chunks[k].dw, rows).filter(|p| p.2 > 0 && p.3 > 0)
             });
-            let mut taken = false;
-            for (x, y, w, h, ..) in parts.into_iter().flatten().filter(|p| p.2 > 0 && p.3 > 0) {
+            for ((k, ..), part) in strips.iter().zip(parts) {
+                let Some((x, y, w, h, ..)) = part else { continue };
                 all.add(Bounds(x as f64, y as f64, (x + w) as f64, (y + h) as f64));
-                taken = true;
+                taken[*k] = true;
             }
-            taken
-        });
+            if all.holds(Bounds(0.0, 0.0, self.src_w as f64, self.src_h as f64)) {
+                return self.share_window(chunks, (0, 0, self.src_w, self.src_h));
+            }
+        }
+        let mut taken = taken.into_iter();
+        chunks.retain(|_| taken.next() == Some(true));
         if !chunks.is_empty() {
             let (x, y) = (all.0 as usize, all.1 as usize);
             self.share_window(chunks, (x, y, all.2 as usize - x, all.3 as usize - y));
