@@ -61,10 +61,14 @@ const SEARCH_PARAMETERS: &[&str] = &["bbox", "collections", "datetime", "ids", "
 /// The links checked at the same time.
 const LINK_THREADS: usize = 8;
 
+/// The URIs that name no file, which `resolve_href` would take for relative links.
+const NOT_FILES: &[&str] = &["data:", "mailto:", "tel:", "urn:"];
+
 /// Options for [`validate_stac`].
 #[derive(Debug, Clone, Default)]
 pub struct StacValidationOptions {
-    /// Also checks that the assets and links exist, by reading one byte of each remote file. A
+    /// Also checks that the assets and links exist, by reading one byte of each remote file; links that
+    /// are templates or need a request other than `GET` are passed over. A
     /// document's links are followed under the rules for opening its assets: those that would use
     /// configured credentials are left unchecked, with a warning, unless
     /// `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
@@ -118,8 +122,8 @@ pub struct StacValidation {
 ///
 /// # Errors
 ///
-/// When the document cannot be read or is not STAC. An invalid one is not an error: see
-/// [`StacValidation::valid`].
+/// When the document cannot be read, or its `type` is not that of an item, collection, catalog or list
+/// of them. An invalid one is not an error: see [`StacValidation::valid`].
 pub fn validate_stac(location: &str, options: &StacValidationOptions) -> Result<StacValidation> {
     let (bytes, location) = crate::stac::fetch_document(location)?;
     let document = parse(bytes).map_err(|e| Error::InvalidData(format!("STAC: {}: {e}", shown_location(&location))))?;
@@ -161,13 +165,25 @@ pub fn validate_stac_document(document: &Value, location: &str, options: &StacVa
         }
     };
     let mut run = Run { schemas: Schemas::new(location), errors: Vec::new(), warnings: Vec::new() };
+    // What a list is of.
+    let member = match kind {
+        "ItemCollection" => Some("Feature"),
+        "Collections" => Some("Collection"),
+        _ => None,
+    };
     for (at, part) in &parts {
-        run.document(part, at);
+        run.document(part, at, member);
     }
     if parts.is_empty() {
         run.warnings.push(StacIssue { id: None, path: String::new(), message: "the list is empty".into(), schema: None });
     }
-    let links_checked = options.check_links.then(|| run.links(&parts, location));
+    let links_checked = if options.check_links {
+        // A list has links of its own.
+        let list = member.map(|_| (String::new(), document));
+        Some(run.links(&list.into_iter().chain(parts.iter().cloned()).collect::<Vec<_>>(), location)?)
+    } else {
+        None
+    };
     Ok(StacValidation {
         valid: run.errors.is_empty(),
         kind,
@@ -209,12 +225,16 @@ struct Run {
 }
 
 impl Run {
-    /// Validates an item, collection or catalog, `at` this path of the document.
-    fn document(&mut self, part: &Value, at: &str) {
+    /// Validates an item, collection or catalog, `at` this path of the document, which in a list has to
+    /// be of the type `member`.
+    fn document(&mut self, part: &Value, at: &str, member: Option<&str>) {
         let id = part["id"].as_str().map(str::to_string);
         let mut fail = |path: &str, message: String, schema: Option<&str>| {
-            self.errors.push(StacIssue { id: id.clone(), path: join(at, path), message, schema: schema.map(str::to_string) });
+            self.errors.push(StacIssue { id: id.clone(), path: join(at, path), message, schema: schema.map(shown_schema) });
         };
+        if let Some(member) = member.filter(|m| part["type"] != *m) {
+            return fail("type", format!("is not \"{member}\", which this list is of"), None);
+        }
         let kind = match part["type"].as_str() {
             Some("Feature") => "item",
             Some("Collection") => "collection",
@@ -253,8 +273,10 @@ impl Run {
     }
 
     /// Checks that the assets and links of `parts` exist, and returns how many do.
-    fn links(&mut self, parts: &[(String, &Value)], location: &str) -> usize {
+    fn links(&mut self, parts: &[(String, &Value)], location: &str) -> Result<usize> {
         let mut wanted: Vec<(String, StacIssue)> = Vec::new();
+        let not_a_file = |href: &str| NOT_FILES.iter().any(|s| href.get(..s.len()).is_some_and(|h| h.eq_ignore_ascii_case(s)));
+        let unopened = "was not checked: terrio does not open such links";
         for (at, part) in parts {
             let issue = |path: String, message: &str| StacIssue {
                 id: part["id"].as_str().map(str::to_string),
@@ -265,6 +287,10 @@ impl Run {
             for (key, asset) in part["assets"].as_object().into_iter().flatten() {
                 let Some(href) = asset["href"].as_str() else { continue };
                 let path = join("assets", &join(key, "href"));
+                if not_a_file(href) {
+                    self.warnings.push(issue(path, unopened));
+                    continue;
+                }
                 let href = crate::stac::resolve_href(location, href);
                 match crate::stac::signed_asset(href, part, location) {
                     Ok(href) => wanted.push((href, issue(path, ""))),
@@ -277,7 +303,12 @@ impl Run {
                 if link["method"].as_str().is_some_and(|m| !m.eq_ignore_ascii_case("GET")) || link["templated"] == true {
                     continue;
                 }
-                wanted.push((crate::stac::resolve_href(location, href), issue(format!("links[{i}].href"), "")));
+                let path = format!("links[{i}].href");
+                if not_a_file(href) {
+                    self.warnings.push(issue(path, unopened));
+                    continue;
+                }
+                wanted.push((crate::stac::resolve_href(location, href), issue(path, "")));
             }
         }
         // Each file once, whatever links it: the items of a search share their collection.
@@ -289,7 +320,7 @@ impl Run {
                 hrefs.len() - 1
             });
         }
-        let found = in_parallel(&hrefs, |href| look(location, href));
+        let found = crate::par::map_waiting(hrefs.len(), LINK_THREADS, |i| Ok(look(location, hrefs[i])))?;
         let mut exist = 0;
         for (href, mut issue) in wanted.iter().map(|(href, issue)| (href, issue.clone())) {
             let shown = shown_location(href);
@@ -309,7 +340,7 @@ impl Run {
                 }
             }
         }
-        exist
+        Ok(exist)
     }
 }
 
@@ -324,14 +355,18 @@ enum Look {
 fn look(document: &str, href: &str) -> Look {
     use crate::vfs::Location;
     let at = Location::parse(href);
-    if at.is_local() && (href.starts_with("data:") || href.starts_with("mailto:") || href.contains("://") && !href.starts_with("file://")) {
+    if at.is_local() && href.contains("://") && !href.starts_with("file://") {
         return Look::Unchecked("terrio does not open such links".into());
     }
     if let Err(e) = crate::stac::check_asset_access(document, href) {
         return Look::Unchecked(e.to_string());
     }
     let exists = crate::stac::with_asset_read(document, href, || match &at {
-        Location::Local(path) => Ok(path.exists()),
+        Location::Local(path) => match std::fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        },
         #[cfg(remote)]
         Location::Url(_) | Location::S3 { .. } => {
             let remote = at.remote().ok_or_else(|| Error::InvalidArgument("is not a remote file".into()))?;
@@ -344,23 +379,6 @@ fn look(document: &str, href: &str) -> Look {
         Ok(false) => Look::Missing,
         Err(e) => Look::Failed(redact_url(&e.to_string()).into_owned()),
     }
-}
-
-/// `f` of each of `inputs`, which are distinct, in their order.
-fn in_parallel<T: Send>(inputs: &[&str], f: impl Fn(&str) -> T + Sync) -> Vec<T> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        let mut out = Vec::new();
-        while let Some(input) = inputs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            out.push((*input, f(input)));
-        }
-        out
-    };
-    let mut done: HashMap<&str, T> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..inputs.len().min(LINK_THREADS)).map(|_| scope.spawn(work)).collect();
-        threads.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-    });
-    inputs.iter().filter_map(|input| done.remove(input)).collect()
 }
 
 /// The schemas read for one validation, by URL.
@@ -387,10 +405,10 @@ impl Schemas {
                 .with_retriever(self.source.clone())
                 .should_validate_formats(true)
                 .build(&schema)
-                .map_err(|e| redact_url(&quoted(&e.to_string())).into_owned())
+                .map_err(|e| quoted(&e.to_string()))
         });
         if built.is_ok() {
-            self.used.push(url.to_string());
+            self.used.push(shown_schema(url));
         }
         let built = Arc::new(built);
         self.validators.insert(url.to_string(), built.clone());
@@ -461,11 +479,17 @@ fn dotted(document: &Value, pointer: &str) -> String {
     out
 }
 
-/// Text cut to [`MAX_QUOTED`] characters.
+/// A schema's URL as reports show it: without what its query could hold.
+fn shown_schema(url: &str) -> String {
+    shown_location(url.trim_end_matches('#'))
+}
+
+/// Text without the credentials of its URLs, cut to [`MAX_QUOTED`] characters.
 fn quoted(text: &str) -> String {
+    let text = redact_url(text);
     match text.char_indices().nth(MAX_QUOTED) {
         Some((end, _)) => format!("{}...", &text[..end]),
-        None => text.to_string(),
+        None => text.into_owned(),
     }
 }
 
@@ -528,7 +552,54 @@ fn distance(branch: &[ValidationError<'static>], here: &str) -> (bool, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::shown_location;
+    use super::{StacValidationOptions, shown_location, validate_stac_document};
+
+    /// A server that answers every request with one byte, and the requests it was sent.
+    #[cfg(remote)]
+    fn serve() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, requests) = (stream.unwrap(), requests.clone());
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                            _ => return,
+                        }
+                    }
+                    requests.lock().unwrap().push(String::from_utf8_lossy(&request).to_ascii_lowercase());
+                    // Long enough for the other threads to ask for the other links.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let answer =
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+                    let _ = stream.write_all(answer.as_bytes());
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn links_are_checked_with_the_options_of_the_caller() {
+        let (url, seen) = serve();
+        let links: Vec<_> = (0..12).map(|i| serde_json::json!({ "rel": "child", "href": format!("{i}.json") })).collect();
+        let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
+        let report = crate::config::with_options(&[("GDAL_HTTP_HEADERS", "X-Scoped: yes")], || {
+            validate_stac_document(&catalog, &format!("{url}/catalog.json"), &StacValidationOptions { check_links: true })
+        })
+        .unwrap();
+        assert_eq!((report.links_checked, report.errors, report.warnings), (Some(12), vec![], vec![]));
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() >= 12 && seen.iter().all(|r| r.contains("x-scoped: yes")), "{seen:?}");
+    }
 
     #[test]
     fn only_search_parameters_are_shown() {

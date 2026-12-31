@@ -39,7 +39,8 @@ enum Command {
     ///
     /// Validates each document, and each member of a list such as API search results, against the
     /// JSON Schemas of its STAC version and of the extensions it declares; `--check-links` also
-    /// checks that its assets exist. The exit status is 1 when one is not valid.
+    /// checks that its assets exist. Schemas that are not part of terrio are downloaded from the URLs
+    /// that the document declares. The exit status is 1 when one is not valid.
     Validate(super::stac_validate::Args),
 }
 

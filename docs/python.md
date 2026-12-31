@@ -1299,7 +1299,8 @@ terrio.validate_stac("https://example.com/stac/collections/dem/items/a", check_l
 ```
 
 `validate_stac` checks an item, collection, catalog or list of them (NDJSON included) against the schemas
-of STAC and its extensions, as [`terrio stac validate`](cli.md#stac-validate) does. An invalid document does not raise.
+of STAC and its extensions, as [`terrio stac validate`](cli.md#stac-validate) does. An invalid document does not raise, but one that
+cannot be read, or whose `type` is not that of an item, collection, catalog or list of them, does.
 
 ## COG validation
 

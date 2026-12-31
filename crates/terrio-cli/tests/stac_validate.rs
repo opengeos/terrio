@@ -111,6 +111,18 @@ fn errors_say_where_and_what() {
     }
     let r = report(d, &edited(&item, |v| v["stac_extensions"] = json!(["file:///etc/passwd"])), &[]);
     assert_error(&r, "stac_extensions[0]: its schema could not be used: 'file:///etc/passwd' is not an HTTP(S) URL");
+    // What the URLs of a document could hold is not shown.
+    let r = report(
+        d,
+        &edited(&item, |v| {
+            v["stac_extensions"] = json!(["s3://bucket/a.json?sig=SECRET"]);
+            v["properties"]["datetime"] = json!("https://example.com/?sig=SECRET");
+        }),
+        &[],
+    );
+    assert_error(&r, "'s3://bucket/a.json");
+    assert_error(&r, "properties.datetime: ");
+    assert!(!r.to_string().contains("SECRET"), "{r}");
 }
 
 #[test]
@@ -139,6 +151,13 @@ fn collections_catalogs_and_lists() {
     assert_eq!((&r["type"], &r["count"]), (&json!("ItemCollection"), &json!(2)));
     assert_error(&r, "features[1].properties.datetime: ");
     assert!(r["errors"].as_array().unwrap().iter().all(|e| e["id"] == "second"), "{r}");
+    // A list is of one type.
+    let catalog = json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": [] });
+    assert_error(&report(d, &json!({ "type": "FeatureCollection", "features": [catalog] }), &[]), "features[0].type: is not \"Feature\"");
+    assert_error(&report(d, &json!({ "collections": [good] }), &[]), "collections[0].type: is not \"Collection\"");
+    // It has links of its own.
+    let empty = json!({ "type": "FeatureCollection", "features": [], "links": [{ "rel": "root", "href": "gone.json" }] });
+    assert_error(&report(d, &empty, &["--check-links"]), "links[0].href: 'gone.json' does not exist");
     let r = report(d, &json!({ "type": "FeatureCollection", "features": [] }), &[]);
     assert_eq!((&r["valid"], &r["warnings"][0]["message"]), (&json!(true), &json!("the list is empty")));
 }
@@ -161,6 +180,17 @@ fn links_are_checked_on_request() {
     assert_error(&r, "assets.gone.href: ");
     assert_error(&r, "does not exist");
     assert_eq!(r["warnings"][0]["path"], "links[2].href");
+    // Nor from a folder, where it could be taken for a relative link.
+    std::fs::create_dir(d.join("items")).unwrap();
+    let mailed = edited(&item, |v| {
+        v["assets"] = json!({});
+        v["stac_extensions"] = json!([]);
+        v["links"] = json!([{ "rel": "about", "href": "mailto:someone" }]);
+    });
+    std::fs::write(d.join("items/x.json"), mailed.to_string()).unwrap();
+    let out = run(d, &["stac", "validate", "items/x.json", "--check-links", "--json"]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((errors(&r[0]), &r[0]["warnings"][0]["path"]), (vec![], &json!("links[0].href")));
 }
 
 #[test]

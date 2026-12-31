@@ -329,8 +329,8 @@ fn create_stac_raster<'py>(
 /// against the JSON Schemas of its STAC version and of each extension it declares.
 ///
 /// Args:
-///     src: The path or URL of a STAC document (JSON, or items as newline-delimited JSON), or the document as a dict, such as the item that
-///         `create_stac_raster` returns.
+///     src: The path or URL of a STAC document (JSON, or items as newline-delimited JSON), or the
+///         document as a dict, such as the item that `create_stac_raster` returns.
 ///     check_links: Also check that the assets and links exist, reading one byte of each remote
 ///         file. The relative ones of a dict are looked for in the current directory.
 ///
@@ -339,7 +339,8 @@ fn create_stac_raster<'py>(
 ///         dict of `id`, `path`, `message` and `schema`), `schemas` and `links_checked`.
 ///
 /// Raises:
-///     TerrioError: If the document cannot be read or is not STAC. An invalid one does not raise.
+///     TerrioError: If the document cannot be read, or its `type` is not that of an item, collection,
+///         catalog or list of them. An invalid one does not raise.
 #[pyfunction]
 #[pyo3(signature = (src, *, check_links=false))]
 fn validate_stac<'py>(py: Python<'py>, src: &Bound<'py, PyAny>, check_links: bool) -> PyResult<Bound<'py, PyAny>> {
