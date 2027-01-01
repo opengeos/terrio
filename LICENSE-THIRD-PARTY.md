@@ -4668,7 +4668,7 @@ Used by:
 - [js-sys 0.3.106](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
 - [linux-raw-sys 0.12.1](https://github.com/sunfishcode/linux-raw-sys)
 - [lock_api 0.4.14](https://github.com/Amanieu/parking_lot)
-- [log 0.4.34](https://github.com/rust-lang/log)
+- [log 0.4.35](https://github.com/rust-lang/log)
 - [matrixmultiply 0.3.11](https://github.com/bluss/matrixmultiply/)
 - [ndarray 0.17.2](https://github.com/rust-ndarray/ndarray)
 - [num-bigint 0.4.8](https://github.com/rust-num/num-bigint)
@@ -6721,7 +6721,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [flatgeobuf 6.0.1](https://github.com/flatgeobuf/flatgeobuf/tree/master/src/rust)
+- [flatgeobuf 6.1.0](https://github.com/flatgeobuf/flatgeobuf/tree/master/src/rust)
 - [openjp2 0.6.1](https://github.com/Neopallium/openjp2)
 
 ```text
@@ -9155,7 +9155,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [byteorder-lite 0.1.0](https://github.com/image-rs/byteorder-lite)
-- [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
+- [byteorder 1.5.1](https://github.com/BurntSushi/byteorder)
 - [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 
 ```text
