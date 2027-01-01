@@ -1181,13 +1181,13 @@ fn encode_layer(layer: &Layer, metadata: Option<&str>, options: &FlatGeobufOptio
     let profile = LayerProfile::of(layer);
     let enc = FgbEncoder::new(layer, &profile);
     let encoded = enc.encode(&layer.features, 0);
-    let (features, mut nodes): (Vec<Vec<u8>>, Vec<NodeItem>) = encoded.into_iter().unzip();
+    let (features, nodes): (Vec<Vec<u8>>, Vec<NodeItem>) = encoded.into_iter().unzip();
     let index = options.spatial_index && !profile.geometry.missing_bbox && !features.is_empty();
     let extent = calc_extent(&nodes);
     let mut out = Vec::with_capacity(features.iter().map(Vec::len).sum::<usize>() + 4096);
     out.extend_from_slice(&enc.header_with_metadata(layer, features.len() as u64, &extent, index, metadata, options));
     if index {
-        let (tree, order) = sorted_index(&mut nodes, &extent, |i| features[i].len() as u64)?;
+        let (tree, order) = sorted_index(nodes, &extent, |i| features[i].len() as u64)?;
         tree.stream_write(&mut out)?;
         for i in order {
             out.extend_from_slice(&features[i as usize]);
@@ -1220,14 +1220,14 @@ pub(crate) fn output_index_bytes(mut count: u64) -> u64 {
 }
 
 /// Sorts index nodes (whose `offset` holds the feature number) along the Hilbert curve and
-/// builds the packed R-tree over them, with the byte offsets of the features in that order
-/// (`len` gives the size of feature `i`). Returns the tree and the feature numbers in order; the
-/// nodes are left holding the byte offsets.
-pub(crate) fn sorted_index(nodes: &mut [NodeItem], extent: &NodeItem, len: impl Fn(usize) -> u64) -> Result<(PackedRTree, Vec<u64>)> {
-    hilbert_sort(nodes, extent);
+/// builds the packed R-tree over them in place, with the byte offsets of the features in that
+/// order (`len` gives the size of feature `i`). Returns the tree and the feature numbers in
+/// order.
+pub(crate) fn sorted_index(mut nodes: Vec<NodeItem>, extent: &NodeItem, len: impl Fn(usize) -> u64) -> Result<(PackedRTree, Vec<u64>)> {
+    hilbert_sort(&mut nodes, extent);
     let order: Vec<u64> = nodes.iter().map(|n| n.offset).collect();
     let mut offset = 0u64;
-    for n in nodes.iter_mut() {
+    for n in &mut nodes {
         let size = len(n.offset as usize);
         n.offset = offset;
         offset += size;

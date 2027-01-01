@@ -304,10 +304,9 @@ mod sink {
                 out.write_all(&header)?;
                 let spool = self.spool.get_mut();
                 if index {
-                    let IndexRows { mut nodes, offsets } = self.rows.take().ok_or_else(allocation_error)?;
+                    let IndexRows { nodes, offsets } = self.rows.take().ok_or_else(allocation_error)?;
                     let size = |i: usize| offsets.get(i + 1).copied().unwrap_or(self.spool_bytes) - offsets[i];
-                    let (tree, order) = fgb::sorted_index(&mut nodes, &self.extent, size)?;
-                    drop(nodes);
+                    let (tree, order) = fgb::sorted_index(nodes, &self.extent, size)?;
                     tree.stream_write(&mut out)?;
                     drop(tree);
                     let mut buf = Vec::new();
