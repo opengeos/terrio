@@ -109,7 +109,7 @@ ndarray = { workspace = true, optional = true }
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]
-default = ["json-order", "cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "hdf4", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx", "stac-validate"]
+default = ["json-order", "cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "hdf4", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
@@ -143,7 +143,8 @@ hecras = ["netcdf-hdf5", "dep:ras-commander-fast-hdf"]
 hyperspectral = ["netcdf-hdf5"]
 ## XLSX and XLSM workbooks as vector layers (pure Rust).
 xlsx = []
-## Validation of STAC documents against JSON Schemas (the `stac_validate` module).
+## Validation of STAC documents against JSON Schemas (the `stac_validate` module), which are built in
+## with a schema validator. Off by default for the size they add to a program.
 stac-validate = ["dep:jsonschema"]
 ## OpenStreetMap PBF and XML.
 osm = ["dep:memmap2"]

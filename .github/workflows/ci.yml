@@ -335,6 +335,9 @@ jobs:
       # arrays, against GDAL's, in `float_reads`).
       - run: cargo clippy -p terrio --features ndarray --lib --test ndarray --test float_reads -- -D warnings
       - run: cargo nextest run -p terrio --features ndarray --test ndarray --test float_reads --no-fail-fast
+      # The `stac-validate` feature, off by default, in the library, command line and Python module.
+      - run: cargo clippy -p terrio -p terrio-cli -p terrio-py --features stac-validate --lib --test stac_validate -- -D warnings
+      - run: cargo nextest run -p terrio -p terrio-cli --features stac-validate --lib --test stac_validate -E 'test(/^stac_(validate|geoparquet)::/) | binary(stac_validate)' --no-fail-fast
       - name: Disk use of the build
         if: always()
         run: |
@@ -407,6 +410,7 @@ jobs:
           toolchain: "1.90"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
+      - run: cargo check -p terrio -p terrio-cli --features stac-validate --locked
       - run: cargo check -p terrio-crs --all-targets --locked
       - run: cargo check -p terrio-crs --all-targets --all-features --locked
       # Cargo enables a dependency's features for the whole build: serde_json's `preserve_order`
@@ -441,11 +445,11 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo doc -p terrio -p terrio-crs --no-deps
-          cargo doc -p terrio --no-deps --features ndarray
+          cargo doc -p terrio --no-deps --features ndarray,stac-validate
       - name: Doctests
         run: |
           cargo test -p terrio -p terrio-crs --doc
-          cargo test -p terrio --doc --features ndarray
+          cargo test -p terrio --doc --features ndarray,stac-validate
       - name: The crate packages and verifies
         if: needs.changes.outputs.publish_dry_run == 'true'
         run: cargo publish -p terrio-crs -p terrio -p terrio-cli --dry-run --locked
@@ -687,7 +691,9 @@ jobs:
           SCCACHE_IDLE_TIMEOUT: "0"
         with:
           working-directory: python
-          args: --release --out dist
+          # With the optional feature, for the tests of `validate_stac`; release-build.yml tests the
+          # wheels as published, without it.
+          args: --release --out dist --features stac-validate
           manylinux: auto
           sccache: true
       - name: Install the wheel

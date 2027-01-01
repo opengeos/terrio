@@ -21,6 +21,9 @@ doctest = false
 ## The optional GDAL backend (`terrio/gdal`): `maturin build --features gdal`, with GDAL 3.4 or
 ## later installed where pkg-config (or GDAL_HOME) finds it.
 gdal = ["terrio/gdal", "terrio-cli/gdal"]
+## `validate_stac` and `terrio stac validate`: `maturin build --features stac-validate`. Without it, they
+## raise an error naming the feature.
+stac-validate = ["terrio/stac-validate", "terrio-cli/stac-validate"]
 
 [dependencies]
 terrio.workspace = true

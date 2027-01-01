@@ -1313,9 +1313,13 @@ print(report["valid"], [(e["path"], e["message"]) for e in report["errors"]])
 terrio.validate_stac("https://example.com/stac/collections/dem/items/a", check_links=True)
 ```
 
-`validate_stac` checks an item, collection, catalog or list of them (NDJSON and STAC GeoParquet included) against the schemas
+`validate_stac` needs a build with the `stac-validate` feature, which is off by default (see
+[the installation](installation.md#with-stac-validation)), and raises `UnsupportedError` without it. It
+checks an item, collection, catalog or list of them (NDJSON and STAC GeoParquet included) against the schemas
 of STAC and its extensions, as [`terrio stac validate`](cli.md#stac-validate) does. An invalid document does not raise, but one that
 cannot be read, or whose `type` is not that of an item, collection, catalog or list of them, does.
+A schema that is not part of terrio is an error in the report unless `download_schemas=True` allows its
+download.
 
 ## COG validation
 

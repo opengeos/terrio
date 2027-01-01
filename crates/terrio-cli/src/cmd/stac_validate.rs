@@ -1,9 +1,11 @@
 //! `terrio stac validate`.
 
+#[cfg(feature = "stac-validate")]
 use terrio::stac_validate::{StacIssue, StacValidation, StacValidationOptions, shown_location, validate_stac};
 use terrio::{Error, Result};
 
 #[derive(clap::Args)]
+#[cfg_attr(not(feature = "stac-validate"), allow(dead_code))]
 pub struct Args {
     /// The STAC items, collections, catalogs or lists of them (such as API search results, NDJSON
     /// and STAC GeoParquet) to validate: paths, URLs or cloud objects. A local file name can have the
@@ -13,14 +15,26 @@ pub struct Args {
     /// Also check that the assets and links exist, reading one byte of each remote file.
     #[arg(long)]
     check_links: bool,
+    /// Download the schemas that are not part of terrio, from the URLs that the document and its schemas
+    /// name. Without this, nothing is requested for them, and a document that declares one is reported
+    /// as not valid, with an error that names the schema that was not checked.
+    #[arg(long)]
+    download_schemas: bool,
     /// Print the results as a JSON array: for each input its validity, type, errors, warnings and
     /// schemas.
     #[arg(long)]
     json: bool,
 }
 
+/// The command is in every build, so that the catalog of commands is the same in all of them.
+#[cfg(not(feature = "stac-validate"))]
+pub fn run(_: Args) -> Result<()> {
+    Err(Error::Unsupported("built without the `stac-validate` feature".into()))
+}
+
+#[cfg(feature = "stac-validate")]
 pub fn run(a: Args) -> Result<()> {
-    let options = StacValidationOptions { check_links: a.check_links };
+    let options = StacValidationOptions { check_links: a.check_links, download_schemas: a.download_schemas };
     let inputs = super::expand_file_lists(&a.inputs)?;
     let mut reports = Vec::new();
     let mut valid = 0;
@@ -52,6 +66,7 @@ pub fn run(a: Args) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "stac-validate")]
 fn print(input: &str, report: &StacValidation) {
     let several = report.count != 1;
     let what = if several { format!("{} of {}", report.kind, report.count) } else { report.kind.to_string() };

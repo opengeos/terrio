@@ -538,6 +538,17 @@ fn each_command_names_the_other_for_its_kind_of_data() {
     refused(d, "pointcloud", &["a.tif"], "use 'stac raster'");
 }
 
+/// The tests of the feature are in `stac_validate.rs`.
+#[cfg(not(feature = "stac-validate"))]
+#[test]
+fn validation_needs_its_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.json"), "{}").unwrap();
+    for args in [&["a.json"][..], &["a.json", "--json"]] {
+        refused(dir.path(), "validate", args, "built without the `stac-validate` feature");
+    }
+}
+
 /// Two rasters whose items differ in their CRS, nodata and bands, in `tiles`.
 fn tiles(d: &Path) {
     std::fs::create_dir(d.join("tiles")).unwrap();
@@ -576,8 +587,6 @@ fn several_items_are_written_by_the_name_of_the_output() {
     assert_eq!(printed["features"].as_array().unwrap().len(), 2);
     let printed = ok(d, &["stac", "raster", "tiles/a.tif", "tiles/b.tif", WHEN[0], WHEN[1], "-f", "ndjson"]);
     assert_eq!(printed.lines().count(), 2);
-    let out = ok(d, &["stac", "validate", "all.geojson", "items/*.json", "--check-links"]);
-    assert!(out.contains("3 of 3 valid"), "{out}");
     // Items of local copies link to where the files are published.
     let base = ["--asset-base-url", "https://a.com/dems"];
     ok(d, &[&["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-o", "web/"], &base[..]].concat());
@@ -679,20 +688,6 @@ fn stac_geoparquet_has_a_row_per_item() {
     assert!(rows[1].contains("./tiles/b.tif") && rows[1].contains("EPSG:32612") && rows[1].contains("nodata: null"), "{}", rows[1]);
     let info: Value = serde_json::from_str(&ok(d, &["info", "x.parquet", "--json"])).unwrap();
     assert!(info.to_string().contains("Polygon"), "{info}");
-    ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "--with-proj", "--with-raster", "-o", "x.ndjson"]);
-    for file in ["x.parquet", "x.ndjson"] {
-        assert!(ok(d, &["stac", "validate", file, "--check-links"]).contains("ItemCollection of 2, 2 links exist"));
-    }
-    // A property that its schema refuses is found in the row or line that has it.
-    for file in ["bad.parquet", "bad.ndjson"] {
-        ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-p", "gsd=-1", "-o", file]);
-        let out = run(d, &["stac", "validate", file]);
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.status.code() == Some(1) && text.contains("features[1].properties.gsd"), "{text}");
-    }
-    let interval = ["--start-datetime", "2024-01-01", "--end-datetime", "2024-02-01"];
-    ok(d, &[&["stac", "raster", "tiles/*.tif", "-o", "i.parquet"], &interval[..]].concat());
-    ok(d, &["stac", "validate", "i.parquet"]);
     // A property cannot take the column of a member.
     refused(d, "raster", &["tiles/*.tif", WHEN[0], WHEN[1], "-p", "links=1", "-o", "y.parquet"], "the property 'links'");
 }

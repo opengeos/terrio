@@ -322,9 +322,10 @@ them to one GeoJSON, NDJSON or STAC GeoParquet file, or to a folder ([the format
 Each also returns the datasets that failed. `StacBatch` sets how many are read at once, the URL of the
 folder they are published in, and a function told of the progress.
 
-With the `stac-validate` feature (on by default), `terrio::stac_validate::validate_stac(path, &options)`
+With the `stac-validate` feature (off by default), `terrio::stac_validate::validate_stac(path, &options)`
 checks a STAC document against its JSON Schemas, and `validate_stac_document` one in memory, as
-[`terrio stac validate`](cli.md#stac-validate) does. It is not in the npm package.
+[`terrio stac validate`](cli.md#stac-validate) does. Schemas that are not part of terrio are downloaded only with the option `download_schemas`. It is
+not in the npm package.
 
 ### Floating-point windows
 
@@ -851,7 +852,6 @@ features:
 | `grib` | on | GRIB1 and GRIB2 reading and GRIB2 writing (pure Rust, CCSDS packing with `rust-aec`; JPEG 2000 packing needs `jp2`). |
 | `flatgeobuf` | on | FlatGeobuf. |
 | `xlsx` | on | XLSX and XLSM workbooks as vector layers and the `terrio::xlsx` workbook model, in pure Rust. |
-| `stac-validate` | on | Validation of STAC documents against JSON Schemas (`terrio::stac_validate`). |
 | `osm` | on | OpenStreetMap PBF and XML. |
 | `pointcloud` | on | LAS, LAZ, COPC, EPT, PLY and E57 (the `pointcloud` module). |
 | `lerc` | on | LERC-compressed GeoTIFFs, read and written. |
@@ -863,6 +863,7 @@ features:
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |
 | `ndarray` | off | Raster pixels as `ndarray` arrays, without copying them: views, owned transfers and the masks of lazy reads, with the crate re-exported as `terrio::ndarray`; floating-point windows as owned arrays, bands first or last. See [ndarray](#ndarray). |
+| `stac-validate` | off | Validation of STAC documents against JSON Schemas (`terrio::stac_validate`), which are built in with the `jsonschema` crate. `terrio-cli` has the same feature, for [`terrio stac validate`](cli.md#stac-validate). |
 | `cad` | on | DWG and DXF, read and written, through acadrust. See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf). |
 | `libzstd` | off | Zstandard through the zstd C library, natively, at levels above 4 (the default `zrip` writes them at level 4); GeoParquet `COMPRESSION=ZSTD`, written in every build, then goes through the C library too. |
 | `ring-fallback` | off | HTTPS with `ring` (needs a C compiler) on x86-64 and AArch64 CPUs without the features `rustls-graviola` needs; without it, HTTPS on such a CPU fails naming them. See [the architecture notes](architecture.md). Implies `remote`. |

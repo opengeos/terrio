@@ -737,7 +737,6 @@ impl TransformOptions {
     }
 }
 
-pub use terrio_crs::CoordinateOperation;
 /// GeoTIFF GeoKeys, the standalone engine's module (its `read`, `GeoKeyValues` and `GeoKeyTags`):
 /// see [`SpatialRef::from_geokeys`] and [`SpatialRef::to_geokeys`].
 pub use terrio_crs::geokeys;
@@ -746,6 +745,7 @@ pub use terrio_crs::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, che
 /// parameters of its conversion: see [`SpatialRef::axis_order`], [`SpatialRef::vertical_axis`]
 /// and [`SpatialRef::projection_params`].
 pub use terrio_crs::{AxisInfo, AxisOrder, ProjParams, VerticalAxis};
+pub use terrio_crs::{CoordinateOperation, GridUse};
 
 /// Recognized boolean PROJ parameters, normalized by the shared CRS parser.
 pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> {
@@ -900,6 +900,18 @@ impl Transformer {
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
         self.inner.operation_at(x, y, z).map_err(Into::into)
     }
+    /// The grids [`Transformer::transform`] needs at a point when every grid is present, missing
+    /// ones included, with where to download them (see [`terrio_crs::Transformer::best_operation_grids_at`]).
+    /// Grid discovery inspects candidate routes without recording transformation diagnostics.
+    pub fn best_operation_grids_at(&self, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>> {
+        self.inner.best_operation_grids_at(x, y, z).map_err(Into::into)
+    }
+    /// The grids [`Transformer::transform_3d`] needs at a point when every grid is present,
+    /// including geoid models and horizontal routes through a geoid model's CRS (see
+    /// [`terrio_crs::Transformer::best_operation_grids_3d_at`]).
+    pub fn best_operation_grids_3d_at(&self, x: f64, y: f64, z: f64) -> Result<Vec<GridUse>> {
+        self.inner.best_operation_grids_3d_at(x, y, z).map_err(Into::into)
+    }
     /// Transform a bounding box, densifying its edges.
     pub fn transform_bounds(&self, bounds: (f64, f64, f64, f64)) -> Result<(f64, f64, f64, f64)> {
         self.inner.transform_bounds(bounds).map_err(Into::into)
@@ -948,6 +960,13 @@ impl Transformer {
 pub fn register_grid(name: &str, bytes: Vec<u8>) {
     initialize();
     terrio_crs::register_grid(name, bytes);
+}
+/// The directories grids are looked up in when no search paths are set
+/// ([`set_grid_search_paths`]), in search order (`TERRIO_GRID_DIR`, `PROJ_DATA`, `PROJ_LIB`,
+/// PROJ's user directory and terrio's download cache; empty in WebAssembly).
+pub fn default_grid_search_paths() -> Vec<std::path::PathBuf> {
+    initialize();
+    terrio_crs::default_grid_search_paths()
 }
 /// Override the shared engine's grid search paths. While they are set, grids named by a path in
 /// a CRS definition (`+nadgrids=/data/a.gsb`) are treated as missing; see

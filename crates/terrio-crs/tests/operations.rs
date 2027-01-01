@@ -61,4 +61,38 @@ fn fails_as_the_transformation_fails() {
     assert_eq!(t.transform_3d(153.0, -27.0, 0.0).is_err(), t.operation_at(153.0, -27.0, 0.0).is_err());
     let t = Transformer::new(&SpatialRef::parse("EPSG:4326").unwrap(), &SpatialRef::parse("EPSG:3857").unwrap()).unwrap();
     assert!(t.operation_at(0.0, 95.0, 0.0).is_err());
+
+    // A failing `operation_at` on a shared `only_best` transformer must neither poison
+    // `check_policy()` nor erase a strict missing-grid refusal recorded by `transform_slice_or_nan`.
+    let (etrs, dhdn) = (SpatialRef::parse("EPSG:25832").unwrap(), SpatialRef::parse("EPSG:31467").unwrap());
+    let shared = Transformer::with_options(&etrs, &dhdn, &opts).unwrap();
+    assert!(shared.operation_at(565000.0, 5935000.0, 0.0).is_err());
+    assert!(shared.check_policy().is_ok());
+    let mut xy = [(565000.0, 5935000.0)];
+    assert_eq!(shared.transform_slice_or_nan(&mut xy).unwrap(), 1);
+    assert!(xy[0].0.is_nan());
+    assert!(shared.operation_at(565000.0, 5935000.0, 0.0).is_err());
+    assert!(shared.check_policy().unwrap_err().to_string().contains("ONLY_BEST=YES"));
+
+    // Two concurrent threads sharing `&Transformer`: failing `operation_at` calls on one thread
+    // must not clobber `ONLY_BEST=YES` diagnostics recorded by `transform_slice_or_nan` on another.
+    let concurrent = Transformer::with_options(&etrs, &dhdn, &opts).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..32 {
+                let mut pts = [(565000.0, 5935000.0)];
+                assert_eq!(concurrent.transform_slice_or_nan(&mut pts).unwrap(), 1);
+                assert!(pts[0].0.is_nan());
+            }
+        });
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..32 {
+                assert!(concurrent.operation_at(565000.0, 5935000.0, 0.0).is_err());
+            }
+        });
+    });
+    assert!(concurrent.check_policy().unwrap_err().to_string().contains("ONLY_BEST=YES"));
 }

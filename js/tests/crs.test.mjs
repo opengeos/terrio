@@ -61,6 +61,87 @@ test("a missing datum grid is reported", () => {
   assert.throws(() => crs.transformPoints([-100], [40], "EPSG:4267", "EPSG:4269", undefined, { onlyBest: true }));
 });
 
+test("operationAt and bestOperationGridsAt inspect operations and required grids", () => {
+  crs.takeWarnings();
+  const op = crs.operationAt(530000, 180000, "EPSG:27700", "EPSG:4326");
+  assert.deepStrictEqual(op, {
+    name: "OSGB36 to WGS 84 (6)",
+    accuracy: 2,
+    grids: [],
+    ballpark: false,
+  });
+  assert.ok(crs.takeWarnings().some((w) => /uk_os_OSTN15_NTv2_OSGBtoETRS\.tif/.test(w)));
+
+  assert.strictEqual(crs.operationAt(10, 45, "EPSG:4326", "EPSG:3857"), undefined);
+  assert.deepStrictEqual(crs.operationAt(110, 35, "EPSG:4610", "EPSG:4326"), {
+    name: "Ballpark geographic offset from Xian 1980 to WGS 84",
+    accuracy: null,
+    grids: [],
+    ballpark: true,
+  });
+  assert.ok(crs.takeWarnings().some((w) => /ballpark/i.test(w)));
+  assert.throws(() => crs.operationAt(0, 95, "EPSG:4326", "EPSG:3857"));
+  assert.throws(
+    () => crs.operationAt(153, -27, "EPSG:4326+5773", "EPSG:4979", 0, { onlyBest: true }),
+    /ONLY_BEST=YES/
+  );
+  assert.deepStrictEqual(crs.takeWarnings(), []);
+
+  // WebAssembly has no filesystem grid search paths; grids stay unavailable until registerGrid.
+  assert.deepStrictEqual(crs.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326"), [
+    {
+      name: "us_noaa_conus.tif",
+      url: "https://cdn.proj.org/us_noaa_conus.tif",
+      direct_download: true,
+      open_license: true,
+      available: false,
+      optional: false,
+    },
+    {
+      name: "us_noaa_kshpgn.tif",
+      url: "https://cdn.proj.org/us_noaa_kshpgn.tif",
+      direct_download: true,
+      open_license: true,
+      available: false,
+      optional: false,
+    },
+  ]);
+  assert.strictEqual(
+    crs.bestOperationGridsAt(-100, 40, "+proj=longlat +ellps=clrk66 +nadgrids=conus", "EPSG:4326")[0].name,
+    "us_noaa_conus.tif"
+  );
+  assert.deepStrictEqual(crs.bestOperationGridsAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100), []);
+  assert.deepStrictEqual(crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100), [
+    {
+      name: "us_nga_egm96_15.tif",
+      url: "https://cdn.proj.org/us_nga_egm96_15.tif",
+      direct_download: true,
+      open_license: true,
+      available: false,
+      optional: false,
+    },
+  ]);
+  // Strict refusal options on the caller's options object must not block grid discovery.
+  assert.deepStrictEqual(
+    crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100, {
+      allowBallpark: false,
+      onlyBest: true,
+    }),
+    crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100)
+  );
+
+  // Registering an in-memory GTX geoid marks it available in bestOperationGrids3dAt.
+  const gtx = Buffer.alloc(4 * 8 + 2 * 4 + 4 * 4);
+  [0.0, 0.0, 1.0, 1.0].forEach((v, i) => gtx.writeDoubleBE(v, i * 8));
+  gtx.writeInt32BE(2, 32);
+  gtx.writeInt32BE(2, 36);
+  [10.0, 20.0, 30.0, 40.0].forEach((v, i) => gtx.writeFloatBE(v, 40 + i * 4));
+  const customSrc = "+proj=longlat +datum=WGS84 +geoidgrids=crs_test_tiny.gtx +vunits=m";
+  assert.equal(crs.bestOperationGrids3dAt(0.25, 0.5, customSrc, "EPSG:4979", 100)[0].available, false);
+  crs.registerGrid("crs_test_tiny.gtx", gtx);
+  assert.equal(crs.bestOperationGrids3dAt(0.25, 0.5, customSrc, "EPSG:4979", 100)[0].available, true);
+});
+
 // NAD27 to NAD83 with NADCON5, as PROJ 9.9.0 computes it (cs2cs EPSG:4267 EPSG:4269 with the grid).
 const DATA = process.env.TERRIO_TEST_DATA;
 const GRID = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
@@ -145,6 +226,22 @@ test("the results are terrio-js's", { skip: !existsSync(fullPath) && `${full} is
     assert.deepEqual(crs.transformPoints(...args), terrio.transformPoints(...args), target);
   }
   assert.deepEqual(crs.listCrs("utm zone 33"), terrio.listCrs("utm zone 33"));
+  assert.deepEqual(
+    crs.operationAt(530000, 180000, "EPSG:27700", "EPSG:4326"),
+    terrio.operationAt(530000, 180000, "EPSG:27700", "EPSG:4326")
+  );
+  assert.equal(
+    crs.operationAt(10, 45, "EPSG:4326", "EPSG:3857"),
+    terrio.operationAt(10, 45, "EPSG:4326", "EPSG:3857")
+  );
+  assert.deepEqual(
+    crs.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326"),
+    terrio.bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4326")
+  );
+  assert.deepEqual(
+    crs.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100),
+    terrio.bestOperationGrids3dAt(10, 50, "EPSG:4979", "EPSG:4326+5773", 100)
+  );
   // The same errors for the same bad input.
   const message = (f) => {
     try {
@@ -166,6 +263,8 @@ test("the results are terrio-js's", { skip: !existsSync(fullPath) && `${full} is
     "an option of the wrong type": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { onlyBest: "yes" }),
     "an unknown authority": (m) => m.listCrs(undefined, { authority: "OGC" }),
     "an unknown kind": (m) => m.listCrs(undefined, { kind: "geographic" }),
+    "operationAt out of domain": (m) => m.operationAt(0, 95, "EPSG:4326", "EPSG:3857"),
+    "bestOperationGridsAt unknown option": (m) => m.bestOperationGridsAt(0, 0, "EPSG:4326", "EPSG:3857", 0, { sCoordEpoc: 2010 }),
   })) {
     assert.equal(message(() => call(crs)), message(() => call(terrio)), name);
   }

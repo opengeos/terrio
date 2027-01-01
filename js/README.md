@@ -460,7 +460,10 @@ buffers and serialized cutline/alpha/geolocation warps are unsupported.
 `onlyBest: true` to control horizontal datum-operation fallbacks; `transformPoints` and
 `Dataset.toBytes` also accept `promoteTo3d: true`, which takes 2D CRSs' heights as ellipsoidal
 heights (GDAL's `PromoteTo3D`). Vector conversions transform existing Z values
-and preserve 2D geometries as 2D. Read diagnostics
+and preserve 2D geometries as 2D. `operationAt`, `bestOperationGridsAt` and
+`bestOperationGrids3dAt` inspect the active coordinate operation and the datum shift or geoid
+grids a point needs (`bestOperationGridsAt` and `bestOperationGrids3dAt` ignore `allowBallpark`
+and `onlyBest` so missing grids can be discovered for `registerGrid`). Read diagnostics
 with `takeWarnings()` after an operation. `warp` follows GDAL 3.13's
 kernel arithmetic by default and accepts `kernelVersion: "3.12"` for GDAL 3.12's. Sampling uses
 grid-invariant coordinates and local footprints by default, so aligned output tiles

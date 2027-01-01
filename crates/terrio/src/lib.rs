@@ -187,7 +187,6 @@
 //! - `tiles`: MBTiles, PMTiles and MVT ([`tiles`]); `avif`: their AVIF tiles;
 //! - `zarr`, `jp2` (JPEG 2000), `grib` (GRIB1 and GRIB2), `flatgeobuf`, `osm` (OpenStreetMap);
 //! - `xlsx`: XLSX and XLSM workbooks, in pure Rust;
-//! - `stac-validate`: validation of STAC documents;
 //! - `cad`: DWG and DXF drawings, in pure Rust;
 //! - `hecras`: HEC-RAS geometry and plan HDF5 files as vector layers (needs `netcdf-hdf5`);
 //! - `hyperspectral`: hyperspectral sensor I/O (EMIT, PACE, NEON, PRISMA, Tanager, AVIRIS, EnMAP,
@@ -210,6 +209,8 @@
 //! - `ring-fallback` (off by default): HTTPS with `ring`, which needs a C compiler, on x86-64 and
 //!   AArch64 CPUs without the features `rustls-graviola` needs (AVX2, ADX and BMI2 among them on
 //!   x86-64). Without it, HTTPS on such a CPU fails with an error naming the missing features.
+//! - `stac-validate` (off by default): validation of STAC documents against JSON Schemas
+//!   (`stac_validate`).
 //! - `gdal` (off by default): the optional GDAL backend (`gdal_backend`), which opens the formats
 //!   terrio has no driver for through GDAL, and writes rasters with GDAL's drivers. It is the only
 //!   C dependency, opt-in: GDAL must be installed.
