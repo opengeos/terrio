@@ -132,3 +132,45 @@ fn a_shift_without_heights_holds_outside_its_area() {
     let t = Transformer::new(&SpatialRef::parse("EPSG:4322").unwrap(), &SpatialRef::parse("EPSG:4937").unwrap()).unwrap();
     assert_eq!(t.operation_at(0.0, 0.0, 200.0).unwrap().unwrap().name, "WGS 72 to WGS 84 (2) + Inverse of ETRS89 to WGS 84 (1)");
 }
+
+/// Without ballparks, the conversions of the file are the same: PROJ made all of them so but those
+/// by a longitude rotation, which it takes for a ballpark then, and those from PZ-90.11, which its
+/// ballpark alone links to the CRS of Mexico's geoid model.
+#[test]
+fn heights_through_another_datum_s_geoid_model_need_no_ballpark() {
+    register_grids();
+    for line in include_str!("data/geoid_model_routes.tsv").lines().filter(|l| !l.contains("EPSG:4801") && !l.contains("EPSG:9475")) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let n = |i: usize| f[i].parse::<f64>().unwrap();
+        let options = TransformOptions { promote_to_3d: f[8] == "3D", allow_ballpark: Some(false), ..Default::default() };
+        let t = Transformer::with_options(&SpatialRef::parse(f[0]).unwrap(), &SpatialRef::parse(f[1]).unwrap(), &options).unwrap();
+        let (x, y, z) = t.transform_3d(n(2), n(3), n(4)).unwrap_or_else(|e| panic!("{} to {}: {e}", f[0], f[1]));
+        let shift = ((x - n(5)) * n(6).to_radians().cos()).hypot(y - n(6)) * 111_195.0;
+        assert!(shift < 1e-3 && (z - n(7)).abs() < 1e-4, "{} to {}: {shift} m, height {z}, PROJ {}", f[0], f[1], f[7]);
+    }
+}
+
+/// From ED50 + Alicante height in Madrid, only PROJ's ballpark reaches the CRS of the geoid model
+/// when the grid of ED50 to ETRS89 is missing: without ballparks there is no operation, and the
+/// point is refused rather than placed by the ballpark.
+#[test]
+fn a_geoid_model_beyond_a_ballpark_is_refused_without_ballparks() {
+    register_grids();
+    for target in ["EPSG:4230", "EPSG:4937", "EPSG:4979"] {
+        let (src, dst) = (SpatialRef::parse("EPSG:4230+5782").unwrap(), SpatialRef::parse(target).unwrap());
+        let options = TransformOptions { promote_to_3d: true, allow_ballpark: Some(false), ..Default::default() };
+        let refused = Transformer::with_options(&src, &dst, &options).and_then(|t| t.transform_3d(-3.7, 40.4, 100.0));
+        assert!(matches!(refused, Err(terrio_crs::Error::NoOperation(_))), "{target}: {refused:?}");
+    }
+}
+
+/// From ETRS89 to Monte Mario (Rome) + NGF-IGN69 height without ballparks, no transformation reaches
+/// the national realizations of ETRS89 from Monte Mario: PROJ 9.9.1 uses ETRS89's own geoid model.
+#[test]
+fn etrs89_s_own_geoid_model_is_used_when_only_ballparks_reach_the_national_ones() {
+    register_grids();
+    let (src, dst) = (SpatialRef::parse("EPSG:4937").unwrap(), SpatialRef::parse("EPSG:4806+5720").unwrap());
+    let options = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+    let (x, y, z) = Transformer::with_options(&src, &dst, &options).unwrap().transform_3d(7.011, 44.8581, 200.0).unwrap();
+    assert!((x + 5.440909063094041).abs() < 1e-8 && (y - 44.85745201700012).abs() < 1e-8 && (z - 185.0).abs() < 1e-4, "{x}, {y}, {z}");
+}
