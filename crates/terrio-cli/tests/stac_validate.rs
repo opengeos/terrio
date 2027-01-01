@@ -1,4 +1,5 @@
 //! `terrio stac validate`: what it accepts, and where it says a document is wrong.
+#![cfg(feature = "stac-validate")]
 
 use serde_json::{Value, json};
 use std::path::Path;
@@ -111,6 +112,14 @@ fn errors_say_where_and_what() {
     }
     let r = report(d, &edited(&item, |v| v["stac_extensions"] = json!(["file:///etc/passwd"])), &[]);
     assert_error(&r, "stac_extensions[0]: its schema could not be used: 'file:///etc/passwd' is not an HTTP(S) URL");
+    // Nor is a schema outside terrio's own read unless asked for: port 9 would refuse the connection.
+    let other = edited(&item, |v| v["stac_extensions"] = json!(["http://127.0.0.1:9/x/v1.0.0/schema.json"]));
+    let r = report(d, &other, &[]);
+    assert_eq!((&r["valid"], &r["errors"][0]["schema"]), (&json!(false), &json!("http://127.0.0.1:9/x/v1.0.0/schema.json")));
+    assert_error(&r, "stac_extensions[0]: its schema could not be used: it is not part of terrio, so it was not checked");
+    assert_error(&r, "--download-schemas");
+    let r = report(d, &other, &["--download-schemas"]);
+    assert!(r["valid"] == false && !errors(&r)[0].contains("not part of terrio"), "{r}");
     // What the URLs of a document could hold is not shown.
     let r = report(
         d,

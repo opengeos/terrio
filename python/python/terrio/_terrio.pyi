@@ -2955,6 +2955,7 @@ def validate_stac(
     src: str | os.PathLike[str] | dict[str, Any],
     *,
     check_links: bool = False,
+    download_schemas: bool = False,
 ) -> dict[str, Any]: ...
 def update_raster(
     src: str | os.PathLike[str] | Raster,

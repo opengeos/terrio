@@ -6,7 +6,8 @@
 //! [`StacValidationOptions::check_links`] of the files they link.
 //!
 //! The schemas of STAC 1.0.0 and 1.1.0, and of the extensions that [`crate::stac_item`] writes, are
-//! part of terrio; others are downloaded from the URLs that a document declares.
+//! part of terrio; others are downloaded from the URLs that a document declares only with
+//! [`StacValidationOptions::download_schemas`].
 
 use crate::vsi::listing::redact_url;
 use crate::{Error, Result};
@@ -58,6 +59,11 @@ const MAX_QUOTED: usize = 200;
 /// page in some APIs, is also a name for credentials.
 const SEARCH_PARAMETERS: &[&str] = &["bbox", "collections", "datetime", "ids", "limit"];
 
+/// Why a schema that is not part of terrio was not used. Names the option in Rust and Python, and on
+/// the command line.
+const NOT_DOWNLOADED: &str = "it is not part of terrio, so it was not checked; `download_schemas` (`--download-schemas` on \
+                              the command line) allows its download";
+
 /// The links checked at the same time.
 const LINK_THREADS: usize = 8;
 
@@ -73,6 +79,10 @@ pub struct StacValidationOptions {
     /// configured credentials are left unchecked, with a warning, unless
     /// `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
     pub check_links: bool,
+    /// Downloads the schemas that are not part of terrio, from the URLs that the document and its
+    /// schemas name, under the same rules. Without it no schema is requested, and a document that
+    /// declares such a schema is not valid: an error names the schema that was not checked.
+    pub download_schemas: bool,
 }
 
 /// Something wrong with a document, or not checked.
@@ -164,7 +174,12 @@ pub fn validate_stac_document(document: &Value, location: &str, options: &StacVa
             )));
         }
     };
-    let mut run = Run { schemas: Schemas::new(location), unusable: HashSet::new(), errors: Vec::new(), warnings: Vec::new() };
+    let mut run = Run {
+        schemas: Schemas::new(location, options.download_schemas),
+        unusable: HashSet::new(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
     // What a list is of.
     let member = match kind {
         "ItemCollection" => Some("Feature"),
@@ -407,8 +422,9 @@ struct Schemas {
 }
 
 impl Schemas {
-    fn new(document: &str) -> Self {
-        Self { source: Source { document: document.into(), read: Default::default() }, validators: HashMap::new(), used: Vec::new() }
+    fn new(document: &str, download: bool) -> Self {
+        let source = Source { document: document.into(), download, read: Default::default() };
+        Self { source, validators: HashMap::new(), used: Vec::new() }
     }
 
     fn validator(&mut self, url: &str) -> Arc<std::result::Result<Validator, String>> {
@@ -417,7 +433,9 @@ impl Schemas {
         }
         let schema = match url.split_once('#') {
             // The part of a schema that the fragment names, asked for from a schema with another URL.
-            Some((_, part)) if !part.is_empty() => Ok((serde_json::json!({ "$ref": url }), "json-schema:///".to_string())),
+            Some((whole, part)) if !part.is_empty() => {
+                self.source.get(whole).map(|_| (serde_json::json!({ "$ref": url }), "json-schema:///".to_string()))
+            }
             _ => self.source.get(url.trim_end_matches('#')),
         };
         let built = schema.and_then(|(schema, base)| {
@@ -441,6 +459,8 @@ impl Schemas {
 #[derive(Clone)]
 struct Source {
     document: String,
+    /// Whether the schemas that are not part of terrio may be downloaded.
+    download: bool,
     read: Arc<Mutex<HashMap<String, std::result::Result<Schema, String>>>>,
 }
 
@@ -464,6 +484,9 @@ impl Source {
     fn fetch(&self, url: &str) -> std::result::Result<Schema, String> {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err(format!("'{}' is not an HTTP(S) URL", quoted(url)));
+        }
+        if !self.download {
+            return Err(NOT_DOWNLOADED.into());
         }
         let (bytes, location) = crate::stac::with_asset_read(&self.document, url, || crate::stac::fetch_link(url))
             .map_err(|e| redact_url(&e.to_string()).into_owned())?;
@@ -603,6 +626,9 @@ fn distance(branch: &[ValidationError<'static>], here: &str) -> (bool, usize) {
 mod tests {
     use super::{StacValidationOptions, builtin, file_uri_path, shown_location, validate_stac_document};
 
+    #[cfg(remote)]
+    const DOWNLOAD: StacValidationOptions = StacValidationOptions { check_links: false, download_schemas: true };
+
     /// A server that gives each request, in lower case, its `answer`, and the requests it was sent.
     #[cfg(remote)]
     fn serve(answer: fn(&str) -> String) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -644,12 +670,67 @@ mod tests {
         let links: Vec<_> = (0..12).map(|i| serde_json::json!({ "rel": "child", "href": format!("{i}.json") })).collect();
         let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
         let report = crate::config::with_options(&[("GDAL_HTTP_HEADERS", "X-Scoped: yes")], || {
-            validate_stac_document(&catalog, &format!("{url}/catalog.json"), &StacValidationOptions { check_links: true })
+            validate_stac_document(
+                &catalog,
+                &format!("{url}/catalog.json"),
+                &StacValidationOptions { check_links: true, ..Default::default() },
+            )
         })
         .unwrap();
         assert_eq!((report.links_checked, report.errors, report.warnings), (Some(12), vec![], vec![]));
         let seen = seen.lock().unwrap();
         assert!(seen.len() >= 12 && seen.iter().all(|r| r.contains("x-scoped: yes")), "{seen:?}");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn schemas_are_downloaded_only_on_request() {
+        let (url, seen) = serve(|request| {
+            let body = match request.split(' ').nth(1).unwrap() {
+                "/ext.json" => r#"{"$ref": "part.json"}"#,
+                "/part.json" => r#"{"required": ["x:field"]}"#,
+                _ => "{}",
+            };
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        });
+        let asked =
+            || std::mem::take(&mut *seen.lock().unwrap()).iter().map(|r| r.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+        let catalog = |extension: String| {
+            serde_json::json!({
+                "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "stac_extensions": [extension],
+                "links": [{ "rel": "child", "href": format!("{url}/child.json") }],
+            })
+        };
+        for extension in ["ext.json", "ext.json#/$defs/a"] {
+            let catalog = catalog(format!("{url}/{extension}"));
+            let report = validate_stac_document(&catalog, "", &Default::default()).unwrap();
+            assert!(!report.valid && report.errors.len() == 1, "{report:?}");
+            let error = &report.errors[0];
+            assert!(error.path == "stac_extensions[0]" && error.message.contains("was not checked"), "{error:?}");
+            assert!(error.message.contains("--download-schemas") && error.schema.as_ref().unwrap().contains("/ext.json"), "{error:?}");
+            assert_eq!(report.schemas.len(), 1, "{report:?}");
+            assert_eq!(asked(), Vec::<String>::new());
+        }
+        // Each option does only its own part.
+        let catalog = catalog(format!("{url}/ext.json"));
+        let links = StacValidationOptions { check_links: true, ..Default::default() };
+        let report = validate_stac_document(&catalog, "", &links).unwrap();
+        assert!(report.errors.len() == 1 && report.errors[0].message.contains("was not checked"), "{report:?}");
+        let requests = asked();
+        assert!(!requests.is_empty() && requests.iter().all(|r| r == "/child.json"), "{requests:?}");
+        let report = validate_stac_document(&catalog, "", &DOWNLOAD).unwrap();
+        assert!(report.errors.len() == 1 && report.errors[0].message.contains("x:field"), "{report:?}");
+        assert_eq!(asked(), ["/ext.json", "/part.json"]);
+    }
+
+    /// A schema of terrio that referred to one that is not would need a download.
+    #[test]
+    fn schemas_of_terrio_need_no_download() {
+        let mut schemas = super::Schemas::new("", false);
+        for (name, _) in super::SCHEMAS {
+            let built = schemas.validator(&format!("https://{name}"));
+            assert!(built.is_ok(), "{name}: {:?}", built.as_ref().as_ref().err());
+        }
     }
 
     #[cfg(remote)]
@@ -672,7 +753,7 @@ mod tests {
             })
         };
         let list = serde_json::json!({ "collections": [collection("a"), collection("b")] });
-        let report = validate_stac_document(&list, "", &Default::default()).unwrap();
+        let report = validate_stac_document(&list, "", &DOWNLOAD).unwrap();
         let errors: Vec<_> = report.errors.iter().map(|e| (e.path.as_str(), e.message.contains("could not be used"))).collect();
         // A schema that cannot be read is reported once.
         assert_eq!(errors, [("collections[0]", false), ("collections[0].stac_extensions[1]", true), ("collections[1]", false)]);
@@ -698,7 +779,7 @@ mod tests {
             let catalog = serde_json::json!({
                 "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": [], "stac_extensions": [extension],
             });
-            let report = validate_stac_document(&catalog, "", &Default::default()).unwrap();
+            let report = validate_stac_document(&catalog, "", &DOWNLOAD).unwrap();
             report.errors.into_iter().map(|e| e.message).collect::<Vec<_>>()
         };
         assert_eq!(errors(format!("{url}/ext.json#/$defs/part")), ["\"x:part\" is required"]);
@@ -743,7 +824,7 @@ mod tests {
         let link = |name: &str| serde_json::json!({ "rel": "child", "href": format!("file:///{}/{name}", folder.trim_start_matches('/')) });
         let links = [link("a%20b.json"), link("gone.json")];
         let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
-        let report = validate_stac_document(&catalog, "", &StacValidationOptions { check_links: true }).unwrap();
+        let report = validate_stac_document(&catalog, "", &StacValidationOptions { check_links: true, ..Default::default() }).unwrap();
         assert_eq!((report.links_checked, report.errors.len(), report.errors[0].path.as_str()), (Some(1), 1, "links[1].href"));
     }
 

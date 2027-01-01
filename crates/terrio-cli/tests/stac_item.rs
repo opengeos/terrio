@@ -537,3 +537,14 @@ fn each_command_names_the_other_for_its_kind_of_data() {
     refused(d, "raster", &["a.laz"], "use 'stac pointcloud'");
     refused(d, "pointcloud", &["a.tif"], "use 'stac raster'");
 }
+
+/// The tests of the feature are in `stac_validate.rs`.
+#[cfg(not(feature = "stac-validate"))]
+#[test]
+fn validation_needs_its_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.json"), "{}").unwrap();
+    for args in [&["a.json"][..], &["a.json", "--json"]] {
+        refused(dir.path(), "validate", args, "built without the `stac-validate` feature");
+    }
+}

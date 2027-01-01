@@ -515,7 +515,7 @@ Command-group progress:
       remote, and on request the projection, raster, EO, pointcloud and classification extensions.
     - [x] Validation of STAC documents. Done: `terrio stac validate` (Python's `validate_stac`)
       checks items, collections, catalogs and lists of them against the schemas of their STAC
-      version and extensions, and that their links exist.
+      version and extensions, and that their links exist. It needs the optional `stac-validate` feature.
     - [x] STACTA (tiled assets). Done: STAC items of the tiled-assets extension read as one raster
       as GDAL's STACTA driver reads them (`item.json`, `STACTA:"item.json":asset:tms`, local or
       remote): the most detailed tile matrix over its limits, the others as overviews (cut to its
