@@ -481,14 +481,74 @@ mask-report difference.
 ## stac
 
 `terrio stac` creates the [STAC](https://stacspec.org) 1.1 Items of [rasters](#stac-raster) and
-[point clouds](#stac-pointcloud), one at a time, and [validates](#stac-validate) items, collections and
-catalogs.
+[point clouds](#stac-pointcloud), in [several formats](#stac-outputs), and [validates](#stac-validate)
+items, collections and catalogs.
+
+### STAC outputs
+
+`stac raster` and `stac pointcloud` describe one dataset or many: several paths or URLs, wildcards, or
+a text file of them (`@tiles.txt`). The output's name gives its format, or `--format` does:
+
+| Output | `--format` | What is written |
+| --- | --- | --- |
+| `a.json`, `a.geojson` of one dataset | `item` | The item |
+| `a.json`, `a.geojson` of several | `geojson` | An ItemCollection: all items in one GeoJSON file, for a GIS |
+| `a.ndjson`, `a.jsonl`, `a.geojsonl` | `ndjson` | An item per line, for loading into a STAC API (pgstac) |
+| `a.parquet`, `a.geoparquet` | `parquet` | [STAC GeoParquet](https://github.com/radiantearth/stac-geoparquet-spec) 1.1, for DuckDB, GeoPandas and large catalogs |
+| `items/`, or an existing folder | `folder` | A `.json` file per item, named by its id |
+
+```sh
+terrio stac raster 'dems/*.tif' -o dems.parquet --datetime 2026-01-01 --with-proj
+terrio stac pointcloud @tiles.txt -o tiles.ndjson --with-pointcloud
+terrio stac raster dems/a.tif dems/b.tif -o items/
+terrio stac raster 'dems/*.tif' -o dems.parquet --asset-base-url https://example.com/dems/
+```
+
+- Options such as `--datetime` apply to every item; `--id` and `--asset-href` are for one dataset.
+- `--asset-base-url URL` links each asset to that folder and its file name, instead of the local file: for
+  items made from local copies of files that are, or will be, published.
+- A dataset that cannot be described does not keep the others from being written: it is listed at the end,
+  and the exit status is 1. Nothing is written when all fail.
+- A wildcard or list makes a collection even when it names one dataset. Without `-o`, the ItemCollection,
+  or with `--format ndjson` its lines, are printed.
+- A GeoParquet column has one type. Where the units of `proj:projjson` are names (`"degree"`) and objects,
+  all are written as objects, which is the same CRS.
+- STAC GeoParquet has a row per item, with its properties as columns, its times as timestamps, and its
+  assets and links as nested columns. An item reads back with the fields that other items have as null.
+  A field with values of several types, such as a `nodata` of `-9999` and `"nan"`, is written as text,
+  with a warning. The STAC Collection is not included in the file.
+
+#### Speed and memory
+
+`--jobs N` (`-j N`) sets how many datasets are read at once. The items and their order are the same at
+any setting. On a terminal, a count of the datasets done is shown.
+
+| Read | Default jobs | Memory to allow per job |
+| --- | --- | --- |
+| Headers only (`--stats none`, or point clouds without `--with-pointcloud`) | 8 | 0.1 GB |
+| Every pixel of tiled GeoTIFFs | 8, or the cores if fewer | 0.25 GB |
+| Every point (`--with-pointcloud`, `--with-classification`) of LAS, LAZ, COPC or PLY files | one per core | 0.25 GB |
+| Every point of E57 files | 1 | the size of the file |
+
+These figures include reading every point or pixel for the statistics. LAZ files are read in pieces, on
+one core each, so memory does not grow with their size: tiles of 81 to
+210 MB (12 to 29 million points) each took 5 to 12 seconds and at most 0.1 GB, or 0.15 GB for a remote
+COPC file. On a 24-core computer, 24 tiles of 81 MB took 30 seconds with `-j 4` and 7 seconds with
+`-j 24`, which used 1.3 GB in all. The memory above leaves room for denser files.
+
+- Lower `--jobs` to leave cores for other programs, or for files on a hard disk or a slow network drive,
+  which are read faster a few at a time. `--threads N` limits the cores of the whole command instead,
+  and with them the default jobs.
+- A remote LAS or LAZ file that is not COPC is first downloaded to the temporary folder: allow disk space
+  for one per job.
+- Rasters in formats that are not read in pieces, such as PNG, take the memory of all their pixels.
 
 ### stac pointcloud
 
 ```sh
 terrio stac pointcloud tile.copc.laz                                  # print it
 terrio stac pointcloud tile.laz -o items/tile.json --with-pointcloud --with-proj   # beside the data
+terrio stac pointcloud 'tiles/*.laz' -o tiles.parquet --with-pointcloud  # many, as STAC GeoParquet
 terrio stac pointcloud https://example.com/tile.copc.laz --datetime 2024-06-01 \
   --collection lidar --collection-url ../collection.json
 ```
@@ -565,8 +625,8 @@ does not say which was used. A raster of at most 1024 x 1024 pixels is always re
   then add one time that stands for it, such as the middle of a flight season; otherwise the item's
   `datetime` is null. A date is its midnight, UTC, so an interval that includes the last day ends at
   `2024-06-30T23:59:59Z`.
-- `--output`/`-o` writes the item, linking a local dataset relative to it; `--overwrite` replaces an
-  existing file. `--asset-href` gives another link. Without it, the location is written as given, the
+- `--output`/`-o` writes the item or [items](#stac-outputs), linking a local dataset relative to it;
+  `--overwrite` replaces an existing file. `--asset-href` gives another link. Without it, the location is written as given, the
   query of a signed URL included, with a warning since it may hold an access token.
 - `--id` (by default the file name without its extension), `--asset-name` (`data`), `--asset-role`
   (`data`), `--asset-media-type` (by default the format's; COGs are recognized), `--collection`,
@@ -603,7 +663,8 @@ be read.
   `--check-links`, so a document can have terrio send requests to the servers it names. One that cannot
   be downloaded is an error, given once for a list.
 - Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
-- Newline-delimited JSON is validated as a list of its items.
+- Newline-delimited JSON and STAC GeoParquet are validated as lists of their items. Fields that are null in
+  a GeoParquet file are taken as absent.
 - `--check-links` also checks that each asset and link exists, local or remote; of a remote
   file, one byte is read.
   Links that are templates or need a request other than `GET`, such as a `POST` search, are passed over;
@@ -5105,7 +5166,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.68"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.69"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

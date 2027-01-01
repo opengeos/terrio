@@ -537,3 +537,162 @@ fn each_command_names_the_other_for_its_kind_of_data() {
     refused(d, "raster", &["a.laz"], "use 'stac pointcloud'");
     refused(d, "pointcloud", &["a.tif"], "use 'stac raster'");
 }
+
+/// Two rasters whose items differ in their CRS, nodata and bands, in `tiles`.
+fn tiles(d: &Path) {
+    std::fs::create_dir(d.join("tiles")).unwrap();
+    write(d, "tiles/a.tif", Some(32611), (16, 8), UTM, |_| {});
+    write(d, "tiles/b.tif", Some(32612), (8, 8), UTM, |ds| ds.band_nodata = vec![None]);
+}
+
+fn read(path: std::path::PathBuf) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn several_items_are_written_by_the_name_of_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    let make = |output: &str| ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "--with-proj", "-o", output]);
+    assert_eq!(make("all.geojson"), "wrote 2 items to all.geojson\n");
+    let all: Value = serde_json::from_str(&read(d.join("all.geojson"))).unwrap();
+    assert_eq!(all["type"], "FeatureCollection");
+    let items = all["features"].as_array().unwrap();
+    assert_eq!((&items[0]["id"], &items[1]["id"]), (&json!("a"), &json!("b")));
+    assert_eq!(items[0]["assets"]["data"]["href"], "./tiles/a.tif");
+    assert_eq!(items[1]["properties"]["proj:code"], "EPSG:32612");
+
+    make("all.ndjson");
+    let lines: Vec<Value> = read(d.join("all.ndjson")).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(&lines, items);
+
+    make("items/");
+    let one: Value = serde_json::from_str(&read(d.join("items/b.json"))).unwrap();
+    assert_eq!(one["assets"]["data"]["href"], "./../tiles/b.tif");
+    refused(d, "raster", &["tiles/a.tif", WHEN[0], WHEN[1], "-o", "items"], "already exists");
+
+    let printed = printed(d, "raster", &["tiles/a.tif", "tiles/b.tif", WHEN[0], WHEN[1]]);
+    assert_eq!(printed["features"].as_array().unwrap().len(), 2);
+    let printed = ok(d, &["stac", "raster", "tiles/a.tif", "tiles/b.tif", WHEN[0], WHEN[1], "-f", "ndjson"]);
+    assert_eq!(printed.lines().count(), 2);
+    let out = ok(d, &["stac", "validate", "all.geojson", "items/*.json", "--check-links"]);
+    assert!(out.contains("3 of 3 valid"), "{out}");
+    // Items of local copies link to where the files are published.
+    let base = ["--asset-base-url", "https://a.com/dems"];
+    ok(d, &[&["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-o", "web/"], &base[..]].concat());
+    let web: Value = serde_json::from_str(&read(d.join("web/b.json"))).unwrap();
+    assert_eq!(web["assets"]["data"]["href"], "https://a.com/dems/b.tif");
+    assert_eq!(item(d, &[&["tiles/a.tif"], &WHEN[..], &base[..]].concat())["assets"]["data"]["href"], "https://a.com/dems/a.tif");
+    refused(d, "raster", &["tiles/a.tif", "--asset-base-url", "https://a.com", "--asset-href", "x"], "cannot be used with");
+    refused(d, "raster", &["tiles/a.tif", "--asset-base-url", "https://a.com/?sig=1"], "without a query");
+    // The number read at once changes neither the items nor their order.
+    for jobs in ["1", "7"] {
+        let args = ["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "--with-proj", "--overwrite", "-j", jobs, "-o", "jobs.ndjson"];
+        ok(d, &args);
+        assert_eq!(read(d.join("jobs.ndjson")), read(d.join("all.ndjson")));
+    }
+    refused(d, "raster", &["tiles/*.tif", "--jobs", "0"], "--jobs");
+    // A pattern makes a collection of the one dataset it matches, and a name its item.
+    ok(d, &["stac", "raster", "tiles/a*.tif", WHEN[0], WHEN[1], "-o", "a.json"]);
+    assert_eq!(serde_json::from_str::<Value>(&read(d.join("a.json"))).unwrap()["type"], "FeatureCollection");
+    ok(d, &["stac", "raster", "tiles/a.tif", WHEN[0], WHEN[1], "-o", "a.json", "--overwrite"]);
+    assert_eq!(serde_json::from_str::<Value>(&read(d.join("a.json"))).unwrap()["type"], "Feature");
+}
+
+#[test]
+fn a_dataset_that_fails_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    std::fs::write(d.join("list.txt"), "tiles/a.tif\nmissing.tif\ntiles/b.tif\n").unwrap();
+    let out = run(d, &["stac", "raster", "@list.txt", WHEN[0], WHEN[1], "-o", "x.ndjson"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err.contains("1 of 3 datasets have no item") && err.contains("missing.tif"), "{err}");
+    assert_eq!(read(d.join("x.ndjson")).lines().count(), 2);
+    // Without a date, none has an item: nothing is written.
+    let out = run(d, &["stac", "raster", "tiles/*.tif", "-o", "y.ndjson"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!d.join("y.ndjson").exists());
+}
+
+#[test]
+fn outputs_that_cannot_hold_the_items_are_refused_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    std::fs::create_dir(d.join("more")).unwrap();
+    std::fs::copy(d.join("tiles/a.tif"), d.join("more/A.tif")).unwrap();
+    for (args, message) in [
+        (&["tiles/*.tif", "-o", "x.txt"][..], "does not name a format"),
+        (&["tiles/*.tif", "-o", "x.json", "-f", "item"], "for one dataset"),
+        (&["tiles/*.tif", "-f", "parquet"], "as --output"),
+        (&["tiles/*.tif", "--id", "x"], "the id is that of one dataset"),
+        (&["tiles/*.tif", "--asset-href", "x"], "the asset href is that of one dataset"),
+        (&["tiles/*.tif", "-o", "none/x.ndjson"], "does not exist"),
+        (&["tiles/a.tif", "more/A.tif", "-o", "out/"], "would be written to one file"),
+        (&["tiles/a.tif", "tiles/b.tif", "-o", "tiles/a.tif", "-f", "ndjson", "--overwrite"], "overwrite the input"),
+    ] {
+        refused(d, "raster", args, message);
+    }
+    assert!(!d.join("out").exists());
+    // Nor is an input replaced under the name of a part of it.
+    let before = std::fs::read(d.join("tiles/a.tif")).unwrap();
+    let args = ["/vsisubfile/0,tiles/a.tif", "tiles/b.tif", WHEN[0], WHEN[1], "-o", "tiles/a.tif", "-f", "ndjson", "--overwrite"];
+    refused(d, "raster", &args, "overwrite the input");
+    assert_eq!(std::fs::read(d.join("tiles/a.tif")).unwrap(), before);
+    #[cfg(unix)]
+    {
+        let printed = ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-f", "ndjson", "-o", "/dev/stdout"]);
+        assert_eq!(printed, ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-f", "ndjson"]));
+    }
+}
+
+#[test]
+fn stac_geoparquet_has_a_row_per_item() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    let args = ["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "--with-proj", "--with-raster", "-o", "x.parquet"];
+    ok(d, &args);
+    let reader = SerializedFileReader::new(std::fs::File::open(d.join("x.parquet")).unwrap()).unwrap();
+    let metadata = reader.metadata().file_metadata();
+    let value = |key: &str| -> Value {
+        let found = metadata.key_value_metadata().unwrap().iter().find(|kv| kv.key == key).unwrap();
+        serde_json::from_str(found.value.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(value("stac-geoparquet"), json!({ "version": "1.1.0" }));
+    let geo = value("geo");
+    assert_eq!((&geo["version"], &geo["primary_column"]), (&json!("1.1.0"), &json!("geometry")));
+    assert_eq!(geo["columns"]["geometry"]["geometry_types"], json!(["Polygon"]));
+    let columns: Vec<String> = metadata.schema_descr().columns().iter().map(|c| c.path().string()).collect();
+    for name in
+        ["type", "id", "links.list.element.href", "bbox.xmin", "assets.data.href", "assets.data.bands.list.element.nodata", "proj:code"]
+    {
+        assert!(columns.iter().any(|c| c == name), "{name}: {columns:?}");
+    }
+    let rows: Vec<String> = reader.get_row_iter(None).unwrap().map(|r| r.unwrap().to_string()).collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].contains("id: \"a\"") && rows[0].contains("nodata: 0"), "{}", rows[0]);
+    assert!(rows[1].contains("./tiles/b.tif") && rows[1].contains("EPSG:32612") && rows[1].contains("nodata: null"), "{}", rows[1]);
+    let info: Value = serde_json::from_str(&ok(d, &["info", "x.parquet", "--json"])).unwrap();
+    assert!(info.to_string().contains("Polygon"), "{info}");
+    ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "--with-proj", "--with-raster", "-o", "x.ndjson"]);
+    for file in ["x.parquet", "x.ndjson"] {
+        assert!(ok(d, &["stac", "validate", file, "--check-links"]).contains("ItemCollection of 2, 2 links exist"));
+    }
+    // A property that its schema refuses is found in the row or line that has it.
+    for file in ["bad.parquet", "bad.ndjson"] {
+        ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-p", "gsd=-1", "-o", file]);
+        let out = run(d, &["stac", "validate", file]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.code() == Some(1) && text.contains("features[1].properties.gsd"), "{text}");
+    }
+    let interval = ["--start-datetime", "2024-01-01", "--end-datetime", "2024-02-01"];
+    ok(d, &[&["stac", "raster", "tiles/*.tif", "-o", "i.parquet"], &interval[..]].concat());
+    ok(d, &["stac", "validate", "i.parquet"]);
+    // A property cannot take the column of a member.
+    refused(d, "raster", &["tiles/*.tif", WHEN[0], WHEN[1], "-p", "links=1", "-o", "y.parquet"], "the property 'links'");
+}

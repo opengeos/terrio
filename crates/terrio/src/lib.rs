@@ -351,7 +351,10 @@ pub mod check;
 /// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
 pub mod raster;
 pub mod stac;
+#[cfg(feature = "parquet")]
+mod stac_geoparquet;
 pub mod stac_item;
+pub mod stac_items;
 #[cfg(feature = "stac-validate")]
 #[cfg_attr(docsrs, doc(cfg(feature = "stac-validate")))]
 pub mod stac_validate;

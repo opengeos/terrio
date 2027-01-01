@@ -1282,6 +1282,21 @@ terrio.create_stac_pointcloud("tile.copc.laz", "items/tile.json", with_pointclou
 
 `a_srs="EPSG:3089"` gives the CRS of a file with none or a wrong one.
 
+A list of paths makes an ItemCollection, returned and written as its name says: `.geojson`, `.ndjson`,
+`.parquet` ([STAC GeoParquet](cli.md#stac-outputs)) or a folder with a file per item. A dataset that
+cannot be described is left out with a warning:
+
+```python
+from pathlib import Path
+
+dems = sorted(Path("dems").glob("*.tif"))
+items = terrio.create_stac_raster(dems, "dems.parquet", datetime="2026-01-01", with_proj=True)
+```
+
+`asset_base_url="https://example.com/dems/"` links the assets to where the files are published instead of
+the local copies. `jobs` sets how many are read at once; see the defaults and
+[the memory they need](cli.md#speed-and-memory).
+
 `create_stac_raster` returns the STAC 1.1 Item of the raster at a path, or of an open `terrio.Raster`
 (which needs `id` and `asset_href`), and `create_stac_pointcloud` that of the point cloud at a path;
 `pystac.Item.from_dict(item)` takes it. `datetime` is one time or `"START/END"`; `start_datetime` and
@@ -1298,7 +1313,7 @@ print(report["valid"], [(e["path"], e["message"]) for e in report["errors"]])
 terrio.validate_stac("https://example.com/stac/collections/dem/items/a", check_links=True)
 ```
 
-`validate_stac` checks an item, collection, catalog or list of them (NDJSON included) against the schemas
+`validate_stac` checks an item, collection, catalog or list of them (NDJSON and STAC GeoParquet included) against the schemas
 of STAC and its extensions, as [`terrio stac validate`](cli.md#stac-validate) does. An invalid document does not raise, but one that
 cannot be read, or whose `type` is not that of an item, collection, catalog or list of them, does.
 
