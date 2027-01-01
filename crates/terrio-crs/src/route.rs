@@ -532,6 +532,14 @@ impl<'a> OperationContext<'a> {
         Self { src, dst, aoi: searched.of_interest(), all, framed, ballpark_heights: false, searched, leg: false, backwards: false }
     }
 
+    /// The context of a search whose heights go through PROJ's ballpark vertical transformation. PROJ
+    /// sorts its chains by the areas of the CRSs without their heights: from ETRS89 into PZ-90 +
+    /// Latvia 2000 height, it takes PZ-90 to WGS 84 (1), not (2).
+    fn with_ballpark_heights(src: &'a Def, dst: &'a Def, all: bool) -> Self {
+        let aoi = smaller(extent(src), extent(dst));
+        Self { aoi, framed: true, ballpark_heights: true, ..Self::new(src, dst, all) }
+    }
+
     /// A transformation as PROJ frames it between the CRSs: of unknown accuracy, when framed by a
     /// ballpark.
     fn framed(&self, op: Op) -> Op {
@@ -552,7 +560,7 @@ impl<'a> OperationContext<'a> {
     /// those of the area of interest (from ED50 + EGM96 height to WGS 84 + NAVD88 height, those of
     /// Europe).
     fn considered(&self, ops: &[Arc<Op>]) -> impl Fn(&Op) -> bool + Copy {
-        let (searched, aoi) = (self.searched, self.aoi);
+        let (searched, aoi) = (self.searched, self.searched.of_interest());
         let near = ops.iter().any(|o| !o.ballpark && searched.reach(o));
         move |op: &Op| if near { searched.reach(op) } else { op.ballpark || aoi.is_none_or(|a| intersects(&op.bounds, &a)) }
     }
@@ -598,8 +606,7 @@ impl Route {
     /// WGS 84 (3D) into OSGB36 / British National Grid + ODN height (EPSG:7405) without OSGM15's
     /// grid, PROJ 9.9.0 places (-2°, 54°) by OSGB36 to WGS 84 (3), not (6) (#1012 item 47).
     pub fn with_ballpark_heights(src: &Def, dst: &Def) -> Self {
-        let ctx = OperationContext { framed: true, ballpark_heights: true, ..OperationContext::new(src, dst, false) };
-        Self::build(&ctx)
+        Self::build(&OperationContext::with_ballpark_heights(src, dst, false))
     }
 
     /// The route from `src` to `dst`, or with `all` as if every grid were available, as a leg of a
@@ -662,8 +669,7 @@ impl Route {
     /// Every candidate, including missing grids, with the same ballpark-height framing as
     /// [`Self::with_ballpark_heights`]. Strict selection must retain that ordering.
     pub fn all_with_ballpark_heights(src: &Def, dst: &Def) -> Self {
-        let ctx = OperationContext { framed: true, ballpark_heights: true, ..OperationContext::new(src, dst, true) };
-        Self::build(&ctx)
+        Self::build(&OperationContext::with_ballpark_heights(src, dst, true))
     }
 
     fn build(ctx: &OperationContext) -> Self {
