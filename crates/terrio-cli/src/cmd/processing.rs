@@ -313,7 +313,8 @@ pub fn footprint(a: FootprintArgs) -> Result<()> {
         attributes.insert(0, (a.location_field, footprint_location(&a.input)));
     }
     let options = FootprintOptions { bands: a.bands, intersection: a.intersection, mask: None, singlepart: a.singlepart, attributes };
-    a.output.write(vec![terrio::ops::footprint::footprint_lazy_with_mask(&mut raster, mask.as_mut(), &options)?])
+    let layer = super::quiet(|| terrio::ops::footprint::footprint_lazy_with_mask(&mut raster, mask.as_mut(), &options))?;
+    a.output.write(vec![layer])
 }
 
 #[derive(clap::Args)]

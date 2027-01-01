@@ -525,7 +525,7 @@ text `attributes`; no source-path field is added automatically.
 
 Omitted or empty footprint bands selects every band, combined by union unless
 intersection is requested. Footprint attribute fields are sorted alphabetically.
-Footprint validity uses finite samples and the dataset nodata value. Alpha bands
+Footprint validity uses finite samples and each selected band's nodata value. Alpha bands
 and external mask files are not interpreted implicitly; supply an explicit mask
 when those pixels should be excluded.
 

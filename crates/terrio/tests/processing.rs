@@ -344,7 +344,7 @@ fn footprint_singleparts_keep_holes_attributes_and_empty_schema() {
 
 #[test]
 fn footprint_honors_per_band_and_exact_64bit_nodata() {
-    // Band 1 has no nodata (0.0 is valid); band 2 declares per-band nodata = -1.0 via VRT.
+    // Band 1 declares nodata = 0.0; band 2 declares per-band nodata = -1.0 via VRT.
     let dir = tempfile::tempdir().unwrap();
     let b1_path = dir.path().join("b1.tif");
     let b2_path = dir.path().join("b2.tif");
