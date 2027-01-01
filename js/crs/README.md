@@ -31,6 +31,9 @@ In Node.js the module is `node_modules/terrio-crs/terrio_crs_bg.wasm`
 | Function | Result |
 | --- | --- |
 | `transformPoints(xs, ys, src, dst, zs?, options?)` | `[xs, ys]`, or `[xs, ys, zs]` when `zs` are given, as `Float64Array`s |
+| `operationAt(x, y, src, dst, z?, options?)` | `{ name, accuracy, grids, ballpark }`, or `undefined` on one datum |
+| `bestOperationGridsAt(x, y, src, dst, z?, options?)` | `[{ name, url, direct_download, open_license, available, optional }]` |
+| `bestOperationGrids3dAt(x, y, src, dst, z?, options?)` | As `bestOperationGridsAt`, including geoid models for 3D transforms |
 | `describeCrs(crs)` | `{ epsg, esri, authority, name, geographic, geocentric, wkt }` |
 | `listCrs(text?, options?)` | The registry's CRSs matching `text`, for searchable CRS pickers |
 | `crsToProjjson(crs)` | PROJJSON v0.7 |
@@ -48,9 +51,11 @@ results of those of [terrio-js](https://www.npmjs.com/package/terrio-js), which 
 writes rasters, vectors and point clouds; this package is the one to load when coordinates and
 CRSs are all a page needs.
 
-`transformPoints` options: `sCoordEpoch` and `tCoordEpoch` (the coordinate epochs of
-time-dependent transformations, as decimal years), `allowBallpark`, `onlyBest` and `promoteTo3d`,
-as GDAL's coordinate transformation options. `listCrs` options: `authority`, `kind` and
+`transformPoints` and `operationAt` options: `sCoordEpoch` and `tCoordEpoch` (the coordinate
+epochs of time-dependent transformations, as decimal years), `allowBallpark`, `onlyBest` and
+`promoteTo3d`, as GDAL's coordinate transformation options (`bestOperationGridsAt` and
+`bestOperationGrids3dAt` accept the same options object and ignore `allowBallpark` and `onlyBest`
+so missing grids are still listed). `listCrs` options: `authority`, `kind` and
 `includeDeprecated`.
 
 ## The catalog without WebAssembly: `crs.json`
@@ -83,14 +88,21 @@ geoid model) uses the grid once its bytes are registered, and otherwise falls ba
 without the grid, with a warning that names it:
 
 ```js
-import { registerGrid, takeWarnings, transformPoints } from "terrio-crs";
+import { bestOperationGridsAt, registerGrid, takeWarnings, transformPoints } from "terrio-crs";
 
 transformPoints([-100], [40], "EPSG:4267", "EPSG:4269");
 takeWarnings(); // ["best coordinate operation needs a missing grid (us_noaa_nadcon5_nad27_nad83_1986_conus.tif); ..."]
 
-const name = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
-const grid = await fetch(`https://cdn.proj.org/${name}`);
-registerGrid(name, new Uint8Array(await grid.arrayBuffer()));
+for (let round = 0; round < 3; round++) {
+  const missing = bestOperationGridsAt(-100, 40, "EPSG:4267", "EPSG:4269").filter((g) => !g.available);
+  if (missing.length === 0) break;
+  for (const g of missing) {
+    if (!g.url) throw new Error(`missing grid without download URL: ${g.name}`);
+    const grid = await fetch(g.url);
+    if (!grid.ok) throw new Error(`cannot download ${g.name}: HTTP ${grid.status}`);
+    registerGrid(g.name, new Uint8Array(await grid.arrayBuffer()));
+  }
+}
 transformPoints([-100], [40], "EPSG:4267", "EPSG:4269"); // -100.000405598, 40.000005802, as PROJ 9.9.0
 takeWarnings(); // []
 ```

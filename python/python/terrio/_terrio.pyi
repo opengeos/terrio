@@ -74,9 +74,11 @@ __all__ = [
     "polygonize",
     "transform_points",
     "transform_bounds",
+    "default_grid_search_paths",
     "set_grid_search_paths",
     "confine_grid_search_paths",
     "register_grid",
+    "reset_grid_cache",
     "set_network_enabled",
     "list_crs",
     "translate",
@@ -1461,10 +1463,26 @@ def max_threads() -> int | None: ...
 def _enter_thread_limit(threads: int) -> int: ...
 def _exit_thread_limit(previous: int) -> None: ...
 def _scoped_thread_limit() -> int | None: ...
+def default_grid_search_paths() -> list[str]: ...
 def set_grid_search_paths(paths: Sequence[str | os.PathLike[str]] | None) -> None: ...
 def confine_grid_search_paths() -> None: ...
 def register_grid(name: str, data: bytes) -> None: ...
+def reset_grid_cache() -> None: ...
 def set_network_enabled(enabled: bool | None) -> None: ...
+
+class _CoordinateOperation(TypedDict):
+    name: str
+    accuracy: float | None
+    grids: list[str]
+    ballpark: bool
+
+class _GridUse(TypedDict):
+    name: str
+    url: str | None
+    direct_download: bool
+    open_license: bool
+    available: bool
+    optional: bool
 
 class _CrsEntry(TypedDict):
     authority: Literal["EPSG", "ESRI", "IAU_2015"]
@@ -2428,6 +2446,15 @@ class Transformer:
     @property
     def is_identity(self) -> bool: ...
     def inverse(self) -> Transformer: ...
+    def operation_at(self, x: float, y: float, z: float = 0.0) -> _CoordinateOperation | None:
+        """Inspect the coordinate operation transform_3d uses at (x, y, z)."""
+        ...
+    def best_operation_grids_at(self, x: float, y: float, z: float = 0.0) -> list[_GridUse]:
+        """List required horizontal/compound grids at (x, y, z), downloaded or missing."""
+        ...
+    def best_operation_grids_3d_at(self, x: float, y: float, z: float = 0.0) -> list[_GridUse]:
+        """List required 3D grids; query without allow_ballpark=False when grids are missing."""
+        ...
     def transform_geometry(self, geometry: Geometry) -> Geometry: ...
     @overload
     def transform_wkb(

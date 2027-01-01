@@ -44,9 +44,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(polygonize, m)?)?;
     m.add_function(wrap_pyfunction!(transform_points, m)?)?;
     m.add_function(wrap_pyfunction!(transform_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(default_grid_search_paths, m)?)?;
     m.add_function(wrap_pyfunction!(set_grid_search_paths, m)?)?;
     m.add_function(wrap_pyfunction!(confine_grid_search_paths, m)?)?;
     m.add_function(wrap_pyfunction!(register_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_grid_cache, m)?)?;
     m.add_function(wrap_pyfunction!(set_network_enabled, m)?)?;
     m.add_function(wrap_pyfunction!(list_crs, m)?)?;
     m.add_function(wrap_pyfunction!(translate, m)?)?;
@@ -1319,6 +1321,21 @@ fn set_grid_search_paths(paths: Option<Vec<std::path::PathBuf>>) {
 #[pyfunction]
 fn confine_grid_search_paths() {
     terrio::crs::confine_grid_search_paths();
+}
+
+/// Returns the default directories where datum shift and geoid grids are looked up when no
+/// explicit search paths are set (`TERRIO_GRID_DIR`, `PROJ_DATA`, `PROJ_LIB`, PROJ's user
+/// directory and terrio's download cache; empty in WebAssembly).
+#[pyfunction]
+fn default_grid_search_paths() -> Vec<std::ffi::OsString> {
+    terrio::crs::default_grid_search_paths().into_iter().map(std::path::PathBuf::into_os_string).collect()
+}
+
+/// Resets cached grid lookup and decoded grid state so newly saved files in a search directory
+/// are discovered by subsequent `Transformer` instances.
+#[pyfunction]
+fn reset_grid_cache() {
+    terrio::crs::reset_grid_cache();
 }
 
 /// Registers a datum shift or geoid grid from memory, available even with confined search paths.
