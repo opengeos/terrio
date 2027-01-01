@@ -655,6 +655,52 @@ fn several_point_clouds_are_described_at_once() {
     }
 }
 
+#[test]
+fn files_created_while_the_datasets_are_read_are_not_replaced() {
+    use terrio::stac_items::{StacBatch, StacDataset, write_stac_items};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    std::fs::create_dir(d.join("items")).unwrap();
+    let path = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let inputs = [path("tiles/a.tif"), path("tiles/b.tif")];
+    let options = terrio::stac_item::StacItemOptions { datetime: Some("2024-06-01".into()), ..Default::default() };
+    let write = |output: &str, others: &str, overwrite: bool| {
+        // Another program writes its file once the first dataset is read.
+        let meanwhile = |done: usize, _: usize| {
+            if done == 1 {
+                std::fs::write(d.join(others), "theirs").unwrap();
+            }
+        };
+        let batch = StacBatch { jobs: std::num::NonZeroUsize::new(1), progress: Some(&meanwhile), ..Default::default() };
+        write_stac_items(&inputs, &path(output), StacDataset::Raster, None, overwrite, &batch, &options)
+    };
+    let error = write("x.ndjson", "x.ndjson", false).unwrap_err().to_string();
+    assert!(error.contains("was created while the datasets were read"), "{error}");
+    assert_eq!(read(d.join("x.ndjson")), "theirs");
+    let made = write("items", "items/b.json", false).unwrap();
+    assert_eq!((made.items.len(), made.failures.len()), (1, 1));
+    assert!(made.failures[0].error.to_string().contains("was created while"), "{:?}", made.failures);
+    assert!(read(d.join("items/b.json")) == "theirs" && read(d.join("items/a.json")).contains("Feature"));
+    write("x.ndjson", "x.ndjson", true).unwrap();
+    assert_eq!(read(d.join("x.ndjson")).lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn outputs_are_written_through_symbolic_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    std::fs::create_dir(d.join("real")).unwrap();
+    std::os::unix::fs::symlink("real/x.ndjson", d.join("x.ndjson")).unwrap();
+    for more in [&[][..], &["--overwrite"]] {
+        ok(d, &[&["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-o", "x.ndjson"], more].concat());
+        assert!(d.join("x.ndjson").is_symlink());
+        assert_eq!(read(d.join("real/x.ndjson")).lines().count(), 2);
+    }
+}
+
 /// With a limit on the size of files, as a full disk has.
 #[cfg(unix)]
 #[test]

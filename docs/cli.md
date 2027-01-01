@@ -522,7 +522,8 @@ terrio stac raster 'dems/*.tif' -o dems.parquet --asset-base-url https://example
 - A GeoParquet field with values of several types is written as text, with a warning. Where the `nodata` of
   some rasters is `-9999` and of others `"nan"`, the numbers become `"-9999.0"`, which `stac validate` and
   some readers refuse: write such rasters to separate files, or use another format. Objects without any
-  field are also written as text.
+  field are also written as text. Integers beside fractional numbers are written as floating-point
+  numbers, or as text where one is past 2^53, which these cannot hold.
 - Times in GeoParquet are UTC with microseconds: other offsets are converted, a date is its midnight, and
   further decimals are dropped. `proj:geometry` is WKB.
 - A GeoParquet file with items across the antimeridian does not declare its bounding boxes as a `covering`,

@@ -219,6 +219,13 @@ def test_items_of_a_list(raster, tmp_path):
     )
     assert web["features"][1]["assets"]["data"]["href"] == "https://a.com/dems/b.tif"
 
+    # What is returned is what is written, of one path too.
+    one = terrio.create_stac_raster(
+        paths[0], tmp_path / "one.json", format="geojson", datetime="2024-06-01"
+    )
+    assert one["type"] == "FeatureCollection"
+    assert json.loads((tmp_path / "one.json").read_text()) == one
+
     # Any sequence is a list of paths, and text is one path.
     same = terrio.create_stac_raster(UserList(paths), datetime="2024-06-01")
     assert same == items

@@ -230,17 +230,35 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
     let item = create(path, &options)?;
     let mut text = serde_json::to_vec_pretty(&item).map_err(|e| Error::InvalidData(e.to_string()))?;
     text.push(b'\n');
-    replace_file(&output_path, &text)?;
+    write_whole(&output_path, &text, true)?;
     Ok(item)
 }
 
-/// Writes a file whole or not at all, so that a failure leaves the one it replaces as it was. What is
-/// not a regular file, such as `/dev/stdout`, is written in place.
-pub(crate) fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+/// Writes a file whole or not at all, so that a failure leaves the one it replaces as it was. Without
+/// `overwrite`, one that was created since the caller looked is not replaced either. What is not a
+/// regular file, such as `/dev/stdout`, is written in place.
+pub(crate) fn write_whole(path: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    let found = std::fs::metadata(path);
+    if found.as_ref().is_ok_and(|m| !m.is_file()) {
         return Ok(std::fs::write(path, bytes)?);
     }
-    crate::vsi::write_local_atomic(path, |file| Ok(std::io::Write::write_all(file, bytes)?))
+    // A symbolic link to a file that does not exist yet.
+    if found.is_err_and(|e| e.kind() == NotFound)
+        && let Ok(target) = std::fs::read_link(path)
+    {
+        return write_whole(&path.parent().unwrap_or(std::path::Path::new("")).join(target), bytes, overwrite);
+    }
+    let write = |replace| crate::vsi::write_local_atomic_with_replace(path, replace, |file| Ok(std::io::Write::write_all(file, bytes)?));
+    match write(overwrite) {
+        Err(Error::Io(e)) if !overwrite && e.kind() == AlreadyExists => Err(Error::InvalidArgument(format!(
+            "'{}' was created while the datasets were read: overwrite (--overwrite) to replace it",
+            crate::vfs::shown_local_path(&path.to_string_lossy())
+        ))),
+        // Some file systems have no hard links, which are what does not replace a file.
+        Err(Error::Io(_)) if !overwrite && !path.exists() => write(true),
+        result => result,
+    }
 }
 
 /// Links a local dataset relative to `folder`, where its item is written, unless `options` give its

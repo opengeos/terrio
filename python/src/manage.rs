@@ -163,7 +163,9 @@ fn stac_items<'py>(
         .iter()
         .map(|f| format!("STAC: no item was created of '{}': {}", terrio::vsi::redact_diagnostic_location(&f.input), f.error));
     crate::issue_warnings(py, failed.collect())?;
-    let document = if several { document.into_collection() } else { document.items.into_iter().next().unwrap_or_default() };
+    // As in the file.
+    let collection = several || format == Some(si::StacItemsFormat::GeoJson);
+    let document = if collection { document.into_collection() } else { document.items.into_iter().next().unwrap_or_default() };
     py.import("json")?.call_method1("loads", (document.to_string(),))
 }
 
@@ -211,8 +213,8 @@ fn stac_items<'py>(
 ///     geom_precision: Decimals to round the footprint's coordinates to.
 ///
 /// Returns:
-///     dict: The item, or for a list the ItemCollection of its items. A dataset of a list that
-///         cannot be described is left out with a warning.
+///     dict: The item, or for a list or the format `"geojson"` the ItemCollection of its items. A
+///         dataset of a list that cannot be described is left out with a warning.
 ///
 /// Raises:
 ///     TerrioError: If the dataset cannot be read, or has no time and none is given.
@@ -312,8 +314,8 @@ fn create_stac_pointcloud<'py>(
 ///     geom_precision: Decimals to round the footprint's coordinates to.
 ///
 /// Returns:
-///     dict: The item, or for a list the ItemCollection of its items. A dataset of a list that
-///         cannot be described is left out with a warning.
+///     dict: The item, or for a list or the format `"geojson"` the ItemCollection of its items. A
+///         dataset of a list that cannot be described is left out with a warning.
 ///
 /// Raises:
 ///     TerrioError: If the dataset cannot be read, or has no time and none is given.

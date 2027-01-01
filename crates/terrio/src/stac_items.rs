@@ -5,7 +5,7 @@
 //! folder ([`write_stac_items`]): a GeoJSON ItemCollection, newline-delimited JSON, STAC GeoParquet
 //! or an item per file. [`crate::stac_item`] describes each.
 
-use crate::stac_item::{ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, link_from, replace_file};
+use crate::stac_item::{ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, link_from, write_whole};
 use crate::vfs::Location;
 use crate::vsi::redact_diagnostic_location;
 use crate::{Error, Result};
@@ -223,7 +223,7 @@ pub fn write_stac_items(
         link_from(folder, input, &mut options);
         let item = dataset.create(input, &options)?;
         if is_folder {
-            replace_file(&outputs[i], &pretty(&item)?).map_err(|e| not_written(&outputs[i], e))?;
+            write_whole(&outputs[i], &pretty(&item)?, overwrite).map_err(|e| not_written(&outputs[i], e))?;
         }
         Ok(item)
     });
@@ -242,7 +242,7 @@ pub fn write_stac_items(
         StacItemsFormat::NdJson => lines(&made.items, "\n").into_bytes(),
         _ => format!("{{\"type\":\"FeatureCollection\",\"features\":[\n{}]}}\n", lines(&made.items, ",\n")).into_bytes(),
     };
-    replace_file(&path, &bytes)?;
+    write_whole(&path, &bytes, overwrite)?;
     Ok(made)
 }
 
@@ -300,6 +300,8 @@ fn published_options(input: &str, batch: &StacBatch, options: &StacItemOptions) 
 
 /// The URL of the dataset at `location` once it is in the folder `base`. An EPT dataset is a folder.
 fn published(base: &str, location: &str) -> Result<String> {
+    // `/vsicurl/` is followed by a URL.
+    let location = location.trim_start_matches("/vsicurl/");
     let is_url = location.contains("://");
     let starts = |text: &str, schemes: &[&str]| schemes.iter().any(|s| text.get(..s.len()).is_some_and(|t| t.eq_ignore_ascii_case(s)));
     // Names are encoded in the URLs of web servers and files, and those of local files and the keys of
@@ -401,6 +403,8 @@ mod tests {
             ("https://a.com", "s3://b/x/a b#1.tif", "https://a.com/a%20b%231.tif"),
             ("s3://bucket/dems", "https://b.com/a%20b%231.tif?sig=1", "s3://bucket/dems/a b#1.tif"),
             ("s3://bucket/dems", "gs://b/a%20b.tif", "s3://bucket/dems/a%20b.tif"),
+            ("https://a.com", "/vsicurl/https://b.com/a%20b.tif?sig=1", "https://a.com/a%20b.tif"),
+            ("https://a.com", "/vsis3/b/x/a b#1.tif", "https://a.com/a%20b%231.tif"),
         ] {
             assert_eq!(published(base, location).unwrap(), href);
         }

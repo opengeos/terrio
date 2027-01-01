@@ -48,6 +48,8 @@ enum Type {
     Null,
     Bool,
     Int,
+    /// As `Int`, with one that a `Float` cannot hold.
+    LongInt,
     /// Integers past those of `Int`.
     UInt,
     Float,
@@ -63,6 +65,7 @@ impl Type {
         match value {
             Value::Null => Self::Null,
             Value::Bool(_) => Self::Bool,
+            Value::Number(n) if n.as_i64().is_some_and(|n| n.unsigned_abs() > 1 << 53) => Self::LongInt,
             Value::Number(n) if n.is_i64() => Self::Int,
             Value::Number(n) if n.is_u64() => Self::UInt,
             Value::Number(_) => Self::Float,
@@ -100,6 +103,7 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (Self::Int, Self::Float) | (Self::Float, Self::Int) => Self::Float,
+            (Self::Int, Self::LongInt) | (Self::LongInt, Self::Int) => Self::LongInt,
             (Self::List(a), Self::List(b)) => Self::List(Box::new(a.with(*b, path, mixed))),
             (Self::Struct(mut a), Self::Struct(b)) => {
                 for (name, t) in b {
@@ -130,7 +134,7 @@ fn column(t: &Type, values: &[Option<&Value>]) -> ArrayRef {
     match t {
         Type::Null => Arc::new(StringArray::new_null(values.len())),
         Type::Bool => Arc::new(BooleanArray::from_iter(values.iter().map(|v| v.and_then(Value::as_bool)))),
-        Type::Int => Arc::new(Int64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_i64)))),
+        Type::Int | Type::LongInt => Arc::new(Int64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_i64)))),
         Type::Float => Arc::new(Float64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_f64)))),
         Type::UInt => Arc::new(UInt64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_u64)))),
         Type::Struct(fields) if fields.is_empty() => column(&Type::Text, values),
@@ -525,6 +529,12 @@ mod tests {
         let (read, warnings) = round_trip(&[json!({ "n": u64::MAX }), json!({ "n": -1 })]);
         assert_eq!((&read[0]["n"], &read[1]["n"]), (&json!(u64::MAX.to_string()), &json!("-1")));
         assert!(warnings.len() == 1 && warnings[0].ends_with(": n"), "{warnings:?}");
+        // Integers become floating-point numbers beside others only where these can hold them.
+        let long = 9007199254740993i64;
+        let (read, warnings) = round_trip(&[json!({ "a": [long, 1], "b": [1, 0.5], "c": [long, 1, 0.5] })]);
+        assert_eq!((&read[0]["a"], &read[0]["b"]), (&json!([long, 1]), &json!([1.0, 0.5])));
+        assert_eq!(read[0]["c"], json!([long.to_string(), "1", "0.5"]));
+        assert!(warnings.len() == 1 && warnings[0].ends_with(": c"), "{warnings:?}");
     }
 
     #[test]
