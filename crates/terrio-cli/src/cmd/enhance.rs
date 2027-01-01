@@ -58,6 +58,9 @@ pub fn run(a: Args) -> terrio::Result<()> {
         return Err(terrio::Error::InvalidArgument("give --equalize, --config FILE or --src-scale MIN MAX".into()));
     };
     let Some(output) = a.output else {
+        if !a.out.metadata.is_empty() {
+            return Err(terrio::Error::InvalidArgument("--metadata requires a raster output".into()));
+        }
         let text = format_luts(&luts);
         return match &a.config {
             Some(config) => Ok(std::fs::write(config, text)?),
