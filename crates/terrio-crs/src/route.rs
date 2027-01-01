@@ -517,6 +517,8 @@ struct OperationContext<'a> {
     searched: SearchedAreas,
     /// Whether this is a leg of a longer search.
     leg: bool,
+    /// Whether PROJ searches from the target to the source, and runs what it finds in reverse.
+    backwards: bool,
 }
 
 impl<'a> OperationContext<'a> {
@@ -527,7 +529,7 @@ impl<'a> OperationContext<'a> {
     /// The context of a leg of a search between CRSs of the areas `searched`.
     fn within(src: &'a Def, dst: &'a Def, all: bool, searched: SearchedAreas) -> Self {
         let framed = [src, dst].iter().any(|d| d.unresolved().is_some_and(|u| u.ballpark));
-        Self { src, dst, aoi: searched.of_interest(), all, framed, ballpark_heights: false, searched, leg: false }
+        Self { src, dst, aoi: searched.of_interest(), all, framed, ballpark_heights: false, searched, leg: false, backwards: false }
     }
 
     /// A transformation as PROJ frames it between the CRSs: of unknown accuracy, when framed by a
@@ -607,6 +609,18 @@ impl Route {
     /// geoid model.
     pub fn leg(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
         Self::build(&OperationContext { leg: true, ..OperationContext::within(src, dst, all, searched) })
+    }
+
+    /// [`Route::leg`] to or from the CRS of a geoid model of the target, when the source has no
+    /// heights of its own: PROJ searches from the target, and runs what it finds in reverse.
+    pub fn leg_backwards(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
+        Self::build(&OperationContext { leg: true, backwards: true, ..OperationContext::within(src, dst, all, searched) })
+    }
+
+    /// The route from `src` to `dst`, of a search between CRSs of the areas `searched`, or with `all`
+    /// as if every grid were available.
+    pub fn whole(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
+        Self::build(&OperationContext::within(src, dst, all, searched))
     }
 
     /// Leaves out the chains through ETRS89, unless there is no other, to or from a national
@@ -903,7 +917,8 @@ impl Route {
         match &self.kind {
             Kind::Same => 0.0,
             Kind::List(list) if list.is_empty() => -1.0,
-            Kind::Chains { chains, .. } if chains.is_empty() => -1.0,
+            // PROJ's ballpark alone, which is exact when it is a longitude rotation.
+            Kind::Chains { chains, ballpark } if chains.is_empty() => ballpark.as_ref().map_or(-1.0, |b| b.accuracy),
             Kind::Chains { chains, ballpark: None } if chains.len() == 1 => chains[0].rank.accuracy,
             Kind::Hub => -1.0,
             _ => {
@@ -1321,7 +1336,7 @@ fn chains(a: u32, b: u32, ctx: &OperationContext) -> Kind {
     let extents = ctx.searched.looked_up();
     // PROJ looks for the transformations to a projected CRS from it, and runs them in reverse:
     // those it finds are the chains from `b` to `a` (it sorts them once reversed).
-    let reverse = !dst.is_geographic();
+    let reverse = !dst.is_geographic() || ctx.backwards;
     let (ga, gb) = if reverse { (gb, ga) } else { (ga, gb) };
     let mut found = crs_code_chains(reg, ga, gb, &extents, all);
     let ensemble_only = !found.is_empty() && found.iter().all(|f| f.legs.iter().any(|&(i, _)| reg.ops[i].ensemble));
@@ -1534,7 +1549,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
         return kind;
     }
     let extents = ctx.searched.looked_up();
-    let reverse = !dst.is_geographic();
+    let reverse = !dst.is_geographic() || ctx.backwards;
     let (ga, gb) = if reverse { (gb, ga) } else { (ga, gb) };
     let mut found = datum_chains(reg, ga, gb, &extents, all);
     if reverse {

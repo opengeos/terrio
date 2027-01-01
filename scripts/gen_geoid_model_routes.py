@@ -56,6 +56,8 @@ GRIDS = {
     "no_kv_href2008a.tif": 31.0,
     "at_bev_GEOID_GRS80_Oesterreich.tif": 32.0,
     "si_gurs_SLO-VRP2016-Koper.tif": 33.0,
+    "uk_os_OSGM15_GB.tif": 34.0,
+    "at_bev_GEOID_BESSEL_Oesterreich.tif": 35.0,
 }
 CASES = [
     # Through a time-dependent transformation to a WGS 84 realization and back.
@@ -102,6 +104,15 @@ CASES = [
     # through ETRS89 to the one of Slovenia's.
     ("EPSG:4230+9394", "EPSG:4937", 1.2435, 38.8213),
     ("EPSG:4237+8690", "EPSG:4937", 16.345, 46.3442),
+    # Into heights, by the transformations PROJ finds from them: not through ETRF2000, which it only
+    # finds the other way round.
+    ("EPSG:4173+5701", "EPSG:4937", -6.2516, 53.5312),
+]
+# Through a longitude rotation between CRSs on one ellipsoid: PROJ gives it an accuracy of 0 m, but
+# refuses it without ballparks. One way each, as longitudes count from Bern in EPSG:4801.
+ROTATIONS = [
+    ("EPSG:4801+9274", "EPSG:4979", 2.5465, 47.1473),
+    ("EPSG:4979", "EPSG:4801+9274", 9.9859, 47.1473),
 ]
 # To the geoid model and back to the same CRS, in 3D, by the same transformations.
 RETURNS = [
@@ -165,10 +176,12 @@ def main():
         pyproj.network.set_network_enabled(False)
         lines = []
         cases = [(False, *case) for case in CASES] + [(True, *case) for case in RETURNS]
+        cases += [(False, *case) for case in ROTATIONS]
         for promoted, source, target, x, y in cases:
-            for a, b in ((source, target), (target, source)):
+            one_way = (source, target, x, y) in ROTATIONS
+            for a, b in ((source, target), (target, source))[: 1 if one_way else 2]:
                 ends = (CRS(c).to_3d() if promoted else CRS(c) for c in (a, b))
-                t = Transformer.from_crs(*ends, always_xy=True, allow_ballpark=False)
+                t = Transformer.from_crs(*ends, always_xy=True, allow_ballpark=one_way)
                 placed = t.transform(x, y, 200.0, errcheck=True)
                 numbers = map(repr, (x, y, 200.0, *placed))
                 lines.append("\t".join([a, b, *numbers, "3D" if promoted else "2D"]))
