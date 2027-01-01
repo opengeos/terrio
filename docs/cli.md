@@ -615,9 +615,9 @@ be read.
 - `--download-schemas` downloads those schemas, and the ones they refer to, from the URLs that the document
   and its schemas name, so a document can then have terrio send requests to the servers it names. One
   that cannot be downloaded is an error. Headers set for every request (`GDAL_HTTP_HEADERS`) are sent
-  only to the host of a remote document that you name, not to other hosts of schemas; those set for a URL
-  prefix are sent there. Schemas are never read from local files. `--check-links` does not
-  turn this on, nor does this turn on `--check-links`.
+  only to the origin (scheme, host and port) of a remote document that you name, not to other origins of
+  schemas; those set for a URL prefix are sent there. Schemas are never read from local files.
+  `--check-links` does not turn this on, nor does this turn on `--check-links`.
 - Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
 - Newline-delimited JSON is validated as a list of its items.
 - `--check-links` also checks that each asset and link exists, local or remote; of a remote

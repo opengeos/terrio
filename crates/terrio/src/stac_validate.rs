@@ -81,8 +81,9 @@ pub struct StacValidationOptions {
     pub check_links: bool,
     /// Downloads the schemas that are not part of terrio, from the URLs that the document and its
     /// schemas name, under the same rules. Headers configured for every request are sent only to the
-    /// host of the location that the caller gives. Without it no schema is requested, and a document that
-    /// declares such a schema is not valid: an error names the schema that was not checked.
+    /// origin (scheme, host and port) of the location that the caller gives. Without it no schema is
+    /// requested, and a document that declares such a schema is not valid: an error names the schema
+    /// that was not checked.
     pub download_schemas: bool,
     /// Leaves what the document holds out of the report: values, ids, the names of properties that are
     /// not allowed and the URLs of schemas that are not part of terrio. Paths are kept, which hold the
@@ -524,9 +525,9 @@ impl Source {
         if !self.download {
             return Err(NOT_DOWNLOADED.into());
         }
-        // The headers configured for all requests can be credentials, and the document chose this host:
-        // only the one that the caller named is sent them. Those configured for a URL's prefix are
-        // sent there.
+        // The headers configured for all requests can be credentials, and the document chose this URL:
+        // only the origin (scheme, host and port) that the caller named is sent them. Those configured
+        // for a URL's prefix are sent there.
         let mut options = crate::config::ThreadOptions::default();
         if !crate::stac::same_http_asset_origin(&self.asked, url) {
             options.insert("GDAL_HTTP_HEADERS".into(), None);
@@ -843,19 +844,19 @@ mod tests {
                 };
                 validate(&local(&format!("local{i}")));
                 assert_eq!(taken(&at_other), schemas(&format!("local{i}"), false), "{options:?}");
-                // The host of a remote document that the caller named is sent the headers, for its schemas too.
+                // The origin of a remote document that the caller named is sent the headers, for its schemas too.
                 let tag = format!("remote{i}");
                 validate(&format!("{document_host}/catalog/{tag}/{here}-{there}.json"));
                 assert_eq!(taken(&at_other), schemas(&tag, false), "{options:?}");
                 assert_eq!(taken(&at_document)[1..], schemas(&tag, true), "{options:?}");
-                // A host that it redirects to is not.
+                // An origin that it redirects to is not.
                 let tag = format!("moved{i}");
                 validate(&format!("{document_host}/to/{there}/catalog/{tag}/{there}.json"));
                 assert_eq!(taken(&at_other)[1..], schemas(&tag, false), "{options:?}");
                 taken(&at_document);
             });
         }
-        // Headers configured for the schemas' own host are sent to it.
+        // Headers configured for the schemas' own origin are sent to it.
         let prefix = format!("{other}/");
         crate::http::set_path_specific_option(&prefix, "GDAL_HTTP_HEADERS", Some("X-Key: SECRET"));
         let report = super::validate_stac(&local("own"), &DOWNLOAD);
