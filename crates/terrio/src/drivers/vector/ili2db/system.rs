@@ -34,6 +34,8 @@ pub(super) struct ClassTable {
     /// The columns that refer to another table: the roles of an association, the associations embedded in a class, or the
     /// attributes that a structure is the type of.
     pub foreign_keys: Vec<ForeignKey>,
+    /// The columns that come before `T_Id`.
+    pub lead: usize,
     /// The columns, by position, of the constraints that SQLite gives an index to.
     pub autoindexes: Vec<Vec<usize>>,
     /// A table of a second geometry column, which a GeoPackage table cannot have.
@@ -89,10 +91,14 @@ pub(super) enum ColumnKind {
     Numeric {
         unit: Option<String>,
     },
-    Boolean,
+    /// The domain it is typed by: `INTERLIS.BOOLEAN` or a domain of the models.
+    Boolean(String),
     Date,
     DateTime,
     Time,
+    /// An attribute that extends one of a class above it, with the enumeration it narrows to: the column is that of the base,
+    /// and only its domain for the tables of the extension is written.
+    Extension(String),
     /// An enumeration, with the qualified name of the domain that defines it.
     Enumeration {
         domain: Option<String>,
@@ -224,7 +230,7 @@ pub(super) fn database(
         .collect();
     srs.sort_by_key(|(id, _)| *id);
 
-    let boolean = classes.iter().flat_map(|c| &c.columns).any(|c| matches!(c.kind, ColumnKind::Boolean));
+    let boolean = classes.iter().flat_map(|c| &c.columns).any(|c| matches!(&c.kind, ColumnKind::Boolean(d) if d == "INTERLIS.BOOLEAN"));
     let geometry_of = |c: &ClassTable| {
         c.columns.iter().find_map(|column| match &column.kind {
             ColumnKind::Geometry(g) => Some((column.name.clone(), g.clone())),
@@ -309,12 +315,14 @@ pub(super) fn database(
             ]);
         }
         for column in &class.columns {
-            attribute_names.push(vec![
-                text(format!("{}.{}", column.owner, column.ili)),
-                text(column.name.as_str()),
-                text(table),
-                Value::Null,
-            ]);
+            if !matches!(column.kind, ColumnKind::Extension(_)) {
+                attribute_names.push(vec![
+                    text(format!("{}.{}", column.owner, column.ili)),
+                    text(column.name.as_str()),
+                    text(table),
+                    Value::Null,
+                ]);
+            }
             let own = column.subtype.as_deref().map_or(Value::Null, text);
             // `None` is the subtype of the column: that of the `superClass` that declares it, if it does.
             let mut prop = |subtype: Option<&str>, tag: &str, setting: &str| {
@@ -340,11 +348,11 @@ pub(super) fn database(
                         prop(None, "unit", unit);
                     }
                 }
-                ColumnKind::Boolean => {
+                ColumnKind::Boolean(domain) => {
                     prop(None, "typeKind", "BOOLEAN");
                     // The subtype is the table of each class that has the column, as `ili2gpkg` writes it.
                     for t in &column.tables {
-                        prop(Some(t), "enumDomain", "INTERLIS.BOOLEAN");
+                        prop(Some(t), "enumDomain", domain);
                     }
                 }
                 ColumnKind::Geometry(g) => {
@@ -356,6 +364,12 @@ pub(super) fn database(
                     prop(None, "geomType", g.geom_type);
                     prop(None, "typeKind", g.type_kind);
                     prop(None, "srid", &g.srid.to_string());
+                }
+                ColumnKind::Extension(domain) => {
+                    for t in &column.tables {
+                        prop(Some(t), "enumDomain", domain);
+                    }
+                    continue;
                 }
                 ColumnKind::Date => prop(None, "typeKind", "DATE"),
                 ColumnKind::DateTime => prop(None, "typeKind", "DATETIME"),
@@ -406,7 +420,7 @@ pub(super) fn database(
     for class in classes {
         let index = class.index;
         let sql = format!("CREATE INDEX {index} ON {} ( t_basket )", class.name);
-        indexes.push(Index { name: index, table: class.name.clone(), sql, columns: vec![1] });
+        indexes.push(Index { name: index, table: class.name.clone(), sql, columns: vec![1 + class.lead] });
         for key in class.foreign_keys {
             let sql = format!("CREATE INDEX {} ON {} ( {} )", key.index, class.name, key.column);
             indexes.push(Index { name: key.index, table: class.name.clone(), sql, columns: vec![key.position] });

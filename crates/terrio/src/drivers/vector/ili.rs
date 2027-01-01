@@ -100,6 +100,8 @@ pub(crate) struct Class {
     pub description: Option<String>,
     /// The `!!@ ili2db.dispName` before the class.
     pub display_name: Option<String>,
+    /// The `!!@ ili2db.mapping` before the class: how `ili2gpkg` writes a structure (`MultiSurface`, `MultiLine`...).
+    pub mapping: Option<String>,
     pub attributes: Vec<Attribute>,
 }
 
@@ -246,6 +248,10 @@ pub(crate) enum GeometryKind {
     Polyline,
     Surface,
     Area,
+    /// A structure that holds a list of structures of one surface each (the `GM_MultiSurface` of ISO 19107).
+    MultiSurface,
+    /// The same of lines (`GM_MultiCurve`).
+    MultiPolyline,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -259,6 +265,8 @@ enum Note {
     Documentation(String),
     /// The value of `!!@ ili2db.dispName`: never empty.
     DisplayName(String),
+    /// The value of `!!@ ili2db.mapping`: never empty.
+    Mapping(String),
 }
 
 #[derive(Debug)]
@@ -492,9 +500,16 @@ fn lex(text: &str) -> Res<Lexed> {
     for group in annotations.chunk_by(|x, y| x.0 == y.0) {
         let at = group[0].0;
         let lines: Vec<&[char]> = group.iter().map(|g| g.1).collect();
-        match metavalue(&join_lines(&lines)) {
-            Ok(Some(name)) => notes.push((at, Note::DisplayName(name))),
-            Ok(None) => {}
+        let text = join_lines(&lines);
+        match metavalue(&text) {
+            Ok(name) => {
+                if let Some(name) = name {
+                    notes.push((at, Note::DisplayName(name)));
+                }
+                if let Ok(Some(mapping)) = metavalue_of(&text, "ili2db.mapping") {
+                    notes.push((at, Note::Mapping(mapping)));
+                }
+            }
             Err(()) => malformed.push(at),
         }
     }
@@ -534,6 +549,11 @@ fn is_tok(c: char) -> bool {
 /// and four hexadecimal digits. The pairs are separated by `;`, which may repeat and may end the text but
 /// not start it.
 fn metavalue(c: &[char]) -> std::result::Result<Option<String>, ()> {
+    metavalue_of(c, "ili2db.dispName")
+}
+
+/// The value of the pairs of an annotation for `wanted`, read as `metavalue` reads the display name.
+fn metavalue_of(c: &[char], wanted: &str) -> std::result::Result<Option<String>, ()> {
     let c = trim(c);
     let skip = |mut i: usize| {
         while c.get(i).copied().is_some_and(is_sep) {
@@ -592,7 +612,7 @@ fn metavalue(c: &[char]) -> std::result::Result<Option<String>, ()> {
             i += n;
             &c[i - n..i]
         };
-        if key.iter().copied().eq("ili2db.dispName".chars()) {
+        if key.iter().copied().eq(wanted.chars()) {
             let value: String = trim(value).iter().collect();
             name = Some(value).filter(|v| !v.is_empty());
         }
@@ -1093,8 +1113,9 @@ impl Parser {
         let is_structure = self.is_kw("STRUCTURE");
         let description = self.documentation_here();
         let display_name = self.display_name_here();
+        let mapping = self.notes_here().filter_map(|n| if let Note::Mapping(m) = n { Some(m.clone()) } else { None }).last();
         self.i += 1;
-        let mut class = Class { name: self.name()?, is_structure, description, display_name, ..Default::default() };
+        let mut class = Class { name: self.name()?, is_structure, description, display_name, mapping, ..Default::default() };
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL"])?;
         class.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
         class.extended = flags.iter().any(|f| f == "EXTENDED");
@@ -1175,7 +1196,7 @@ impl Parser {
     fn display_name_here(&self) -> Option<String> {
         let names = self.notes_here().filter_map(|n| match n {
             Note::DisplayName(name) => Some(name.clone()),
-            Note::Documentation(_) => None,
+            Note::Documentation(_) | Note::Mapping(_) => None,
         });
         names.last()
     }
@@ -2494,7 +2515,7 @@ impl Catalog {
 
     /// The geometry `domain` ends in, following `EXTENDS` when it has no type of its own (`= MANDATORY;`).
     pub(crate) fn geometry_domain<'a>(&'a self, scope: Scope<'a>, domain: &'a Domain) -> Result<Option<GeometryShape>> {
-        self.resolve_domain(scope, domain, &domain.name, &scope.model.name)
+        self.resolve_domain(scope, domain, &domain.name, scope.model)
             .and_then(|resolved| match resolved {
                 Named::Domain(at, Some(ty), foreign) => Ok(self.geometry_at(at, ty, 1)?.map(|mut shape| {
                     shape.foreign |= foreign;
@@ -2551,16 +2572,48 @@ impl Catalog {
                 shape.foreign |= foreign;
                 shape
             })),
+            Named::Structure => self.wrapped_surfaces(scope, name, depth),
             _ => Ok(None),
         }
     }
 
-    fn extends_foreign<'a>(&'a self, mut at: Scope<'a>, mut domain: &'a Domain, root_model: &str) -> bool {
+    /// A structure that is a list of structures that each hold one surface or one line, as the models of the cadastre wrap a
+    /// multisurface or a multiline: the geometry the items hold.
+    fn wrapped_surfaces<'a>(
+        &'a self,
+        scope: Scope<'a>,
+        name: &str,
+        depth: usize,
+    ) -> std::result::Result<Option<GeometryShape>, Unresolved> {
+        let Ok(Defined::Structure(outer)) = self.lookup(scope, name) else { return Ok(None) };
+        // `ili2gpkg` writes a geometry only for the structures it is told to (`!!@ ili2db.mapping=MultiSurface`).
+        if !matches!(outer.class.mapping.as_deref(), Some("MultiSurface" | "MultiLine")) {
+            return Ok(None);
+        }
+        let [list] = outer.class.attributes.as_slice() else { return Ok(None) };
+        let Type::Collection(of) = &list.ty else { return Ok(None) };
+        let Type::Named(inner) = &**of else { return Ok(None) };
+        let at = Scope { model: outer.model, topic: outer.topic };
+        let Ok(Defined::Structure(item)) = self.lookup(at, inner) else { return Ok(None) };
+        let [value] = item.class.attributes.as_slice() else { return Ok(None) };
+        let held = Scope { model: item.model, topic: item.topic };
+        Ok(self.geometry_at(held, &value.ty, depth + 1)?.and_then(|g| {
+            // The mapping says what the structure is: one that holds the other kind of item is not written as a geometry.
+            let kind = match (g.kind, outer.class.mapping.as_deref()) {
+                (GeometryKind::Surface, Some("MultiSurface")) => GeometryKind::MultiSurface,
+                (GeometryKind::Polyline, Some("MultiLine")) => GeometryKind::MultiPolyline,
+                _ => return None,
+            };
+            Some(GeometryShape { kind, ..g })
+        }))
+    }
+
+    fn extends_foreign<'a>(&'a self, mut at: Scope<'a>, mut domain: &'a Domain, root: &Model) -> bool {
         for _ in 0..=MAX_NESTING {
             let Some(base) = &domain.extends else { return false };
             match self.lookup(at, base) {
                 Ok(Defined::Domain(s, d)) => {
-                    if s.model.name != root_model {
+                    if !imports_model(root, s.model) {
                         return true;
                     }
                     (at, domain) = (s, d);
@@ -2670,6 +2723,14 @@ impl Catalog {
             })),
             _ => Ok(None),
         }
+    }
+
+    /// The type that the domain `name` has, with the place that defines it (the names inside the type are read there) and its
+    /// qualified name.
+    pub(crate) fn domain_type<'a>(&'a self, scope: Scope<'a>, name: &str) -> Option<(Scope<'a>, &'a Type, String)> {
+        let Ok(Named::Domain(at, Some(ty), _)) = self.named(scope, name) else { return None };
+        let Ok((Defined::Domain(own, domain), _)) = self.lookup_with_topic(scope, name) else { return None };
+        Some((at, ty, qualified(own, &domain.name)))
     }
 
     /// The values of a domain: those of the enumeration it is, with its extensions applied,
@@ -2782,7 +2843,7 @@ impl Catalog {
         };
         match defined {
             Defined::Structure(_) => Ok(Named::Structure),
-            Defined::Domain(at, domain) => self.resolve_domain(at, domain, name, &scope.model.name),
+            Defined::Domain(at, domain) => self.resolve_domain(at, domain, name, scope.model),
         }
     }
 
@@ -2791,13 +2852,14 @@ impl Catalog {
         mut at: Scope<'a>,
         mut domain: &'a Domain,
         name: &str,
-        root_model: &str,
+        root: &Model,
     ) -> std::result::Result<Named<'a>, Unresolved> {
-        let mut foreign = at.model.name != root_model;
+        // A domain of a model the root does not import (or reaches through one it does not import) is another model's.
+        let mut foreign = !imports_model(root, at.model);
         // A domain without a type of its own (`= MANDATORY;`) has that of its base.
         for _ in 0..=MAX_NESTING {
             if let Some(ty) = &domain.ty {
-                foreign |= self.extends_foreign(at, domain, root_model);
+                foreign |= self.extends_foreign(at, domain, root);
                 return Ok(Named::Domain(at, Some(ty), foreign));
             }
             let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None, foreign)) };
@@ -2812,7 +2874,7 @@ impl Catalog {
             }
             match self.lookup(at, base)? {
                 Defined::Domain(s, d) => {
-                    foreign |= s.model.name != root_model;
+                    foreign |= !imports_model(root, s.model);
                     (at, domain) = (s, d);
                 }
                 Defined::Structure(_) => return Ok(Named::Structure),
