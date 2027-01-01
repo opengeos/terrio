@@ -610,7 +610,8 @@ be read.
 - The schemas of STAC 1.0.0 and 1.1.0 and of the extensions that `stac raster` and `stac pointcloud`
   write (projection, raster, EO, pointcloud and classification 2.0.0) are part of terrio, so their items
   are validated offline. Nothing is requested for others: a document that declares one is reported as not
-  valid, with an error that names the schema that was not checked, given once for a list.
+  valid, with an error that names the schema that was not checked, given for each member of a list that
+  declares it.
 - `--download-schemas` downloads those schemas, and the ones they refer to, from the URLs that the document
   and its schemas name, so a document can then have terrio send requests to the servers it names. One
   that cannot be downloaded is an error. Headers set for every request (`GDAL_HTTP_HEADERS`) are sent

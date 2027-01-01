@@ -15,7 +15,7 @@ use jsonschema::error::ValidationErrorKind;
 use jsonschema::{ValidationError, Validator};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// The schemas that are part of terrio, by URL without `https://`.
@@ -188,7 +188,6 @@ fn validate_from(document: &Value, location: &str, asked: &str, options: &StacVa
     let mut run = Run {
         mask: options.mask_values,
         schemas: Schemas::new(location, asked, options.download_schemas),
-        unusable: HashSet::new(),
         errors: Vec::new(),
         warnings: Vec::new(),
     };
@@ -249,8 +248,6 @@ struct Run {
     /// [`StacValidationOptions::mask_values`].
     mask: bool,
     schemas: Schemas,
-    /// The schemas reported as unusable, which every member of a list can declare.
-    unusable: HashSet<String>,
     errors: Vec<StacIssue>,
     warnings: Vec<StacIssue>,
 }
@@ -297,7 +294,8 @@ impl Run {
                         fail(&path, message, Some(&url));
                     }
                 }
-                Err(e) if self.unusable.insert(url.clone()) => {
+                // For each member of a list, as none of them is checked against it.
+                Err(e) => {
                     let declared = if declared.is_empty() { "stac_version" } else { &declared };
                     let message = if mask {
                         "its schema is not part of terrio or could not be used, so it was not checked".to_string()
@@ -306,19 +304,21 @@ impl Run {
                     };
                     fail(declared, message, Some(&url));
                 }
-                Err(_) => {}
             }
         }
     }
 
     /// Checks that the assets and links of `parts` exist, and returns how many do.
     fn links(&mut self, parts: &[(String, &Value)], location: &str) -> Result<usize> {
+        let mask = self.mask;
+        // `what` happened, with the details that quote the document.
+        let said = |what: &str, details: String| if mask { what.to_string() } else { details };
         let mut wanted: Vec<(String, StacIssue)> = Vec::new();
         let not_a_file = |href: &str| NOT_FILES.iter().any(|s| href.get(..s.len()).is_some_and(|h| h.eq_ignore_ascii_case(s)));
         let unopened = "was not checked: terrio does not open such links";
         for (at, part) in parts {
             let issue = |path: String, message: &str| StacIssue {
-                id: part["id"].as_str().map(str::to_string),
+                id: part["id"].as_str().filter(|_| !mask).map(str::to_string),
                 path: join(at, &path),
                 message: message.into(),
                 schema: None,
@@ -333,7 +333,9 @@ impl Run {
                 let href = crate::stac::resolve_href(location, href);
                 match crate::stac::signed_asset(href, part, location) {
                     Ok(href) => wanted.push((href, issue(path, ""))),
-                    Err(e) => self.warnings.push(issue(path, &format!("was not checked: {}", redact_url(&e.to_string())))),
+                    Err(e) => self
+                        .warnings
+                        .push(issue(path, &said("was not checked", format!("was not checked: {}", redact_url(&e.to_string()))))),
                 }
             }
             for (i, link) in part["links"].as_array().into_iter().flatten().enumerate() {
@@ -366,15 +368,15 @@ impl Run {
             match &found[index[href.as_str()]] {
                 Look::Exists => exist += 1,
                 Look::Missing => {
-                    issue.message = format!("'{shown}' does not exist");
+                    issue.message = said("does not exist", format!("'{shown}' does not exist"));
                     self.errors.push(issue);
                 }
                 Look::Failed(why) => {
-                    issue.message = format!("could not be opened: {why}");
+                    issue.message = said("could not be opened", format!("could not be opened: {why}"));
                     self.errors.push(issue);
                 }
                 Look::Unchecked(why) => {
-                    issue.message = format!("'{shown}' was not checked: {why}");
+                    issue.message = said("was not checked", format!("'{shown}' was not checked: {why}"));
                     self.warnings.push(issue);
                 }
             }
@@ -900,7 +902,7 @@ mod tests {
     #[cfg(remote)]
     #[test]
     fn schemas_are_read_through_redirects() {
-        let (url, _) = serve(|request| {
+        let (url, seen) = serve(|request| {
             let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             match request.split(' ').nth(1).unwrap() {
                 "/moved.json" => "HTTP/1.1 302 Found\r\nLocation: /v2/schema.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
@@ -919,8 +921,23 @@ mod tests {
         let list = serde_json::json!({ "collections": [collection("a"), collection("b")] });
         let report = validate_stac_document(&list, "", &DOWNLOAD).unwrap();
         let errors: Vec<_> = report.errors.iter().map(|e| (e.path.as_str(), e.message.contains("could not be used"))).collect();
-        // A schema that cannot be read is reported once.
-        assert_eq!(errors, [("collections[0]", false), ("collections[0].stac_extensions[1]", true), ("collections[1]", false)]);
+        // A schema that cannot be read is reported for each document that declares it.
+        let expected = [
+            ("collections[0]", false),
+            ("collections[0].stac_extensions[1]", true),
+            ("collections[1]", false),
+            ("collections[1].stac_extensions[1]", true),
+        ];
+        assert_eq!(errors, expected);
+        // Each schema is asked for once.
+        let asked = |path: &str| seen.lock().unwrap().iter().filter(|r| r.split(' ').nth(1) == Some(path)).count();
+        assert_eq!((asked("/moved.json"), asked("/gone.json")), (1, 1));
+        // Nor is a member shown as checked when downloads are off.
+        let offline = validate_stac_document(&list, "", &Default::default()).unwrap();
+        for member in ["a", "b"] {
+            let errors: Vec<_> = offline.errors.iter().filter(|e| e.id.as_deref() == Some(member)).collect();
+            assert!(errors.len() == 2 && errors.iter().all(|e| e.message.contains("was not checked")), "{offline:?}");
+        }
         assert!(report.errors[0].message.contains("x:field"), "{report:?}");
     }
 
@@ -1003,6 +1020,34 @@ mod tests {
         let report = validate_stac_document(&catalog, "", &options).unwrap();
         assert_eq!((report.links_checked, report.errors.len(), report.warnings.len()), (Some(0), 0, 1), "{report:?}");
         assert!(report.warnings[0].message.contains("another host"), "{report:?}");
+    }
+
+    #[test]
+    fn masked_reports_of_links_do_not_quote_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = dir.path().join("catalog.json");
+        std::fs::write(dir.path().join("SECRET.json"), "{}").unwrap();
+        // One that exists, is missing, cannot be opened (a name with a null character) and is not checked.
+        let hrefs = ["SECRET.json", "SECRET-gone.json", "SECRET\0.json", "ftp://SECRET/a.json", "mailto:SECRET"];
+        let links: Vec<_> = hrefs.iter().map(|href| serde_json::json!({ "rel": "child", "href": href })).collect();
+        let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "SECRET", "description": "d", "links": links });
+        let report = |mask_values| {
+            let options = StacValidationOptions { check_links: true, mask_values, ..Default::default() };
+            validate_stac_document(&catalog, location.to_str().unwrap(), &options).unwrap()
+        };
+        let (masked, open) = (report(true), report(false));
+        assert!(!format!("{masked:?}").contains("SECRET"), "{masked:?}");
+        // They differ in what they quote only.
+        let places = |issues: &[super::StacIssue]| issues.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            (masked.links_checked, places(&masked.errors), places(&masked.warnings)),
+            (Some(1), places(&open.errors), places(&open.warnings))
+        );
+        let messages: Vec<_> = masked.errors.iter().chain(&masked.warnings).map(|i| i.message.as_str()).collect();
+        for expected in ["does not exist", "could not be opened", "was not checked"] {
+            assert!(messages.contains(&expected), "{expected}: {masked:?}");
+        }
+        assert!(open.errors.iter().any(|e| e.id.as_deref() == Some("SECRET") && e.message.contains("SECRET-gone.json")), "{open:?}");
     }
 
     #[test]
