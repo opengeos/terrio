@@ -2466,8 +2466,11 @@ fn looks_like_wkt(s: &str) -> bool {
         .any(|keys| keywords::is(head, keys))
 }
 
-/// The name in a WKT definition's outermost node.
+/// The name in a WKT definition's outermost node (via the parsed WKT tree when valid).
 fn wkt_name(wkt: &str) -> Option<String> {
+    if let Some(name) = parsed::tree(wkt).and_then(|root| root.name().map(without_code).map(str::to_string)) {
+        return Some(name);
+    }
     let start = wkt.find('"')? + 1;
     let end = start + wkt[start..].find('"')?;
     Some(without_code(&wkt[start..end]).to_string())

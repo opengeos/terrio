@@ -329,6 +329,13 @@ fn a_datum_anchor_epoch_is_written_and_read_back() {
     assert_eq!(again["datum"]["anchor_epoch"], json!(1993.0), "{again}");
     let without: Value = serde_json::from_str(&SpatialRef::from_wkt(&wkt("")).to_projjson().unwrap()).unwrap();
     assert!(without["datum"].get("anchor_epoch").is_none(), "{without}");
+    // Database-only EPSG SpatialRefs emit the registry anchor_epoch (matching PROJ 9.9.1).
+    let epsg_3067 = SpatialRef { epsg: Some(3067), ..Default::default() };
+    let pj_3067: Value = serde_json::from_str(&epsg_3067.to_projjson().unwrap()).unwrap();
+    assert_eq!(pj_3067["base_crs"]["datum"]["anchor_epoch"], json!(1997.0), "{pj_3067}");
+    let epsg_6318 = SpatialRef { epsg: Some(6318), ..Default::default() };
+    let pj_6318: Value = serde_json::from_str(&epsg_6318.to_projjson().unwrap()).unwrap();
+    assert_eq!(pj_6318["datum"]["anchor_epoch"], json!(2010.0), "{pj_6318}");
 }
 
 /// A WKT 2 compound CRS's vertical datum `ANCHOREPOCH` is written as the vertical reference

@@ -69,6 +69,9 @@ struct Anchors {
 
 fn anchors(s: &SpatialRef) -> Anchors {
     let none = Anchors { geodetic: false, vertical: false, vertical_epoch: None };
+    if s.epsg.is_some() && s.wkt.is_none() && s.proj4.is_none() {
+        return Anchors { geodetic: true, vertical: true, vertical_epoch: None };
+    }
     let Some(w) = s.wkt.as_deref().filter(|_| s.proj4.is_none()) else { return none };
     let Some(root) = crate::parsed::tree(w).filter(|root| crate::model::dialect(w, root) == crate::model::Dialect::Wkt2) else {
         return none;
