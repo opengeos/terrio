@@ -5296,7 +5296,8 @@ impl TiffRaster {
 
     /// Fetches the byte ranges of the chunks a window of some bands (numbered from 1) needs at a
     /// level, before [`TiffRaster::read`] decodes them: one sparse fetch round for the whole
-    /// window instead of one per chunk.
+    /// window instead of one per chunk. A strip the read streams by rows is left out, so prefetching
+    /// does not fetch the whole strip before the row reader selects only the rows the window needs.
     fn prefetch_windows(&mut self, level: usize, windows: &[Window], bands: &[usize]) -> Result<()> {
         // A level of an external `.ovr` is fetched from it.
         if let Some(i) = self.levels[level].external
@@ -5335,6 +5336,36 @@ impl TiffRaster {
         let mut planes: Vec<usize> = if planar { bands.iter().map(|b| (b - 1) / parts).collect() } else { vec![0] };
         planes.sort_unstable();
         planes.dedup();
+        let compression = dec.find_tag_unsigned::<u16>(Tag::Compression).map_err(tiff_err)?.unwrap_or(1);
+        // Match the row-streaming fallback in `read_samples`: a strip over the chunk limit whose rows
+        // the window needs fit it is read row by row. Do not prefetch its whole stored range first.
+        let spp = if planar { parts } else { self.samples * parts };
+        let row_bytes = cw.checked_mul(spp).and_then(|n| n.checked_mul(self.data_type.size_bytes())).filter(|n| *n > 0);
+        let strip_rows = if !self.complex && dec.get_chunk_type() == tiff::decoder::ChunkType::Strip {
+            match (row_bytes, crate::tiff_strip_rows::Rows::of(dec, self.data_type, compression).map_err(tiff_err)?) {
+                (Some(row_bytes), Some(how)) => Some((how, row_bytes)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let row_limited = |idx: usize, w: &Window, stored: (u64, u64)| {
+            let Some((how, row_bytes)) = strip_rows else { return false };
+            let limit = self.limits.chunk_bytes as u64;
+            let strip_index = idx % per_plane;
+            let strip_y = strip_index * ch;
+            let rows_in_strip = ch.min(lh - strip_y);
+            let strip_bytes = (rows_in_strip as u64).saturating_mul(row_bytes as u64);
+            if strip_bytes <= limit {
+                return false;
+            }
+            let first = w.y.max(strip_y);
+            let end = (w.y + w.height).min(strip_y + rows_in_strip);
+            if end <= first || (end - first) as u64 * row_bytes as u64 > limit {
+                return false;
+            }
+            how.reads_by_rows(stored, strip_bytes, self.file_len, limit)
+        };
         let what = "the TIFF chunk list";
         let mut ranges = Vec::new();
         let chunks = windows.iter().fold(0usize, |n, w| {
@@ -5354,16 +5385,15 @@ impl TiffRaster {
                         if crate::block_cache::contains(self.cache_handle, ifd, idx as u32) {
                             continue;
                         }
-                        if let Some((offset, count)) = tables.get(idx)
-                            && count > 0
+                        if let Some(stored) = tables.get(idx).filter(|(_, count)| *count > 0)
+                            && !row_limited(idx, w, stored)
                         {
-                            ranges.push((offset, count));
+                            ranges.push(stored);
                         }
                     }
                 }
             }
         }
-        let compression = dec.find_tag_unsigned::<u16>(Tag::Compression).map_err(tiff_err)?.unwrap_or(1);
         crate::geotiff::check_stored_chunks(compression, ranges.iter().copied(), self.file_len)?;
         dec.inner().get_ref().prefetch(&ranges)
     }

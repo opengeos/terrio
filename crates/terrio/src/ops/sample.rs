@@ -1,7 +1,7 @@
 //! Sample one or more real-valued raster bands at vector points, reprojecting their coordinates
 //! for each raster. Sampling is nearest-neighbour (the pixel containing the point).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::raster::RasterData;
@@ -295,7 +295,6 @@ struct BandTypeGroup {
     slots: Vec<BandSlot>,
 }
 
-#[derive(Debug)]
 struct CellHits {
     min_col: usize,
     max_col: usize,
@@ -310,34 +309,82 @@ struct CellRun {
     col_start: usize,
     col_end: usize,
     hits: CellHits,
+    /// Native raster blocks `(block row, block column)` the unmerged cell windows already covered.
+    blocks: BTreeSet<(usize, usize)>,
+}
+
+/// Native raster blocks intersected by a cell window's pixel bounding box.
+fn blocks_covered(hits: &CellHits, block: (usize, usize)) -> BTreeSet<(usize, usize)> {
+    let (bw, bh) = block;
+    let (x0, x1) = (hits.min_col / bw, hits.max_col / bw);
+    let (y0, y1) = (hits.min_row / bh, hits.max_row / bh);
+    (y0..=y1).flat_map(|by| (x0..=x1).map(move |bx| (by, bx))).collect()
+}
+
+/// Blocks in the rectangular bounding window of two merged cell windows.
+fn bounding_block_count(min_col: usize, max_col: usize, min_row: usize, max_row: usize, block: (usize, usize)) -> usize {
+    let (bw, bh) = block;
+    let rows = max_row / bh - min_row / bh + 1;
+    let cols = max_col / bw - min_col / bw + 1;
+    rows.saturating_mul(cols)
+}
+
+/// The bounding window of two cell windows when it stays in budget and does not cover a native
+/// raster block the separate windows did not already cover. Because every constituent block is
+/// inside that bounding window by construction, an equal union and rectangle count means exact coverage.
+fn merged_window_if_block_neutral(
+    a: &CellHits,
+    a_blocks: &BTreeSet<(usize, usize)>,
+    b: &CellHits,
+    b_blocks: &BTreeSet<(usize, usize)>,
+    max_pixels: usize,
+    block: (usize, usize),
+    max_chunks: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let min_col = a.min_col.min(b.min_col);
+    let max_col = a.max_col.max(b.max_col);
+    let min_row = a.min_row.min(b.min_row);
+    let max_row = a.max_row.max(b.max_row);
+    if (max_col - min_col + 1).saturating_mul(max_row - min_row + 1) > max_pixels {
+        return None;
+    }
+    let covered = bounding_block_count(min_col, max_col, min_row, max_row, block);
+    if covered > max_chunks.max(1) || a_blocks.union(b_blocks).count() != covered {
+        return None;
+    }
+    Some((min_col, max_col, min_row, max_row))
+}
+
+fn absorb_merged_window(hits: &mut CellHits, shape: (usize, usize, usize, usize), points: Vec<(usize, usize, usize)>) {
+    hits.min_col = shape.0;
+    hits.max_col = shape.1;
+    hits.min_row = shape.2;
+    hits.max_row = shape.3;
+    hits.points.extend(points);
 }
 
 /// Coalesces horizontally contiguous touched cells `(cy, cx)..=(cy, cx_end)` and vertically
 /// contiguous runs sharing the same `(col_start, col_end)` cell span whenever their combined
-/// bounding window stays within `max_pixels`. Every cell covered by a merged run was already
-/// touched, so no untouched block is added to any window.
-fn coalesce_cells(cells: BTreeMap<(usize, usize), CellHits>, max_pixels: usize) -> Vec<CellHits> {
+/// bounding window stays within `max_pixels` and `max_chunks` native blocks. A merge is rejected
+/// when its rectangular window would cover a native raster block the separate cell windows did
+/// not already cover, so coalescing never adds an untouched native block.
+fn coalesce_cells(cells: BTreeMap<(usize, usize), CellHits>, max_pixels: usize, block: (usize, usize), max_chunks: usize) -> Vec<CellHits> {
+    let block = (block.0.max(1), block.1.max(1));
     let mut row_runs: Vec<CellRun> = Vec::with_capacity(cells.len());
     for ((cy, cx), cell) in cells {
+        let cell_blocks = blocks_covered(&cell, block);
         if let Some(last) = row_runs.last_mut()
             && last.row_end == cy
             && last.col_end + 1 == cx
+            && let Some(shape) =
+                merged_window_if_block_neutral(&last.hits, &last.blocks, &cell, &cell_blocks, max_pixels, block, max_chunks)
         {
-            let min_col = last.hits.min_col.min(cell.min_col);
-            let max_col = last.hits.max_col.max(cell.max_col);
-            let min_row = last.hits.min_row.min(cell.min_row);
-            let max_row = last.hits.max_row.max(cell.max_row);
-            if (max_col - min_col + 1).saturating_mul(max_row - min_row + 1) <= max_pixels {
-                last.col_end = cx;
-                last.hits.min_col = min_col;
-                last.hits.max_col = max_col;
-                last.hits.min_row = min_row;
-                last.hits.max_row = max_row;
-                last.hits.points.extend(cell.points);
-                continue;
-            }
+            last.col_end = cx;
+            last.blocks.extend(cell_blocks);
+            absorb_merged_window(&mut last.hits, shape, cell.points);
+            continue;
         }
-        row_runs.push(CellRun { row_start: cy, row_end: cy, col_start: cx, col_end: cx, hits: cell });
+        row_runs.push(CellRun { row_start: cy, row_end: cy, col_start: cx, col_end: cx, hits: cell, blocks: cell_blocks });
     }
 
     row_runs.sort_by_key(|r| (r.col_start, r.col_end, r.row_start));
@@ -347,20 +394,13 @@ fn coalesce_cells(cells: BTreeMap<(usize, usize), CellHits>, max_pixels: usize) 
             && last.col_start == run.col_start
             && last.col_end == run.col_end
             && last.row_end + 1 == run.row_start
+            && let Some(shape) =
+                merged_window_if_block_neutral(&last.hits, &last.blocks, &run.hits, &run.blocks, max_pixels, block, max_chunks)
         {
-            let min_col = last.hits.min_col.min(run.hits.min_col);
-            let max_col = last.hits.max_col.max(run.hits.max_col);
-            let min_row = last.hits.min_row.min(run.hits.min_row);
-            let max_row = last.hits.max_row.max(run.hits.max_row);
-            if (max_col - min_col + 1).saturating_mul(max_row - min_row + 1) <= max_pixels {
-                last.row_end = run.row_end;
-                last.hits.min_col = min_col;
-                last.hits.max_col = max_col;
-                last.hits.min_row = min_row;
-                last.hits.max_row = max_row;
-                last.hits.points.extend(run.hits.points);
-                continue;
-            }
+            last.row_end = run.row_end;
+            last.blocks.extend(run.blocks);
+            absorb_merged_window(&mut last.hits, shape, run.hits.points);
+            continue;
         }
         merged.push(run);
     }
@@ -493,9 +533,18 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
         let base_size = lazy.data_type().size_bytes();
         let max_group_bytes =
             type_groups.iter().map(|g| g.bands.len().saturating_mul(g.data_type.size_bytes().max(base_size))).max().unwrap_or(1);
+        let max_group_bands = type_groups.iter().map(|g| g.bands.len()).max().unwrap_or(1).max(1);
+        let chunk_budget = (crate::cog::MAX_PREFETCH_CHUNKS / max_group_bands).max(1);
         let usable = crate::usable_memory();
         let max_pixels = sample_max_window_pixels(max_group_bytes, usable);
-        let (cell_w, cell_h) = sample_cell_shape(lazy.block_size(), max_group_bytes, usable);
+        let native_block = lazy.block_size().map(|(w, h)| (w.max(1), h.max(1)));
+        let (mut cell_w, mut cell_h) = sample_cell_shape(native_block, max_group_bytes, usable);
+        if chunk_budget < 4 {
+            // A cell no larger than its native blocks can still straddle a 2 x 2 corner of them.
+            // Extreme band fan-in can leave fewer prefetch chunks than that; pixel cells keep even
+            // the first unmerged window within the chunk ceiling.
+            (cell_w, cell_h) = (1, 1);
+        }
         let mut cells: BTreeMap<(usize, usize), CellHits> = BTreeMap::new();
         for (feat_idx, col, row) in hits {
             let key = (row / cell_h, col / cell_w);
@@ -511,10 +560,8 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
                 .or_insert_with(|| CellHits { min_col: col, max_col: col, min_row: row, max_row: row, points: vec![(feat_idx, col, row)] });
         }
 
-        let merged_cells = coalesce_cells(cells, max_pixels);
-        let (bw, bh) = lazy.block_size().map(|(w, h)| (w.max(1), h.max(1))).unwrap_or((cell_w, cell_h));
-        let max_group_bands = type_groups.iter().map(|g| g.bands.len()).max().unwrap_or(1).max(1);
-        let chunk_budget = (crate::cog::MAX_PREFETCH_CHUNKS / max_group_bands).max(1);
+        let (bw, bh) = native_block.unwrap_or((cell_w, cell_h));
+        let merged_cells = coalesce_cells(cells, max_pixels, (bw, bh), chunk_budget);
         let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
 
         let mut start = 0usize;
@@ -671,7 +718,7 @@ mod tests {
         cells.insert((1, 0), hit(3, 12, 270));
         cells.insert((1, 1), hit(4, 280, 300));
 
-        let merged = coalesce_cells(cells, 512 * 512);
+        let merged = coalesce_cells(cells, 512 * 512, (1024, 1024), 64);
         assert_eq!(merged.len(), 2, "2x2 block merges into one window while (0, 3) stays separate across untouched (0, 2)");
         assert_eq!((merged[0].min_col, merged[0].max_col, merged[0].min_row, merged[0].max_row), (10, 280, 5, 300));
         assert_eq!(merged[0].points.len(), 4);
@@ -683,10 +730,50 @@ mod tests {
         strips.insert((1, 0), hit(1, 99, 9));
         strips.insert((2, 0), hit(2, 50, 19));
         // Strips 0+1 span 100 x 10 = 1,000 pixels (<= 1,200); adding strip 2 would span 100 x 20 = 2,000 (> 1,200).
-        let split = coalesce_cells(strips, 1_200);
+        let split = coalesce_cells(strips, 1_200, (1024, 1024), 64);
         assert_eq!(split.len(), 2);
         assert_eq!((split[0].min_row, split[0].max_row, split[0].points.len()), (0, 9, 2));
         assert_eq!((split[1].min_row, split[1].max_row, split[1].points.len()), (19, 19, 1));
+    }
+
+    #[test]
+    fn coalesce_cells_rejects_merges_that_add_native_blocks_and_caps_chunks() {
+        let hit = |idx: usize, col: usize, row: usize| CellHits {
+            min_col: col,
+            max_col: col,
+            min_row: row,
+            max_row: row,
+            points: vec![(idx, col, row)],
+        };
+
+        // 256 x 768 cells over 256 x 1,024 native tiles: these horizontally adjacent split cells
+        // are diagonal in the native tile grid. Their 2 x 51 bounding window would add the other
+        // two tiles, so they must stay separate.
+        let mut diagonal = BTreeMap::new();
+        diagonal.insert((1, 0), hit(0, 255, 1_000));
+        diagonal.insert((1, 1), hit(1, 256, 1_050));
+        let diagonal = coalesce_cells(diagonal, 4_096, (256, 1024), 128);
+        assert_eq!(diagonal.len(), 2, "a diagonal merge across native tiles must be rejected");
+
+        // Once all four native tiles are covered by the separate windows, the same horizontal and
+        // vertical runs merge exactly into that rectangle without adding a tile.
+        let mut filled = BTreeMap::new();
+        filled.insert((0, 0), hit(0, 10, 10));
+        filled.insert((0, 1), hit(1, 300, 20));
+        filled.insert((1, 0), hit(2, 20, 1_030));
+        filled.insert((1, 1), hit(3, 280, 1_050));
+        let filled = coalesce_cells(filled, 512 * 2048, (256, 1024), 4);
+        assert_eq!(filled.len(), 1, "fully covered native blocks merge exactly");
+        assert_eq!(filled[0].points.len(), 4);
+
+        // Contiguous one-row strips merge only up to the per-window chunk ceiling.
+        let mut strips = BTreeMap::new();
+        for row in 0..4 {
+            strips.insert((row, 0), hit(row, 128, row));
+        }
+        let limited = coalesce_cells(strips, 1_000_000, (256, 1), 2);
+        assert_eq!(limited.len(), 2, "the third one-row strip exceeds the two-chunk ceiling");
+        assert!(limited.iter().all(|c| c.points.len() == 2));
     }
 
     #[test]
