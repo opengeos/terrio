@@ -209,7 +209,10 @@ fn describe(command: &Command, path: &[String]) -> (Value, WritesOutput) {
     }
     let writes = if child_writes.is_empty() { leaf_writes_output(path) } else { aggregate_writes_output(child_writes) };
     let arg_conflicts = conflicts(command);
-    let arguments: Vec<_> = command.get_arguments().map(|arg| argument(arg, path, &arg_conflicts)).collect();
+    // A subcommand gets the global options before its own arguments, and `--help` after: list them last.
+    let mut arguments: Vec<&Arg> = command.get_arguments().collect();
+    arguments.sort_by_key(|arg| (is_help_or_version(arg), arg.is_global_set()));
+    let arguments: Vec<_> = arguments.into_iter().map(|arg| argument(arg, path, &arg_conflicts)).collect();
     let node = json!({
         "name": command.get_name(),
         "path": path,
@@ -222,12 +225,15 @@ fn describe(command: &Command, path: &[String]) -> (Value, WritesOutput) {
     (node, writes)
 }
 
+/// Whether `arg` is a flag that clap answers, as `--help`.
+fn is_help_or_version(arg: &Arg) -> bool {
+    matches!(arg.get_action(), ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong | ArgAction::Version)
+}
+
 /// Determines the schema type string for `arg` within the given command `path`.
 fn value_type(arg: &Arg, path: &[String]) -> &'static str {
     let id = arg.get_value_parser().type_id();
-    if id == TypeId::of::<bool>()
-        || matches!(arg.get_action(), ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong | ArgAction::Version)
-    {
+    if id == TypeId::of::<bool>() || is_help_or_version(arg) {
         return "boolean";
     }
     if id == TypeId::of::<PathBuf>()

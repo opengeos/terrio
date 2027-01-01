@@ -38,7 +38,7 @@ impl ImageArgs {
         terrio::write_raster_dataset(&output.read()?, &self.output, &options)
     }
 }
-/// RGB-to-palette command options.
+// RGB-to-palette command options.
 #[derive(clap::Args)]
 pub struct RgbArgs {
     #[command(flatten)]
@@ -83,7 +83,7 @@ pub fn rgb(a: RgbArgs) -> Result<()> {
     let output = palette::rgb_to_palette_lazy(&mut open_lazy(&a.image.input)?, &options)?;
     a.image.out.write_from(&output, &a.image.output, &[&a.image.input])
 }
-/// Palette expansion command options.
+// Palette expansion command options.
 #[derive(clap::Args)]
 pub struct ExpandArgs {
     #[command(flatten)]
@@ -98,7 +98,7 @@ pub fn expand(a: ExpandArgs) -> Result<()> {
     let output = palette::palette_to_rgb_lazy(&mut open_lazy(&a.image.input)?, a.rgba)?;
     a.image.write_masked(output)
 }
-/// Palette attachment command options.
+// Palette attachment command options.
 #[derive(clap::Args)]
 pub struct AttachArgs {
     /// Palette raster or TXT/CPT/QML/QLR color file.

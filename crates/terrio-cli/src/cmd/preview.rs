@@ -17,7 +17,7 @@ pub enum Display {
     Blocks,
 }
 
-/// Arguments of `terrio preview`.
+// Arguments of `terrio preview`.
 #[derive(clap::Args)]
 pub struct Args {
     /// Input raster or vector dataset (local, remote or archive member).
@@ -45,7 +45,7 @@ pub struct Args {
     pub display: String,
 }
 
-/// What to draw and in which colors, shared with `terrio view`.
+// What to draw and in which colors, shared with `terrio view`.
 #[derive(clap::Args)]
 pub struct Style {
     /// One band, or three as red,green,blue. By default, from the color interpretation.

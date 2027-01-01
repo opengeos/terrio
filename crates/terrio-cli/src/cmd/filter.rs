@@ -19,7 +19,7 @@ pub struct Args {
     filter: Filter,
 }
 
-/// The input and output of a filter.
+// The input and output of a filter.
 #[derive(clap::Args)]
 struct Io {
     /// The point cloud (LAS, LAZ, COPC, EPT, PLY, E57 or a `.vpc`; a path, URL or `s3://` object).
@@ -36,7 +36,7 @@ struct Io {
 }
 
 #[derive(clap::Subcommand)]
-#[command(next_display_order = None)]
+#[command(defer = true, next_display_order = None)]
 enum Filter {
     /// Classify ground with the Simple Morphological Filter.
     ///
@@ -790,7 +790,7 @@ enum Filter {
     },
 }
 
-/// How the covariance filters find neighbours, besides their `knn`.
+// How the covariance filters find neighbours, besides their `knn`.
 #[derive(clap::Args)]
 struct NeighbourArgs {
     /// Take every n-th of the nearest points.
@@ -810,7 +810,7 @@ impl NeighbourArgs {
     }
 }
 
-/// The options of the height above ground filters.
+// The options of the height above ground filters.
 #[derive(clap::Args)]
 struct HagArgs {
     /// Do not extrapolate: points outside the ground points' bounds get a height of 0.

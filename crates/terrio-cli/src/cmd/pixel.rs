@@ -15,7 +15,7 @@ use terrio::ops::parse_data_type;
 use terrio::ops::pixel::{NodataToAlphaOptions, ReclassifyOptions, UnscaleOptions, read_mapping_file};
 use terrio::ops::vector_filter::WriteMode;
 
-/// `terrio unscale`.
+// `terrio unscale`.
 #[derive(clap::Args)]
 pub struct UnscaleArgs {
     /// The input raster.
@@ -37,7 +37,7 @@ pub fn unscale(a: UnscaleArgs) -> terrio::Result<()> {
     a.out.write_from(&terrio::ops::pixel::unscale(&ds, &o)?, &a.output, &[&a.input])
 }
 
-/// `terrio nodata-to-alpha`.
+// `terrio nodata-to-alpha`.
 #[derive(clap::Args)]
 pub struct NodataToAlphaArgs {
     /// The input raster.
@@ -68,7 +68,7 @@ pub fn nodata_to_alpha(a: NodataToAlphaArgs) -> terrio::Result<()> {
     a.out.write_from(&terrio::ops::pixel::nodata_to_alpha(&ds, &o)?, &a.output, &[&a.input])
 }
 
-/// `terrio reclassify`.
+// `terrio reclassify`.
 #[derive(clap::Args)]
 pub struct ReclassifyArgs {
     /// The input raster.
@@ -106,7 +106,7 @@ pub fn reclassify(a: ReclassifyArgs) -> terrio::Result<()> {
     a.out.write_from(&terrio::ops::pixel::reclassify(&ds, &o)?, &a.output, &[&a.input])
 }
 
-/// `terrio as-features`.
+// `terrio as-features`.
 #[derive(clap::Args)]
 pub struct AsFeaturesArgs {
     /// The input raster.
@@ -175,7 +175,7 @@ pub fn as_features(a: AsFeaturesArgs) -> terrio::Result<()> {
     )
 }
 
-/// Raster image composition.
+// Raster image composition.
 #[derive(clap::Args)]
 pub struct BlendArgs {
     /// Color input raster.

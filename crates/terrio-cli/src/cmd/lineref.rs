@@ -17,7 +17,7 @@ pub struct Args {
 }
 
 #[derive(clap::Subcommand)]
-#[command(next_display_order = None)]
+#[command(defer = true, next_display_order = None)]
 enum Mode {
     /// Cut a route into parts of equal position length.
     ///
@@ -46,7 +46,7 @@ fn open_layer(path: &str, layer: Option<&str>) -> Result<Layer> {
     layers.into_iter().next().ok_or_else(|| Error::InvalidArgument(format!("{path} has no layer")))
 }
 
-/// The output options.
+// The output options.
 #[derive(clap::Args)]
 struct Output {
     /// The output vector dataset.
