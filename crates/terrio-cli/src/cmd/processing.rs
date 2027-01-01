@@ -793,7 +793,7 @@ mod footprint_tests {
     }
 }
 
-/// Polygon coverage validation across each selected layer.
+// Polygon coverage validation across each selected layer.
 #[derive(clap::Args)]
 pub struct CheckCoverageArgs {
     #[command(flatten)]
@@ -815,7 +815,7 @@ pub fn check_coverage(a: CheckCoverageArgs) -> Result<()> {
     a.output.write(layers)
 }
 
-/// Shared-edge coverage simplification, retaining attributes and CRS.
+// Shared-edge coverage simplification, retaining attributes and CRS.
 #[derive(clap::Args)]
 pub struct SimplifyCoverageArgs {
     #[command(flatten)]
@@ -867,7 +867,7 @@ impl From<LayerAlgebraOperation> for terrio::ops::layer_algebra::LayerAlgebraOpe
     }
 }
 
-/// Attribute-preserving polygon, line and point layer algebra.
+// Attribute-preserving polygon, line and point layer algebra.
 #[derive(clap::Args)]
 pub struct LayerAlgebraArgs {
     /// intersection, union, sym-difference, identity, update, clip or erase.
@@ -933,7 +933,7 @@ impl From<CoverageMergeStrategy> for terrio::ops::coverage_clean::CoverageMergeS
     }
 }
 
-/// Polygon coverage cleaning, with inactive-layer copying.
+// Polygon coverage cleaning, with inactive-layer copying.
 #[derive(clap::Args)]
 pub struct CleanCoverageArgs {
     #[command(flatten)]

@@ -414,7 +414,7 @@ fn validate_stac<'py>(py: Python<'py>, src: &Bound<'py, PyAny>, check_links: boo
     #[cfg(feature = "stac-validate")]
     {
         use terrio::stac_validate as sv;
-        let options = sv::StacValidationOptions { check_links, download_schemas };
+        let options = sv::StacValidationOptions { check_links, download_schemas, ..Default::default() };
         let report = if src.is_instance_of::<pyo3::types::PyDict>() {
             let text: String = py.import("json")?.call_method1("dumps", (src,))?.extract()?;
             let document = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;

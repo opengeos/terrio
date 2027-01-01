@@ -18,7 +18,7 @@ pub struct Args {
 }
 
 #[derive(clap::Subcommand)]
-#[command(next_display_order = None)]
+#[command(defer = true, next_display_order = None)]
 enum Command {
     /// Create the STAC Items of point clouds.
     ///
@@ -169,7 +169,7 @@ impl From<Format> for StacItemsFormat {
     }
 }
 
-/// The options of any item.
+// The options of any item.
 #[derive(clap::Args)]
 struct ItemArgs {
     /// The start of the interval the data were acquired in, with --end-datetime. --datetime is then

@@ -11,6 +11,7 @@ pub struct Args {
 }
 
 #[derive(clap::Subcommand)]
+#[command(defer = true)]
 enum Vpc {
     /// Index point cloud tiles in a .vpc file.
     ///

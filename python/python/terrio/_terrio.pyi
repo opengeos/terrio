@@ -2980,8 +2980,6 @@ def create_stac_raster(
 def validate_cog(
     path: str | os.PathLike[str] | bytes,
     *,
-    format: Literal["item", "geojson", "ndjson", "parquet", "folder"] | None = None,
-    jobs: int | None = None,
     strict: bool = False,
     profile: str = "rio-cogeo",
     full_check: bool | None = None,

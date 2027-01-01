@@ -147,7 +147,8 @@ file. A list must be a regular file of at most 64 MiB. As in GDAL, every input b
 is read as a list: name a file whose name begins with `@` as `./@name.tif`. The [MCP tools](#mcp)
 refuse `@FILE`, since errors naming listed paths would let a client read a text file back line by
 line; MCP clients pass the inputs as arguments instead. They also refuse the GML `--oo XSD=`
-option, which reads a further file or URL. Lists mix with paths given directly:
+option, which reads a further file or URL, and the `--check-links` and `--download-schemas` of
+[`stac validate`](#stac-validate), whose errors do not quote the document there. Lists mix with paths given directly:
 
 ```sh
 terrio mosaic @filelist.txt naip.vrt
@@ -651,9 +652,14 @@ terrio stac validate items/*.json --check-links
 terrio stac validate "https://example.com/stac/search?collections=dem&limit=100" --json
 ```
 
-This command needs a build with the `stac-validate` feature, which is off by default: `cargo install
-terrio-cli --features stac-validate`. Other builds list it, and it fails with "built without the
-`stac-validate` feature".
+The published binaries and Python wheels do not include this command: it needs a build with the
+`stac-validate` feature, which is off by default for its size.
+
+```sh
+cargo install terrio-cli --features stac-validate
+```
+
+Other builds list the command, and it fails with "built without the `stac-validate` feature".
 
 `stac validate` checks [STAC](https://stacspec.org) items, collections and catalogs, and lists of them
 (a FeatureCollection of items, such as search results, or the collections of an API), against the JSON
@@ -664,11 +670,14 @@ be read.
 - The schemas of STAC 1.0.0 and 1.1.0 and of the extensions that `stac raster` and `stac pointcloud`
   write (projection, raster, EO, pointcloud and classification 2.0.0) are part of terrio, so their items
   are validated offline. Nothing is requested for others: a document that declares one is reported as not
-  valid, with an error that names the schema that was not checked, given once for a list.
+  valid, with an error that names the schema that was not checked, given for each member of a list that
+  declares it.
 - `--download-schemas` downloads those schemas, and the ones they refer to, from the URLs that the document
   and its schemas name, so a document can then have terrio send requests to the servers it names. One
-  that cannot be downloaded is an error. Schemas are never read from local files. `--check-links` does not
-  turn this on, nor does this turn on `--check-links`.
+  that cannot be downloaded is an error. Headers set for every request (`GDAL_HTTP_HEADERS`) are sent
+  only to the origin (scheme, host and port) of a remote document that you name, not to other origins of
+  schemas; those set for a URL prefix are sent there. Schemas are never read from local files.
+  `--check-links` does not turn this on, nor does this turn on `--check-links`.
 - Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
 - Newline-delimited JSON and STAC GeoParquet are validated as lists of their items. Fields that are null in
   a GeoParquet file are taken as absent.
