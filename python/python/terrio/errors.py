@@ -26,6 +26,10 @@ class CRSError(TerrioError, ValueError):
     """A coordinate reference system cannot be parsed or used."""
 
 
+class TransformDomainError(CRSError):
+    """A coordinate fell outside the projection or transformation domain."""
+
+
 class UnsupportedError(TerrioError, ValueError):
     """The format is not recognized, or the operation is not supported for it."""
 
@@ -61,5 +65,6 @@ __all__ = [
     "ResourceLimitError",
     "TerrioError",
     "TerrioIOError",
+    "TransformDomainError",
     "UnsupportedError",
 ]

@@ -16,7 +16,6 @@ PROJJSON GDAL 3.12.1 writes for the geographic and projected CRSs it models, and
 from __future__ import annotations
 
 import json
-import math
 import numbers
 import re
 import warnings
@@ -31,26 +30,6 @@ from terrio.errors import CRSError as _NativeCRSError
 from terrio.rio.enums import WktVersion
 from terrio.rio.errors import CRSError
 
-_ANGULAR = {"degree": math.pi / 180.0}
-_EXACT_UNITS = {"ussurveyfoot": 0.30480060960121924, "footus": 0.30480060960121924, "foot": 0.3048}
-# Root keywords of WKT2 (ISO 19162) definitions.
-_WKT2_ROOTS = (
-    "PROJCRS",
-    "PROJECTEDCRS",
-    "GEOGCRS",
-    "GEOGRAPHICCRS",
-    "GEODCRS",
-    "GEODETICCRS",
-    "BOUNDCRS",
-    "COMPOUNDCRS",
-    "VERTCRS",
-    "VERTICALCRS",
-    "ENGCRS",
-    "ENGINEERINGCRS",
-    "DERIVEDPROJCRS",
-    "PARAMETRICCRS",
-    "TIMECRS",
-)
 # An authority code (`EPSG:4326`, `ESRI:54009`, `OGC:CRS84`), which GDAL resolves through PROJ's
 # database.
 _AUTHORITY_CODE = re.compile(r"^\s*[A-Za-z]\w*:\w+\s*$")
@@ -67,69 +46,6 @@ def _pyproj() -> Any:
     except ImportError:
         return None
     return pyproj
-
-
-def _parse_wkt(wkt: str) -> list[Any] | None:
-    """Parses WKT into nested lists: `[keyword, value, value, [keyword, ...], ...]`.
-
-    Args:
-        wkt: A WKT string.
-
-    Returns:
-        list | None: The root node, or None when the text is not WKT.
-    """
-    tokens = re.findall(r'"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*|[-+0-9.eE]+|[\[\](),]', wkt)
-    stack: list[list[Any]] = []
-    root: list[Any] | None = None
-    keyword: str | None = None
-    for tok in tokens:
-        if tok in "[(":
-            node: list[Any] = [keyword or ""]
-            if stack:
-                stack[-1].append(node)
-            stack.append(node)
-            keyword = None
-        elif tok in "])":
-            if keyword is not None and stack:
-                stack[-1].append(keyword)
-                keyword = None
-            if not stack:
-                return None
-            done = stack.pop()
-            if not stack:
-                root = done
-        elif tok == ",":
-            if keyword is not None and stack:
-                stack[-1].append(keyword)
-                keyword = None
-        elif tok.startswith('"'):
-            if stack:
-                stack[-1].append(tok[1:-1].replace('""', '"'))
-        elif re.match(r"[-+0-9.]", tok):
-            if stack:
-                try:
-                    stack[-1].append(float(tok))
-                except ValueError:
-                    stack[-1].append(tok)
-        else:
-            keyword = tok
-    return root
-
-
-def _child(node: list[Any], *names: str) -> list[Any] | None:
-    """The first child node with one of the keywords.
-
-    Args:
-        node: A parsed WKT node.
-        *names: Keywords, upper case.
-
-    Returns:
-        list | None: The child, or None.
-    """
-    for c in node[1:]:
-        if isinstance(c, list) and c and str(c[0]).upper() in names:
-            return c
-    return None
 
 
 @dataclass(frozen=True)
@@ -273,7 +189,7 @@ class CRS(Mapping[str, Any]):
         """
         if not isinstance(wkt, str):
             raise ValueError("A string is expected")
-        if _parse_wkt(wkt) is None:
+        if not _terrio.crs_is_wkt(wkt):
             raise CRSError(f"Invalid WKT: {wkt[:80]}")
         return cls._from(wkt)
 
@@ -405,19 +321,24 @@ class CRS(Mapping[str, Any]):
         """
         return str(self._info.get("wkt") or "")
 
-    @property
-    def _root(self) -> list[Any] | None:
-        """The parsed WKT.
+    def _ensure_info(self, key: str) -> Any:
+        """Reads a field from ``_info``, refreshing once from Rust for older pickled CRSs."""
+        if key not in self._info and self._info:
+            for definition in (self._input, self._info.get("wkt")):
+                if isinstance(definition, str) and definition.strip():
+                    try:
+                        refreshed = dict(_terrio.crs_info(definition))
+                        for k, v in refreshed.items():
+                            self._info.setdefault(k, v)
+                        break
+                    except Exception:
+                        continue
+        return self._info.get(key)
 
-        Returns:
-            list | None: The root node.
-        """
-        wkt = self.wkt
-        cached = self.__dict__.get("_parsed_root")
-        if cached is None or cached[0] != wkt:
-            cached = (wkt, _parse_wkt(wkt) if wkt else None)
-            self._parsed_root = cached
-        return cached[1]
+    @property
+    def _has_explicit_transform(self) -> bool:
+        """Whether the definition carries TOWGS84, BOUNDCRS, or ABRIDGEDTRANSFORMATION."""
+        return bool(self._ensure_info("has_explicit_transform"))
 
     @property
     def is_valid(self) -> bool:
@@ -444,10 +365,9 @@ class CRS(Mapping[str, Any]):
         Returns:
             bool: True for projected CRSs.
         """
-        node = _horizontal_root(self._root)
-        if node is not None:
-            return str(node[0]).upper() in ("PROJCS", "PROJCRS", "PROJECTEDCRS")
-        return self.is_valid and not self.is_geographic
+        if not self.is_valid:
+            return False
+        return bool(self._ensure_info("is_projected"))
 
     @property
     def is_epsg_code(self) -> bool:
@@ -493,35 +413,17 @@ class CRS(Mapping[str, Any]):
         return []
 
     def _unit(self) -> tuple[str, float] | None:
-        """The unit node directly under the root.
+        """The horizontal unit `(name, factor)` from Rust's parsed CRS metadata.
 
         Returns:
             tuple | None: `(name, factor)`.
         """
-        node = _horizontal_root(self._root)
-        if node is None:
+        if not self.is_valid:
             return None
-        unit = _child(node, "UNIT", "LENGTHUNIT", "ANGLEUNIT")
+        unit = self._ensure_info("horizontal_unit")
         if unit is None:
-            cs = _child(node, "CS")
-            unit = _child(cs, "UNIT") if cs else None
-        if unit is None:
-            # WKT2 as PROJ writes it declares the unit inside each AXIS.
-            axis = _child(node, "AXIS")
-            unit = _child(axis, "LENGTHUNIT", "ANGLEUNIT", "UNIT") if axis else None
-        if unit is None:
-            if str(node[0]).upper() in ("GEOGCS", "GEOGCRS", "GEODCRS"):
-                return ("degree", _ANGULAR["degree"])
             return None
-        name = str(unit[1])
-        factor = float(unit[2]) if len(unit) > 2 and isinstance(unit[2], float) else 1.0
-        if name.lower() in _ANGULAR:
-            factor = _ANGULAR[name.lower()]
-        # Exact sizes, as PROJ knows them (WKT rounds them).
-        exact = _EXACT_UNITS.get(_norm(name))
-        if exact is not None and abs(exact - factor) < 1e-12:
-            factor = exact
-        return name, factor
+        return (str(unit[0]), float(unit[1]))
 
     @property
     def linear_units(self) -> str:
@@ -639,8 +541,7 @@ class CRS(Mapping[str, Any]):
             v = WktVersion(version) if not isinstance(version, WktVersion) else version
             if v not in (WktVersion.WKT1_GDAL, WktVersion.WKT1):
                 raise CRSError(f"terrio.rio writes WKT1 only, not {v.value}")
-        root = self._root
-        if root is not None and str(root[0]).upper() in _WKT2_ROOTS:
+        if self._ensure_info("is_wkt2"):
             # GDAL exports a CRS read from WKT2 as WKT1_GDAL, axes included: PROJ's export,
             # through pyproj when it is installed (else the WKT2 is returned as given).
             wkt1 = self.__dict__.get("_wkt1")
@@ -813,7 +714,7 @@ class CRS(Mapping[str, Any]):
                 return {}
             params = _proj_dict(cached[2])
             if not any(key in params for key in ("datum", "towgs84", "nadgrids")):
-                datum_name = _wkt_datum_name(self._root)
+                datum_name = self._ensure_info("datum_name")
                 if datum_name and not _is_unnamed_or_ellipsoid_datum(datum_name):
                     warn_user(
                         f"PROJ parameters retain the ellipsoid but omit datum '{datum_name}' "
@@ -821,8 +722,7 @@ class CRS(Mapping[str, Any]):
                         "to preserve datum identity"
                     )
             return params
-        root = self._root
-        return _wkt_to_proj(root) if root is not None else {}
+        return {}
 
     def _native_projjson(self) -> dict[str, Any]:
         """The PROJJSON GDAL writes for the CRS, written by terrio (without pyproj).
@@ -1032,45 +932,14 @@ def _proj_tokens(proj4: str) -> list[str]:
     return tokens
 
 
-def _horizontal_root(root: list[Any] | None) -> list[Any] | None:
-    """The horizontal CRS node, unwrapping compound and bound CRSs."""
-    node = root
-    while node is not None:
-        kind = str(node[0]).upper()
-        if kind in {"COMPD_CS", "COMPOUNDCRS"}:
-            node = next((c for c in node[1:] if isinstance(c, list)), None)
-        elif kind == "BOUNDCRS":
-            source = _child(node, "SOURCECRS")
-            node = next((c for c in source[1:] if isinstance(c, list)), None) if source else None
-        else:
-            return node
-    return None
-
-
 def _is_unnamed_or_ellipsoid_datum(name: str) -> bool:
     """Whether a WKT datum name represents an unspecified or ellipsoid-only datum."""
-    if _norm(name) in {"unknown", "unnamed", "undefined"}:
+    norm = re.sub(r"[^a-z0-9]", "", name.lower())
+    if name.lower().startswith("d_"):
+        norm = norm[1:]
+    if norm in {"unknown", "unnamed", "undefined"}:
         return True
     return name.strip().lower().startswith("unknown based on ")
-
-
-def _wkt_datum_name(root: list[Any] | None) -> str | None:
-    """The horizontal datum or ensemble name of a parsed WKT1 or WKT2 node."""
-    node = _horizontal_root(root)
-    if node is None:
-        return None
-    kind = str(node[0]).upper()
-    geog: list[Any] | None = (
-        node
-        if kind in {"GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"}
-        else _child(node, "GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS")
-    )
-    if geog is None:
-        return None
-    datum = _child(geog, "DATUM", "ENSEMBLE")
-    if datum is None or len(datum) < 2:
-        return None
-    return str(datum[1])
 
 
 def _proj_dict(proj4: str) -> dict[str, Any]:
@@ -1099,213 +968,6 @@ def _proj_dict(proj4: str) -> dict[str, Any]:
                 out[k] = v
         else:
             out[part] = True
-    return out
-
-
-# WKT1 projection names and parameters (OGC and ESRI spellings, normalized to lower case
-# without punctuation), and their PROJ equivalents.
-_PROJECTIONS = {
-    "transversemercator": "tmerc",
-    "mercator1sp": "merc",
-    "mercator2sp": "merc",
-    "mercator": "merc",
-    "lambertconformalconic1sp": "lcc",
-    "lambertconformalconic2sp": "lcc",
-    "lambertconformalconic": "lcc",
-    "albersconicequalarea": "aea",
-    "albers": "aea",
-    "lambertazimuthalequalarea": "laea",
-    "polarstereographic": "stere",
-    "obliquestereographic": "sterea",
-    "doublestereographic": "sterea",
-    "sinusoidal": "sinu",
-    "equirectangular": "eqc",
-    "platecarree": "eqc",
-    "mollweide": "moll",
-    "azimuthalequidistant": "aeqd",
-    "orthographic": "ortho",
-}
-_PARAMS = {
-    "latitudeoforigin": "lat_0",
-    "latitudeofcenter": "lat_0",
-    "centralmeridian": "lon_0",
-    "longitudeofcenter": "lon_0",
-    "standardparallel1": "lat_1",
-    "standardparallel2": "lat_2",
-    "scalefactor": "k",
-    "falseeasting": "x_0",
-    "falsenorthing": "y_0",
-}
-_DATUMS = {
-    "wgs1984": "WGS84",
-    "wgs84": "WGS84",
-    "northamericandatum1983": "NAD83",
-    "nad83": "NAD83",
-    "northamericandatum1927": "NAD27",
-    "nad27": "NAD27",
-    "ordnancesurveyofgreatbritain1936": "OSGB36",
-    "osgb1936": "OSGB36",
-    "osgb36": "OSGB36",
-    "deutscheshauptdreiecksnetz": "potsdam",
-    "dhdn": "potsdam",
-    "potsdam": "potsdam",
-    "greekgeodeticreferencesystem1987": "GGRS87",
-    "ggrs87": "GGRS87",
-    "carthage": "carthage",
-    "militargeographischeinstitut": "hermannskogel",
-    "hermannskogel": "hermannskogel",
-    "ireland1965": "ire65",
-    "tm65": "ire65",
-    "newzealand1949": "nzgd49",
-    "newzealandgeodeticdatum1949": "nzgd49",
-}
-_UNITS = {"metre": "m", "meter": "m", "ussurveyfoot": "us-ft", "footus": "us-ft", "foot": "ft"}
-
-
-def _norm(name: Any) -> str:
-    """A WKT name normalized for lookups: lower case, without punctuation or an ESRI `D_`.
-
-    Args:
-        name: The name.
-
-    Returns:
-        str: The normalized name.
-    """
-    s = re.sub(r"[^a-z0-9]", "", str(name).lower())
-    return s[1:] if str(name).lower().startswith("d_") else s
-
-
-def _num(v: float) -> float | int:
-    """A number, as an int when integral.
-
-    Args:
-        v: The number.
-
-    Returns:
-        float | int: The number.
-    """
-    return int(v) if float(v).is_integer() else v
-
-
-_DATUM_SPHEROIDS: dict[str, tuple[float, float]] = {}
-
-
-def _datum_spheroid(name: str) -> tuple[float, float]:
-    """Read a named datum's canonical spheroid from the shared native CRS reader.
-
-    Args:
-        name: A supported PROJ datum name.
-
-    Returns:
-        tuple: Semi-major axis and inverse flattening.
-    """
-    if name not in _DATUM_SPHEROIDS:
-        root = _parse_wkt(_terrio.crs_info(f"+proj=longlat +datum={name}")["wkt"])
-        if root is None:
-            raise CRSError(f"The native reader returned no WKT for datum {name}")
-        datum = _child(root, "DATUM")
-        if datum is None:
-            raise CRSError(f"The native reader returned no DATUM for {name}")
-        spheroid = _child(datum, "SPHEROID")
-        if spheroid is None or len(spheroid) < 4:
-            raise CRSError(f"The native reader returned no complete SPHEROID for datum {name}")
-        _DATUM_SPHEROIDS[name] = float(spheroid[2]), float(spheroid[3])
-    return _DATUM_SPHEROIDS[name]
-
-
-def _wkt_to_proj(root: list[Any], *, warn: bool = True) -> dict[str, Any]:
-    """PROJ parameters of a parsed WKT1 CRS, for common projections.
-
-    Args:
-        root: The parsed WKT.
-        warn: Whether to warn when the parameter representation loses datum identity.
-
-    Returns:
-        dict: The parameters (empty when the projection is not handled).
-    """
-    kind = str(root[0]).upper()
-    geog = root if kind == "GEOGCS" else _child(root, "GEOGCS")
-    out: dict[str, Any] = {}
-    if kind == "PROJCS":
-        proj = _child(root, "PROJECTION")
-        name = _norm(proj[1]) if proj else ""
-        if name not in _PROJECTIONS:
-            return {}
-        out["proj"] = _PROJECTIONS[name]
-        for c in root[1:]:
-            if isinstance(c, list) and str(c[0]).upper() == "PARAMETER" and len(c) > 2:
-                key = _PARAMS.get(_norm(c[1]))
-                if key:
-                    out[key] = _num(c[2])
-        if name == "lambertconformalconic1sp":
-            out["lat_1"] = out.get("lat_0", 0)
-        if name == "polarstereographic" and "lat_0" in out and abs(float(out["lat_0"])) != 90:
-            parallel = out.get("lat_0", 0)
-            out["lat_ts"] = parallel
-            out["lat_0"] = -90 if float(parallel) < 0 else 90
-        if name in {"mercator2sp", "equirectangular", "platecarree"} and "lat_1" in out:
-            out["lat_ts"] = out.pop("lat_1")
-        if (
-            out["proj"] == "tmerc"
-            and out.get("k") == 0.9996
-            and out.get("lat_0", 0) == 0
-            and out.get("x_0") == 500000
-        ):
-            zone = (float(out.get("lon_0", 0)) + 183) / 6
-            if zone == int(zone) and 1 <= zone <= 60 and out.get("y_0", 0) in (0, 10000000):
-                south = out.get("y_0", 0) == 10000000
-                out = {"proj": "utm", "zone": int(zone)}
-                if south:
-                    out["south"] = True
-    elif kind == "GEOGCS":
-        out["proj"] = "longlat"
-    else:
-        return {}
-    datum = _child(geog, "DATUM") if geog else None
-    if datum is not None:
-        dname = _norm(datum[1])
-        shift = _child(datum, "TOWGS84")
-        sph = _child(datum, "SPHEROID")
-        matches_datum = False
-        if dname in _DATUMS and sph is not None and len(sph) > 3:
-            a, rf = _datum_spheroid(_DATUMS[dname])
-            matches_datum = math.isclose(
-                float(sph[2]), a, rel_tol=0, abs_tol=1e-5
-            ) and math.isclose(float(sph[3]), rf, rel_tol=0, abs_tol=1e-8)
-        if matches_datum and shift is None:
-            out["datum"] = _DATUMS[dname]
-        else:
-            if sph is not None and len(sph) > 3:
-                out["a"] = _num(sph[2])
-                rf = float(sph[3])
-                if rf:
-                    out["rf"] = _num(rf)
-                else:
-                    out["b"] = _num(sph[2])
-            if shift is not None:
-                out["towgs84"] = ",".join(f"{float(value):.15g}" for value in shift[1:])
-            elif warn and dname not in {"unknown", "unnamed", "undefined"}:
-                warn_user(
-                    f"PROJ parameters retain the ellipsoid but omit datum '{datum[1]}' "
-                    "and its coordinate operations; use to_wkt() or an authority code "
-                    "to preserve datum identity"
-                )
-    if kind == "PROJCS":
-        unit = _child(root, "UNIT")
-        to_meter = 1.0
-        if unit is not None:
-            uname = _norm(unit[1])
-            if uname in _UNITS:
-                out["units"] = _UNITS[uname]
-            else:
-                out["to_meter"] = _num(unit[2])
-            to_meter = _EXACT_UNITS.get(uname, float(unit[2]) if len(unit) > 2 else 1.0)
-        # PROJ strings give false eastings and northings in metres, whatever the CRS's unit (as
-        # GDAL exports them, to 15 significant digits): WKT gives them in the CRS's unit.
-        for key in ("x_0", "y_0"):
-            if key in out and to_meter != 1.0:
-                out[key] = _num(float(f"{float(out[key]) * to_meter:.15g}"))
-    out["no_defs"] = True
     return out
 
 

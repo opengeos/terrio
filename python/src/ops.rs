@@ -433,7 +433,7 @@ fn write_netcdf_groups(
         datasets.push((group, ds));
     }
     let refs: Vec<(&str, &terrio::RasterDataset)> = datasets.iter().map(|(g, ds)| (g.as_str(), ds)).collect();
-    crate::with_warnings(py, || py.detach_result(|| terrio::write_netcdf_groups(&refs, path, &o)))
+    crate::with_warnings(py, || terrio::write_netcdf_groups(&refs, path, &o))
 }
 
 /// Writes vector data to a file.
@@ -1269,19 +1269,25 @@ fn transform_points<'py>(
         only_best,
         promote_to_3d,
     };
-    let (ox, oy, oz) = crate::with_warnings(py, || -> terrio::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    enum DomainOrError {
+        Domain,
+        Other(terrio::Error),
+    }
+    let batch = crate::with_warnings(py, || -> terrio::Result<std::result::Result<(Vec<f64>, Vec<f64>, Vec<f64>), DomainOrError>> {
         let t = Transformer::with_options(&src, &dst, &opts)?;
         let mut ox = Vec::with_capacity(xs.len());
         let mut oy = Vec::with_capacity(ys.len());
         let mut oz = Vec::with_capacity(zs.as_ref().map_or(0, Vec::len));
         for (i, (x, y)) in xs.iter().zip(&ys).enumerate() {
             let result = match &zs {
-                Some(z) => t.transform_3d(*x, *y, z[i]),
-                None => t.transform(*x, *y).map(|(a, b)| (a, b, 0.0)),
+                Some(z) => t.transform_3d_domain(*x, *y, z[i]),
+                None => t.transform_domain(*x, *y).map(|opt| opt.map(|(a, b)| (a, b, 0.0))),
             };
             let (a, b, c) = match result {
-                Ok(point) => point,
-                Err(error) if errcheck => return Err(error),
+                Ok(Some(point)) => point,
+                Ok(None) if errcheck => return Ok(Err(DomainOrError::Domain)),
+                Ok(None) => (f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Err(error) if errcheck => return Ok(Err(DomainOrError::Other(error))),
                 Err(_) => (f64::INFINITY, f64::INFINITY, f64::INFINITY),
             };
             ox.push(a);
@@ -1290,8 +1296,16 @@ fn transform_points<'py>(
                 oz.push(c);
             }
         }
-        Ok((ox, oy, oz))
+        Ok(Ok((ox, oy, oz)))
     })?;
+    let (ox, oy, oz) = match batch {
+        Ok(pts) => pts,
+        Err(DomainOrError::Domain) => {
+            let cls = py.import("terrio.errors")?.getattr("TransformDomainError")?.cast_into::<pyo3::types::PyType>()?;
+            return Err(PyErr::from_type(cls, "Point outside of projection domain"));
+        }
+        Err(DomainOrError::Other(err)) => return Err(crate::to_py(err)),
+    };
     let (ox, oy) = (PyArray1::from_vec(py, ox), PyArray1::from_vec(py, oy));
     if zs.is_some() { PyTuple::new(py, [ox, oy, PyArray1::from_vec(py, oz)]) } else { PyTuple::new(py, [ox, oy]) }
 }

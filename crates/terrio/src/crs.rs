@@ -137,10 +137,25 @@ pub struct CrsSummary {
     pub projjson: Option<String>,
     /// Whether the CRS is geographic.
     pub is_geographic: bool,
+    /// Whether the CRS (or horizontal component) is projected.
+    pub is_projected: bool,
+    /// Whether the CRS's stored WKT is WKT 2 (ISO 19162).
+    pub is_wkt2: bool,
+    /// Horizontal axis unit `(name, factor)` in metres or radians.
+    pub horizontal_unit: Option<(String, f64)>,
+    /// Horizontal datum or ensemble name from WKT, when present.
+    pub datum_name: Option<String>,
+    /// Whether the CRS definition carries an explicit bound transformation (`TOWGS84`, `BOUNDCRS`, `ABRIDGEDTRANSFORMATION`).
+    pub has_explicit_transform: bool,
     /// Whether nothing is known about the CRS.
     pub is_unknown: bool,
     /// The coordinate-system axes, each text cut at a NUL.
     pub axes: Vec<AxisInfo>,
+}
+
+/// Whether `text` parses as a syntactically valid WKT 1 or WKT 2 tree.
+pub fn is_valid_wkt(text: &str) -> bool {
+    terrio_crs::is_valid_wkt(text)
 }
 
 impl SpatialRef {
@@ -458,8 +473,13 @@ impl SpatialRef {
             // A PROJ string ends at a NUL too, so that no value of the summary holds one.
             proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
                 .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
-            projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
+            projjson: if self.is_unknown() { None } else { described.as_ref().and_then(|d| d.to_projjson().ok()) },
             is_geographic: self.is_geographic(),
+            is_projected: self.as_core().is_projected(),
+            is_wkt2: self.as_core().is_wkt2(),
+            horizontal_unit: self.as_core().horizontal_unit(),
+            datum_name: self.as_core().datum_name().map(|n| n.split('\0').next().unwrap_or_default().to_owned()),
+            has_explicit_transform: self.as_core().has_explicit_transform(),
             is_unknown: self.is_unknown(),
             axes,
         }

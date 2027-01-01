@@ -16,7 +16,6 @@ Rasters are warped by terrio's `warp`, which follows GDAL's warper (the default 
 from __future__ import annotations
 
 import numbers
-import re
 import warnings
 from collections.abc import Callable, Mapping
 from math import ceil, floor, isfinite, isnan
@@ -28,6 +27,7 @@ from affine import Affine
 from terrio import _terrio
 from terrio._cancel import _check_cancelled, _ProgressTracker, _validate_progress
 from terrio.errors import CRSError as TerrioCRSError
+from terrio.errors import TransformDomainError
 from terrio.rio.crs import CRS
 from terrio.rio.dtypes import _gdal_typename
 from terrio.rio.enums import Resampling
@@ -89,13 +89,8 @@ def _crs_text(crs: Any) -> str:
         return c._database
     # Keep authority-based operation selection for ordinary WKT and dataset CRSs.
     # Explicit WKT1/2 bound transformations belong to the caller's definition.
-    explicit = re.search(
-        r"\b(?:TOWGS84|BOUNDCRS|ABRIDGEDTRANSFORMATION)\s*[\[(]",
-        c.wkt,
-        re.IGNORECASE,
-    )
     code = c.to_epsg()
-    return f"EPSG:{code}" if code is not None and not explicit else c.to_wkt()
+    return f"EPSG:{code}" if code is not None and not c._has_explicit_transform else c.to_wkt()
 
 
 _DOMAIN_ERROR_MSG = "Point outside of projection domain"
@@ -120,11 +115,10 @@ def _transform_arrays(
     """
     try:
         ox, oy = _terrio.transform_points(xs, ys, src, dst, errcheck=True)
+    except TransformDomainError as exc:
+        raise TransformError(_DOMAIN_ERROR_MSG) from exc
     except TerrioCRSError as exc:
-        message = str(exc)
-        if "cannot transform (" in message:
-            raise TransformError(_DOMAIN_ERROR_MSG) from exc
-        raise TransformError(message) from exc
+        raise TransformError(str(exc)) from exc
     if not (np.isfinite(ox).all() and np.isfinite(oy).all()):
         raise TransformError(_DOMAIN_ERROR_MSG)
     return ox, oy
