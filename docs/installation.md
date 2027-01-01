@@ -85,8 +85,9 @@ With rootless Docker, use `--user 0:0` instead: the container's root is your own
 terrio-cli` builds it from source.
 
 The optional [GDAL backend](gdal.md), for formats terrio doesn't read itself, needs GDAL installed:
-`cargo install terrio-cli --features gdal`. [`terrio stac validate`](cli.md#stac-validate) is optional
-too, for the size that it adds: `cargo install terrio-cli --features stac-validate`.
+`cargo install terrio-cli --features gdal`. The published binaries do not
+include [`terrio stac validate`](cli.md#stac-validate) either, for the size that it adds: `cargo install
+terrio-cli --features stac-validate` builds it.
 
 ## Rust library
 
@@ -150,9 +151,12 @@ time, which must stay installed.
 
 ### With STAC validation
 
-`terrio.validate_stac` is optional too. From the same folder, with the same packages installed:
+The published wheels do not include [`terrio.validate_stac`](python.md), for the size that it adds. Build
+terrio with it from source, which needs [Rust](https://rustup.rs) but not GDAL:
 
 ```sh
+git clone https://github.com/opengeos/terrio
+cd terrio/python && pip install maturin numpy affine
 maturin build --release --features stac-validate && pip install ../target/wheels/terrio-*.whl
 ```
 

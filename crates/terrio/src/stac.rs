@@ -735,7 +735,7 @@ pub(crate) fn keep_remote_refusal<T>(location: &str, result: Result<T>) -> Resul
     })
 }
 
-fn same_http_asset_origin(document: &str, href: &str) -> bool {
+pub(crate) fn same_http_asset_origin(document: &str, href: &str) -> bool {
     let cloud = cloud_aliases(document);
     if cloud.0 || cloud.1 || cloud.2 {
         return false;

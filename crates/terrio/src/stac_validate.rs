@@ -80,7 +80,8 @@ pub struct StacValidationOptions {
     /// `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
     pub check_links: bool,
     /// Downloads the schemas that are not part of terrio, from the URLs that the document and its
-    /// schemas name, under the same rules. Without it no schema is requested, and a document that
+    /// schemas name, under the same rules. Headers configured for every request are sent only to the
+    /// host of the location that the caller gives. Without it no schema is requested, and a document that
     /// declares such a schema is not valid: an error names the schema that was not checked.
     pub download_schemas: bool,
 }
@@ -135,9 +136,10 @@ pub struct StacValidation {
 /// When the document cannot be read, or its `type` is not that of an item, collection, catalog or list
 /// of them. An invalid one is not an error: see [`StacValidation::valid`].
 pub fn validate_stac(location: &str, options: &StacValidationOptions) -> Result<StacValidation> {
-    let (bytes, location) = crate::stac::fetch_document(location)?;
+    let asked = location;
+    let (bytes, location) = crate::stac::fetch_document(asked)?;
     let document = parse(bytes).map_err(|e| Error::InvalidData(format!("STAC: {}: {e}", shown_location(&location))))?;
-    validate_stac_document(&document, &location, options)
+    validate_from(&document, &location, asked, options)
 }
 
 /// A document's JSON, or an ItemCollection of the items of newline-delimited JSON.
@@ -155,6 +157,11 @@ fn parse(bytes: Vec<u8>) -> std::result::Result<Value, String> {
 /// Validates a STAC document in memory. `location` is where it is or will be, from which its
 /// relative links are resolved.
 pub fn validate_stac_document(document: &Value, location: &str, options: &StacValidationOptions) -> Result<StacValidation> {
+    validate_from(document, location, location, options)
+}
+
+/// [`validate_stac_document`] of a document read from `location`, where redirects led from `asked`.
+fn validate_from(document: &Value, location: &str, asked: &str, options: &StacValidationOptions) -> Result<StacValidation> {
     let list = |key: &str| document[key].as_array().map(|a| (0..a.len()).map(|i| (format!("{key}[{i}]"), &a[i])).collect::<Vec<_>>());
     let (kind, parts) = match document["type"].as_str() {
         Some("Feature") => ("Item", None),
@@ -175,7 +182,7 @@ pub fn validate_stac_document(document: &Value, location: &str, options: &StacVa
         }
     };
     let mut run = Run {
-        schemas: Schemas::new(location, options.download_schemas),
+        schemas: Schemas::new(location, asked, options.download_schemas),
         unusable: HashSet::new(),
         errors: Vec::new(),
         warnings: Vec::new(),
@@ -431,8 +438,8 @@ struct Schemas {
 }
 
 impl Schemas {
-    fn new(document: &str, download: bool) -> Self {
-        let source = Source { document: document.into(), download, read: Default::default() };
+    fn new(document: &str, asked: &str, download: bool) -> Self {
+        let source = Source { document: document.into(), asked: asked.into(), download, read: Default::default() };
         Self { source, validators: HashMap::new(), used: Vec::new() }
     }
 
@@ -468,6 +475,8 @@ impl Schemas {
 #[derive(Clone)]
 struct Source {
     document: String,
+    /// The location that the caller gave for the document, before any redirect.
+    asked: String,
     /// Whether the schemas that are not part of terrio may be downloaded.
     download: bool,
     read: Arc<Mutex<HashMap<String, std::result::Result<Schema, String>>>>,
@@ -497,6 +506,15 @@ impl Source {
         if !self.download {
             return Err(NOT_DOWNLOADED.into());
         }
+        // The headers configured for all requests can be credentials, and the document chose this host:
+        // only the one that the caller named is sent them. Those configured for a URL's prefix are
+        // sent there.
+        let mut options = crate::config::ThreadOptions::default();
+        if !crate::stac::same_http_asset_origin(&self.asked, url) {
+            options.insert("GDAL_HTTP_HEADERS".into(), None);
+            options.insert("TERRIO_HTTP_HEADERS".into(), None);
+        }
+        let _options = options.enter();
         let (bytes, location) = crate::stac::with_asset_read(&self.document, url, || crate::stac::fetch_link(url))
             .map_err(|e| redact_url(&e.to_string()).into_owned())?;
         let base = location.split('#').next().unwrap_or(&location).to_string();
@@ -736,10 +754,120 @@ mod tests {
         assert_eq!(asked(), ["/ext.json", "/part.json"]);
     }
 
+    /// Answers as the host of documents and schemas. `/catalog/TAG/PORT-PORT.json` declares `/TAG/ext.json`
+    /// of each port, whose URLs differ from those of other tags, as responses are cached; `/to/PORT/`
+    /// redirects to that port.
+    #[cfg(remote)]
+    fn host(request: &str) -> String {
+        let path = request.split(' ').nth(1).unwrap();
+        if let Some((port, rest)) = path.strip_prefix("/to/").and_then(|p| p.split_once('/')) {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/{rest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+        let body = match path.strip_prefix("/catalog/").and_then(|p| p.strip_suffix(".json")?.split_once('/')) {
+            Some((tag, ports)) => serde_json::json!({
+                "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": [],
+                "stac_extensions": ports.split('-').map(|port| format!("http://127.0.0.1:{port}/{tag}/ext.json")).collect::<Vec<_>>(),
+            })
+            .to_string(),
+            None if path.ends_with("/ext.json") => r#"{"$ref": "part.json"}"#.to_string(),
+            None => "{}".to_string(),
+        };
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    /// The paths asked of a server, each with whether its request had a header with the secret.
+    #[cfg(remote)]
+    fn taken(seen: &std::sync::Mutex<Vec<String>>) -> Vec<(String, bool)> {
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        requests.iter().map(|r| (r.split(' ').nth(1).unwrap().to_string(), r.contains("secret"))).collect()
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn schemas_are_requested_without_credentials_from_other_hosts() {
+        let (document_host, at_document) = serve(host);
+        let (other, at_other) = serve(host);
+        let port = |url: &str| url.rsplit(':').next().unwrap().to_string();
+        let (here, there) = (port(&document_host), port(&other));
+        let schemas = |tag: &str, secret: bool| vec![(format!("/{tag}/ext.json"), secret), (format!("/{tag}/part.json"), secret)];
+        let dir = tempfile::tempdir().unwrap();
+        // The path of a document on this computer.
+        let local = |tag: &str| {
+            let answer = host(&format!("get /catalog/{tag}/{there}.json http"));
+            let path = dir.path().join(format!("{tag}.json"));
+            std::fs::write(&path, answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        for (i, (name, consent)) in
+            [("GDAL_HTTP_HEADERS", "NO"), ("GDAL_HTTP_HEADERS", "YES"), ("TERRIO_HTTP_HEADERS", "NO")].into_iter().enumerate()
+        {
+            let options = [(name, "Authorization: Bearer SECRET"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", consent)];
+            crate::config::with_options(&options, || {
+                let validate = |location: &str| {
+                    let report = super::validate_stac(location, &DOWNLOAD).unwrap();
+                    assert!(report.valid, "{options:?}: {report:?}");
+                };
+                validate(&local(&format!("local{i}")));
+                assert_eq!(taken(&at_other), schemas(&format!("local{i}"), false), "{options:?}");
+                // The host of a remote document that the caller named is sent the headers, for its schemas too.
+                let tag = format!("remote{i}");
+                validate(&format!("{document_host}/catalog/{tag}/{here}-{there}.json"));
+                assert_eq!(taken(&at_other), schemas(&tag, false), "{options:?}");
+                assert_eq!(taken(&at_document)[1..], schemas(&tag, true), "{options:?}");
+                // A host that it redirects to is not.
+                let tag = format!("moved{i}");
+                validate(&format!("{document_host}/to/{there}/catalog/{tag}/{there}.json"));
+                assert_eq!(taken(&at_other)[1..], schemas(&tag, false), "{options:?}");
+                taken(&at_document);
+            });
+        }
+        // Headers configured for the schemas' own host are sent to it.
+        let prefix = format!("{other}/");
+        crate::http::set_path_specific_option(&prefix, "GDAL_HTTP_HEADERS", Some("X-Key: SECRET"));
+        let report = super::validate_stac(&local("own"), &DOWNLOAD);
+        crate::http::set_path_specific_option(&prefix, "GDAL_HTTP_HEADERS", None);
+        assert!(report.as_ref().unwrap().valid, "{report:?}");
+        assert_eq!(taken(&at_other), schemas("own", true));
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn errors_of_reading_a_document_show_no_credentials() {
+        let (url, _) = serve(|request| {
+            let answer = |status: &str, more: &str, body: &str| {
+                format!("HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            match request.split([' ', '?']).nth(1).unwrap().trim_end_matches(".json") {
+                "/403" => answer("403 Forbidden", "", "sig=SECRET"),
+                "/404" => answer("404 Not Found", "", ""),
+                "/400" => answer("400 Bad Request", "", "custom=SECRET"),
+                "/moved" => answer("302 Found", "Location: /403.json?custom=SECRET\r\n", ""),
+                "/away" => answer("302 Found", "Location: http://127.0.0.1:9/a.json?custom=SECRET\r\n", ""),
+                "/text" => answer("200 OK", "", "SECRET"),
+                _ => answer("200 OK", "", r#"{"type": "SECRET"}"#),
+            }
+        });
+        let host = url.strip_prefix("http://").unwrap();
+        let mut locations = vec!["http://127.0.0.1:9/a.json?custom=SECRET".to_string(), "/no/such/a.json?sig=SECRET".to_string()];
+        for path in ["403", "404", "400", "moved", "away", "text", "other"] {
+            for suffix in [".json", ""] {
+                locations.push(format!("http://user:SECRET@{host}/{path}{suffix}?custom=SECRET&sig=SECRET"));
+            }
+        }
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+            for location in &locations {
+                let error = super::validate_stac(location, &Default::default()).unwrap_err().to_string();
+                assert!(!error.contains("SECRET"), "{location}: {error}");
+            }
+        });
+    }
+
     /// A schema of terrio that referred to one that is not would need a download.
     #[test]
     fn schemas_of_terrio_need_no_download() {
-        let mut schemas = super::Schemas::new("", false);
+        let mut schemas = super::Schemas::new("", "", false);
         for (name, _) in super::SCHEMAS {
             let built = schemas.validator(&format!("https://{name}"));
             assert!(built.is_ok(), "{name}: {:?}", built.as_ref().as_ref().err());

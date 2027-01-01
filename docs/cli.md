@@ -591,9 +591,14 @@ terrio stac validate items/*.json --check-links
 terrio stac validate "https://example.com/stac/search?collections=dem&limit=100" --json
 ```
 
-This command needs a build with the `stac-validate` feature, which is off by default: `cargo install
-terrio-cli --features stac-validate`. Other builds list it, and it fails with "built without the
-`stac-validate` feature".
+The published binaries and Python wheels do not include this command: it needs a build with the
+`stac-validate` feature, which is off by default for its size.
+
+```sh
+cargo install terrio-cli --features stac-validate
+```
+
+Other builds list the command, and it fails with "built without the `stac-validate` feature".
 
 `stac validate` checks [STAC](https://stacspec.org) items, collections and catalogs, and lists of them
 (a FeatureCollection of items, such as search results, or the collections of an API), against the JSON
@@ -607,7 +612,9 @@ be read.
   valid, with an error that names the schema that was not checked, given once for a list.
 - `--download-schemas` downloads those schemas, and the ones they refer to, from the URLs that the document
   and its schemas name, so a document can then have terrio send requests to the servers it names. One
-  that cannot be downloaded is an error. Schemas are never read from local files. `--check-links` does not
+  that cannot be downloaded is an error. Headers set for every request (`GDAL_HTTP_HEADERS`) are sent
+  only to the host of a remote document that you name, not to other hosts of schemas; those set for a URL
+  prefix are sent there. Schemas are never read from local files. `--check-links` does not
   turn this on, nor does this turn on `--check-links`.
 - Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
 - Newline-delimited JSON is validated as a list of its items.
