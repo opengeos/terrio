@@ -3169,6 +3169,7 @@ fn warp_reader_selected(
     let effective_type = o.output_type.or(working).unwrap_or(header.raster.data_type);
     let valid_complex_type = is_complex_component(effective_type) && working.is_none_or(is_complex_component);
     if let Some(bands) = selection {
+        let orig_band_metadata = header.band_metadata.clone();
         let mut profile = if header.complex {
             let mut p = header.profile().derive_for_complex_subset(bands, effective_type);
             p.complex = p.complex && working.is_none_or(is_complex_component);
@@ -3181,6 +3182,10 @@ fn warp_reader_selected(
         header.raster.bands = bands.len();
         header.raster.data = RasterData::new_filled(header.raster.data_type, 0, 0.);
         profile.apply_to(&mut header);
+        // `warp_reader_selected` retains the full source's `band_metadata` on the header so the
+        // post-warp `inherit_scales` / `inherit_band_info` helpers can match GDAL's `-srcband`
+        // semantics (scales by selected band, descriptions/units by output index when counts match).
+        header.band_metadata = orig_band_metadata;
     } else if header.complex && !valid_complex_type {
         header.complex = false;
     }

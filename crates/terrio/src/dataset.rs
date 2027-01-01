@@ -271,11 +271,7 @@ impl RasterProfile {
         } else {
             bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_integer_nodata.get(i).copied().flatten())).collect()
         };
-        let integer_nodata = if self.band_nodata.is_empty() {
-            self.integer_nodata
-        } else {
-            band_integer_nodata.first().copied().flatten()
-        };
+        let integer_nodata = if self.band_nodata.is_empty() { self.integer_nodata } else { band_integer_nodata.first().copied().flatten() };
         let mut band_metadata = if self.band_metadata.is_empty() {
             Vec::new()
         } else {

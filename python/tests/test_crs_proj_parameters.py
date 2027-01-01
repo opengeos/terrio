@@ -484,11 +484,11 @@ def test_repeated_parameter_exports_reuse_native_gdal_export(monkeypatch):
         return original(definition)
 
     monkeypatch.setattr(_terrio, "crs_to_proj4_gdal", observed)
-    root = crs._root
+    info = crs._info
     for _ in range(100):
         assert crs.to_dict()["zone"] == 33
         assert "+zone=33" in crs.to_proj4()
-        assert crs._root is root
+        assert crs._info is info
     assert calls == [crs.wkt]
 
 

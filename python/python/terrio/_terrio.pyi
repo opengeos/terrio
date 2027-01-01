@@ -156,6 +156,7 @@ __all__ = [
     "tiff_infers_cog_layout",
     "gdal_compat",
     "crs_info",
+    "crs_is_wkt",
     "proj_boolean_parameters",
     "crs_to_projjson",
     "crs_to_proj4",

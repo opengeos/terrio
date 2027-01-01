@@ -1269,11 +1269,12 @@ fn transform_points<'py>(
         only_best,
         promote_to_3d,
     };
+    type Transformed3d = (Vec<f64>, Vec<f64>, Vec<f64>);
     enum DomainOrError {
         Domain,
         Other(terrio::Error),
     }
-    let batch = crate::with_warnings(py, || -> terrio::Result<std::result::Result<(Vec<f64>, Vec<f64>, Vec<f64>), DomainOrError>> {
+    let batch = crate::with_warnings(py, || -> terrio::Result<std::result::Result<Transformed3d, DomainOrError>> {
         let t = Transformer::with_options(&src, &dst, &opts)?;
         let mut ox = Vec::with_capacity(xs.len());
         let mut oy = Vec::with_capacity(ys.len());

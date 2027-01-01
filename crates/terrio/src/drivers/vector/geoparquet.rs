@@ -2202,10 +2202,8 @@ impl ParquetEncoder {
         schema_fields.extend(built.clone().map(|i| {
             let mut field = Field::new(&fields[i].name, kinds[i].data_type(), true);
             if matches!(kinds[i], Kind::Json) {
-                field = field.with_metadata(std::collections::HashMap::from([(
-                    crate::arrow::EXTENSION_NAME.to_string(),
-                    "arrow.json".to_string(),
-                )]));
+                field = field
+                    .with_metadata(std::collections::HashMap::from([(crate::arrow::EXTENSION_NAME.to_string(), "arrow.json".to_string())]));
             }
             field
         }));
