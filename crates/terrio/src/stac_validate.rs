@@ -376,6 +376,9 @@ fn look(document: &str, href: &str) -> Look {
     if at.is_local() && href.contains("://") && !href.starts_with("file://") {
         return Look::Unchecked("terrio does not open such links".into());
     }
+    if names_other_host(href) {
+        return Look::Unchecked("it names a file of another host".into());
+    }
     if let Err(e) = crate::stac::check_asset_access(document, href) {
         return Look::Unchecked(e.to_string());
     }
@@ -397,6 +400,12 @@ fn look(document: &str, href: &str) -> Look {
         Ok(false) => Look::Missing,
         Err(e) => Look::Failed(redact_url(&e.to_string()).into_owned()),
     }
+}
+
+/// Whether a `file://` URI names a host, which only Windows has paths for (network shares). Its path
+/// would otherwise be taken for one in the current directory.
+fn names_other_host(uri: &str) -> bool {
+    !cfg!(windows) && uri.strip_prefix("file://").is_some_and(|rest| !rest.starts_with('/') && !rest.starts_with("localhost/"))
 }
 
 /// The path that a `file://` URI names.
@@ -600,7 +609,11 @@ fn explain(e: &ValidationError<'_>, document: &Value, out: &mut Vec<(String, Str
         ValidationErrorKind::Not { .. } | ValidationErrorKind::FalseSchema => add("is not allowed here".into()),
         ValidationErrorKind::Required { property } => add(format!("{property} is required")),
         ValidationErrorKind::Format { format } if format == "iri" || format == "uri" => {
-            add(format!("{} is not an absolute URL", quoted(&e.instance().to_string())))
+            // The query of a relative URL could hold a credential by any name, which only an absolute
+            // one is known to be redacted of.
+            let url = e.instance().as_str().unwrap_or_default();
+            let shown = url.find(['?', '#']).map_or(url.to_string(), |q| format!("{}<redacted>", &url[..=q]));
+            add(format!("{} is not an absolute URL", quoted(&Value::from(shown).to_string())))
         }
         // The message quotes the value, which for an object or array is long.
         _ if e.instance().is_object() || e.instance().is_array() => add(quoted(&e.masked().to_string())),
@@ -826,6 +839,30 @@ mod tests {
         let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
         let report = validate_stac_document(&catalog, "", &StacValidationOptions { check_links: true, ..Default::default() }).unwrap();
         assert_eq!((report.links_checked, report.errors.len(), report.errors[0].path.as_str()), (Some(1), 1, "links[1].href"));
+    }
+
+    /// The tests run in the crate's folder, which has a `src/lib.rs`.
+    #[cfg(not(windows))]
+    #[test]
+    fn files_of_other_hosts_are_not_taken_for_relative_ones() {
+        assert!(std::path::Path::new("src/lib.rs").exists());
+        let links = [serde_json::json!({ "rel": "child", "href": "file://src/lib.rs" })];
+        let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
+        let options = StacValidationOptions { check_links: true, ..Default::default() };
+        let report = validate_stac_document(&catalog, "", &options).unwrap();
+        assert_eq!((report.links_checked, report.errors.len(), report.warnings.len()), (Some(0), 0, 1), "{report:?}");
+        assert!(report.warnings[0].message.contains("another host"), "{report:?}");
+    }
+
+    #[test]
+    fn queries_of_relative_links_are_not_quoted() {
+        for query in ["?token=SECRET", "?custom=SECRET", "#SECRET"] {
+            let links = [serde_json::json!({ "rel": "self", "href": format!("items/a.json{query}") })];
+            let catalog = serde_json::json!({ "type": "Catalog", "stac_version": "1.1.0", "id": "c", "description": "d", "links": links });
+            let report = validate_stac_document(&catalog, "", &Default::default()).unwrap();
+            assert!(report.errors.iter().any(|e| e.message.contains("items/a.json") && e.message.contains("absolute URL")), "{report:?}");
+            assert!(!format!("{report:?}").contains("SECRET"), "{report:?}");
+        }
     }
 
     #[test]
