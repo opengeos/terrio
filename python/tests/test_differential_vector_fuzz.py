@@ -166,14 +166,14 @@ def test_adversarial_polygon_z_rings_roundtrip_against_ogr(tmp_path: Path, ext: 
         check_ring_closure=True,
         check_exact_vertices=True,
         ordered=(ext != ".fgb"),
-        coord_tol=1e-6,
+        coord_tol=0.0,
     )
     assert not diffs, f"Polygon Z roundtrip diffs for {ext}: {diffs}"
 
 
 @pytest.mark.parametrize("ext", [".gpkg", ".fgb", ".parquet", ".shp"])
 def test_measured_m_only_geometries_survive_roundtrip(tmp_path: Path, ext: str):
-    """Pure 2D+M (no Z) geometries survive roundtrips across GPKG, FGB, GeoParquet, and Shapefile."""
+    """Pure 2D+M (no Z) geometries survive GPKG, FGB, GeoParquet and Shapefile roundtrips."""
     wkts = [
         "LINESTRING M (0 0 10.5, 1 2 20.25, 2 4 30.75)",
         "LINESTRING M (-10.5 45.25 0.5, -10.0 45.5 1.5)",
@@ -200,7 +200,7 @@ def test_measured_m_only_geometries_survive_roundtrip(tmp_path: Path, ext: str):
         check_exact_vertices=True,
         ordered=(ext != ".fgb"),
         null_empty_str_equal=(ext == ".shp"),
-        coord_tol=1e-6,
+        coord_tol=0.0,
     )
     assert not diffs, f"LineString M roundtrip diffs for {ext}: {diffs}"
 
@@ -254,7 +254,7 @@ def test_measured_zm_geometries_survive_roundtrip_and_wkb(tmp_path: Path, ext: s
             check_exact_vertices=True,
             ordered=(ext != ".fgb"),
             null_empty_str_equal=(ext == ".shp"),
-            coord_tol=1e-6,
+            coord_tol=0.0,
         )
         assert not diffs, f"LineString ZM roundtrip diffs for {ext}: {diffs}"
 
@@ -271,10 +271,7 @@ def test_mixed_geometry_types_and_null_geometries_roundtrip(tmp_path: Path, ext:
         "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((2 2, 3 2, 3 3, 2 3, 2 2)))",
         None,
     ]
-    attrs = [
-        {"label": f"mix_{i}", "count": i * 10, "score": i + 0.5}
-        for i in range(len(wkts))
-    ]
+    attrs = [{"label": f"mix_{i}", "count": i * 10, "score": i + 0.5} for i in range(len(wkts))]
     src = _write_ogr_gpkg(tmp_path / "src_mixed.gpkg", ogr.wkbUnknown, wkts, attrs)
     out = tmp_path / f"out_mixed{ext}"
 
@@ -292,7 +289,7 @@ def test_mixed_geometry_types_and_null_geometries_roundtrip(tmp_path: Path, ext:
         check_ring_closure=True,
         check_exact_vertices=True,
         ordered=(ext != ".fgb"),
-        coord_tol=1e-6,
+        coord_tol=0.0,
     )
     assert not diffs, f"Mixed geometry roundtrip diffs for {ext}: {diffs}"
 
@@ -379,7 +376,7 @@ def test_fid_collisions_and_rich_unicode_schema_roundtrip(tmp_path: Path, ext: s
         check_exact_vertices=True,
         ordered=(ext != ".fgb"),
         null_empty_str_equal=(ext == ".shp"),
-        coord_tol=1e-6,
+        coord_tol=0.0,
     )
     assert not diffs, f"FID/schema roundtrip diffs for {ext}: {diffs}"
 
@@ -408,7 +405,7 @@ def _assert_linestring_zm_roundtrip(tmp: Path, coords: list[tuple[float, float, 
             check_exact_vertices=True,
             ordered=(ext != ".fgb"),
             null_empty_str_equal=(ext == ".shp"),
-            coord_tol=1e-6,
+            coord_tol=0.0,
         )
         assert not diffs, f"Fuzz LineString ZM {ext} diffs: {diffs}"
 
@@ -464,11 +461,14 @@ def _assert_polygon_2d_z_roundtrip(
             check_ring_closure=True,
             check_exact_vertices=True,
             ordered=(ext != ".fgb"),
-            coord_tol=1e-6,
+            coord_tol=0.0,
         )
         assert not diffs, f"Fuzz Polygon {ext} diffs: {diffs}"
         if ext == ".geojson" and z0 is not None:
-            assert got_ds.GetLayer(0).GetSpatialRef().ExportToProj4() == ref_ds.GetLayer(0).GetSpatialRef().ExportToProj4()
+            assert (
+                got_ds.GetLayer(0).GetSpatialRef().ExportToProj4()
+                == ref_ds.GetLayer(0).GetSpatialRef().ExportToProj4()
+            )
 
 
 if HAS_HYPOTHESIS:
@@ -502,13 +502,17 @@ if HAS_HYPOTHESIS:
 
     @settings(max_examples=20, deadline=None)
     @given(
-        x0=st.floats(-100.0, 100.0, allow_nan=False, allow_infinity=False).map(lambda v: round(v, 3)),
+        x0=st.floats(-100.0, 100.0, allow_nan=False, allow_infinity=False).map(
+            lambda v: round(v, 3)
+        ),
         y0=st.floats(-50.0, 50.0, allow_nan=False, allow_infinity=False).map(lambda v: round(v, 3)),
         dx=st.floats(0.5, 10.0, allow_nan=False, allow_infinity=False).map(lambda v: round(v, 3)),
         dy=st.floats(0.5, 10.0, allow_nan=False, allow_infinity=False).map(lambda v: round(v, 3)),
         z0=st.one_of(
             st.none(),
-            st.floats(-100.0, 2000.0, allow_nan=False, allow_infinity=False).map(lambda v: round(v, 2)),
+            st.floats(-100.0, 2000.0, allow_nan=False, allow_infinity=False).map(
+                lambda v: round(v, 2)
+            ),
         ),
         vertical_close=st.booleans(),
     )

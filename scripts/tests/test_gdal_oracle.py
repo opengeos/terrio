@@ -265,6 +265,29 @@ class VectorOracleTests(unittest.TestCase):
         diffs = gdal_oracle.compare_vector_layers(l1, l3, ordered=False, check_fids=False)
         self.assertTrue(any("geometry/dimensions differ" in d for d in diffs), diffs)
 
+    def test_json_numbers_and_key_order_are_compared_exactly(self):
+        import gdal_oracle
+
+        equal = gdal_oracle._attr_equal
+        self.assertTrue(equal('{"a": [1, 2.50]}', '{"a":[1,2.5]}', json_text=True))
+        for a, b in [
+            ("[1]", "[1.0]"),
+            ("[9007199254740993]", "[9007199254740992]"),
+            ('{"a":1,"b":2}', '{"b":2,"a":1}'),
+            ("[true]", "[1]"),
+        ]:
+            self.assertFalse(equal(a, b, json_text=True), (a, b))
+        # Text that only looks like JSON is text.
+        self.assertFalse(equal("[1, 2]", "[1,2]"))
+
+    def test_unordered_rows_with_one_rounded_key_match_in_either_order(self):
+        import gdal_oracle
+
+        expected = [1.0, 1.0000000001, 2.0]
+        self.assertIsNone(gdal_oracle._unmatched_pair(expected, [1.0000000001, 1.0, 2.0], lambda e, a: e == a))
+        # A tolerance would match a neighbor: a second match needs a second row.
+        self.assertEqual(gdal_oracle._unmatched_pair([1, 1, 2], [1, 2, 2], lambda e, a: e == a), (1, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

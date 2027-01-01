@@ -877,3 +877,17 @@ def test_wkt2_us_survey_feet_exports_units_and_matches_encodings(spec):
     assert crs == CRS.from_wkt(wkt1)
     assert crs == CRS.from_proj4(spec)
     assert CRS.from_user_input(p) == CRS.from_proj4(spec)
+
+
+@pytest.mark.parametrize("wkt", ['GEOGCS["cut",DATUM["d"', "LOCAL_CS["])
+def test_unreadable_wkt_is_refused_before_any_proj4_export(wkt):
+    """Refuse a WKT the PROJ.4 exporter cannot read when the CRS is made."""
+    with pytest.raises(CRSError, match="Invalid WKT"):
+        CRS.from_wkt(wkt)
+
+
+def test_a_crs_without_a_proj_string_exports_an_empty_one():
+    """Export nothing for an engineering CRS, which GDAL writes no PROJ string for."""
+    crs = CRS.from_wkt('LOCAL_CS["x",UNIT["metre",1]]')
+    assert crs.to_proj4() == ""
+    assert crs.to_dict() == {}

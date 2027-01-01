@@ -3786,7 +3786,8 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
     }
 }
 
-/// Refuses format-specific vector options on other output formats rather than dropping them. `driver` is `None` for a format only GDAL writes.
+/// Refuses format-specific vector options on other output formats rather than dropping them, or
+/// warns of the tile archive, CSV and GeoJSON ones, which writes to other formats always accepted. `driver` is `None` for a format only GDAL writes.
 pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: Option<VectorDriver>) -> Result<()> {
     if (options.citygml_version.is_some() || options.citygml_lod0_surface.is_some()) && driver != Some(VectorDriver::CityGML) {
         return Err(Error::InvalidArgument("citygml_version/citygml_lod0_surface applies to CityGML output".into()));
@@ -3815,10 +3816,12 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     if options.gml != Default::default() && driver != Some(VectorDriver::GML) {
         return Err(Error::InvalidArgument("the GML write options apply to GML output".into()));
     }
-    if options.tiles != Default::default() && !matches!(driver, Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT)) {
-        return Err(Error::InvalidArgument("the tile archive write options apply to MBTiles, PMTiles and MVT output".into()));
-    }
+    // Options earlier versions ignored here: reported, as GDAL reports a creation option its driver
+    // does not know, rather than refused.
     let driver_name = driver.map_or("GDAL", VectorDriver::name);
+    if options.tiles != Default::default() && !matches!(driver, Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT)) {
+        crate::warnings::warn(format!("driver {driver_name} ignores unsupported tile archive creation option"));
+    }
     if options.csv.has_creation_options() && driver != Some(VectorDriver::CSV) {
         crate::warnings::warn(format!("driver {driver_name} ignores unsupported CSV creation option"));
     }

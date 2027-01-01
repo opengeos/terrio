@@ -157,6 +157,15 @@ pub fn ring_needs_closing(coords: &[Coord]) -> bool {
     coords.len() > 1 && !coord_spatial_eq(&coords[0], &coords[coords.len() - 1])
 }
 
+/// [`ring_needs_closing`] for a format that stores X and Y only: a ring whose ends differ in Z or M
+/// alone is closed there already, and closing it again would repeat its last vertex.
+pub(crate) fn ring_needs_closing_xy(coords: &[Coord]) -> bool {
+    match coords {
+        [first, .., last] => !(ordinate_eq(first.x, last.x) && ordinate_eq(first.y, last.y)),
+        _ => false,
+    }
+}
+
 /// Converts a ring coordinate sequence to Terrio's open-ring representation by dropping a redundant
 /// closing vertex only when the first and last coordinates match in every ordinate (X, Y, Z and
 /// M), and the remaining sequence would need that vertex re-appended on write. Consecutive

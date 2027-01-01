@@ -445,24 +445,38 @@ def normalize_text(v):
     return s
 
 
+def as_multi(coords):
+    """A geometry's coordinates as the multi geometry of one part.
+
+    Args:
+        coords: A :func:`gdal_oracle._geometry_coords` node.
+
+    Returns:
+        The node of a multi geometry, for a point, line or polygon; other nodes as they are.
+    """
+    multi = {ogr.wkbPoint: ogr.wkbMultiPoint, ogr.wkbLineString: ogr.wkbMultiLineString, ogr.wkbPolygon: ogr.wkbMultiPolygon}
+    return (multi[coords[0]], *coords[1:3], [coords]) if coords[0] in multi else coords
+
+
 def same_geometry(a, b, *, exact_vertices=True):
-    """Whether two geometries match across exact XYZ/M vertices (or envelope/area/length fallback).
+    """Whether two geometries match.
 
     Args:
         a: The source GDAL geometry, or None.
         b: The converted GDAL geometry, or None.
-        exact_vertices: Require matching flattened geometry type, Z/M dimensions, and exact
-            coordinate sequences via :mod:`gdal_oracle` when True.
+        exact_vertices: Require the same Z/M dimensions and coordinate sequences, compared by
+            :mod:`gdal_oracle`. A single geometry and the multi geometry of it alone match, as
+            formats with one geometry type per layer write it. When False, compare the
+            envelope, area and length.
 
     Returns:
         True when they match.
     """
     if a is None or b is None or a.IsEmpty() or b.IsEmpty():
         return (a is None or a.IsEmpty()) == (b is None or b.IsEmpty())
-    if exact_vertices and gdal_oracle._coords_equal(
-        gdal_oracle._geometry_coords(a), gdal_oracle._geometry_coords(b), 1e-6
-    ):
-        return True
+    if exact_vertices:
+        ca, cb = gdal_oracle._geometry_coords(a), gdal_oracle._geometry_coords(b)
+        return gdal_oracle._coords_equal(as_multi(ca), as_multi(cb), 1e-6)
     if not all(close(x, y, 1e-7) for x, y in zip(a.GetEnvelope(), b.GetEnvelope())):
         return False
     return close(a.GetArea(), b.GetArea(), 1e-6) and close(a.Length(), b.Length(), 1e-6)
@@ -471,9 +485,11 @@ def same_geometry(a, b, *, exact_vertices=True):
 def compare_roundtrip(src, out, limit=200, missing_fields=None):
     """Compare what GDAL reads from a source and from terrio's conversion of it.
 
-    Uses :func:`gdal_oracle.compare_vector_layers` for full-property checks (CRS, field types
-    and subtypes, ring closure, and exact XYZ/M vertices) on order-preserving formats, falling
-    back to attribute-keyed matching when formats reorder features (e.g. spatial indexes).
+    GeoPackage, FlatGeobuf and GeoParquet outputs are compared with
+    :func:`gdal_oracle.compare_vector_layers`. Where it reports a difference, which a changed
+    field type or feature order makes too, the features are matched by their attribute values,
+    with the same coordinates in every dimension. Other formats are compared by the envelope,
+    area and length of the features matched so.
 
     Args:
         src: The source dataset path.

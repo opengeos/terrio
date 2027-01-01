@@ -389,13 +389,25 @@ def rings_closed(geom: ogr.Geometry | None) -> list[str]:
 
 
 def _json_equal(a: Any, b: Any, *, tol: float = 1e-9) -> bool:
+    """Compare parsed JSON: formatting aside, key order, integers and number types count.
+
+    Args:
+        a: Expected value.
+        b: Actual value.
+        tol: Relative and absolute tolerance between two floating-point numbers.
+
+    Returns:
+        Whether the values match.
+    """
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_json_equal(a[k], b[k], tol=tol) for k in a)
+        return list(a) == list(b) and all(_json_equal(a[k], b[k], tol=tol) for k in a)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_json_equal(x, y, tol=tol) for x, y in zip(a, b))
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+    if isinstance(a, int) or isinstance(b, int):
+        return type(a) is type(b) and a == b
+    if isinstance(a, float) and isinstance(b, float):
         return _close_scalar(a, b, rel_tol=tol, abs_tol=tol)
     return a == b
 
@@ -413,15 +425,31 @@ def _try_parse_json(v: Any) -> tuple[bool, Any]:
     return False, v
 
 
-def _attr_equal(a: Any, b: Any, *, tol: float = 1e-9, null_empty_str_equal: bool = False) -> bool:
+def _attr_equal(
+    a: Any, b: Any, *, tol: float = 1e-9, null_empty_str_equal: bool = False, json_text: bool = False
+) -> bool:
+    """Compare two attribute values.
+
+    Args:
+        a: Expected value.
+        b: Actual value.
+        tol: Relative and absolute tolerance between floating-point numbers.
+        null_empty_str_equal: Treat None and the empty string as equal.
+        json_text: Compare two strings as JSON (see :func:`_json_equal`), for fields of the JSON
+            subtype. Other strings are compared as they are.
+
+    Returns:
+        Whether the values match.
+    """
     if null_empty_str_equal and a in (None, "") and b in (None, ""):
         return True
     if a is None or b is None:
         return a is b
-    ja_ok, ja = _try_parse_json(a)
-    jb_ok, jb = _try_parse_json(b)
-    if ja_ok and jb_ok:
-        return _json_equal(ja, jb, tol=tol)
+    if json_text or isinstance(a, (list, dict)) or isinstance(b, (list, dict)):
+        ja_ok, ja = _try_parse_json(a)
+        jb_ok, jb = _try_parse_json(b)
+        if ja_ok and jb_ok:
+            return _json_equal(ja, jb, tol=tol)
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     if isinstance(a, int) and isinstance(b, int):
@@ -464,6 +492,31 @@ def _sort_key_coords(coords: Any) -> Any:
     if isinstance(coords, tuple):
         return tuple(round(float(x), 6) if isinstance(x, (int, float)) else x for x in coords)
     return coords
+
+
+def _unmatched_pair(expected: list, actual: list, equal: Any) -> tuple[int, int] | None:
+    """Match sorted rows one to one, and find the first expected row without a match.
+
+    Sort keys are rounded, so rows that share one may come in either order on each side: a row
+    that differs from the one at its place is looked for among the others left over.
+
+    Args:
+        expected: Reference rows, sorted.
+        actual: Rows under test, sorted.
+        equal: Predicate of an expected and an actual row.
+
+    Returns:
+        The indices of an unmatched expected row and of an unmatched actual row, or None when
+        every pair matches.
+    """
+    left = [i for i, (e, a) in enumerate(zip(expected, actual)) if not equal(e, a)]
+    free = list(left)
+    for i in left:
+        found = next((j for j in free if equal(expected[i], actual[j])), None)
+        if found is None:
+            return i, i if i in free else free[0]
+        free.remove(found)
+    return None
 
 
 def compare_vector_layers(
@@ -545,6 +598,10 @@ def compare_vector_layers(
         if (name.lower() if case_insensitive_fields else name) in a_lookup
     ]
 
+    json_fields = [
+        ogr.OFSTJSON in (efields[enames.index(e)].GetSubType(), afields[anames.index(a)].GetSubType()) for e, a in common
+    ]
+
     if not ordered:
         exp_rows = []
         act_rows = []
@@ -578,14 +635,25 @@ def compare_vector_layers(
                 _sort_key_coords(r[1]),
             )
         )
-        for idx, ((ea, ec), (aa, ac)) in enumerate(zip(exp_rows, act_rows)):
-            for (ename, _), ev, av in zip(common, ea, aa):
-                if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal):
-                    diffs.append(f"feature {idx} field {ename}={av!r} vs {ev!r}")
-                    return diffs
-            if check_exact_vertices and not _coords_equal(ec, ac, coord_tol):
-                diffs.append(f"feature {idx} geometry/dimensions differ ({ac!r:.120s} vs {ec!r:.120s})")
-                return diffs
+        def field_diff(er: tuple, ar: tuple) -> tuple | None:
+            for (ename, _), is_json, ev, av in zip(common, json_fields, er[0], ar[0]):
+                if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal, json_text=is_json):
+                    return ename, av, ev
+            return None
+
+        def rows_equal(er: tuple, ar: tuple) -> bool:
+            same = not check_exact_vertices or _coords_equal(er[1], ar[1], coord_tol)
+            return same and field_diff(er, ar) is None
+
+        pair = _unmatched_pair(exp_rows, act_rows, rows_equal)
+        if pair is not None:
+            er, ar = exp_rows[pair[0]], act_rows[pair[1]]
+            differs = field_diff(er, ar)
+            if differs is not None:
+                ename, av, ev = differs
+                diffs.append(f"feature {pair[0]} field {ename}={av!r} vs {ev!r}")
+            else:
+                diffs.append(f"feature {pair[0]} geometry/dimensions differ ({ar[1]!r:.120s} vs {er[1]!r:.120s})")
         return diffs
 
     checked = 0
@@ -596,9 +664,9 @@ def compare_vector_layers(
         if check_fids and ef.GetFID() != af.GetFID():
             diffs.append(f"feature {checked - 1} FID {af.GetFID()} vs {ef.GetFID()}")
             break
-        for ename, aname in common:
+        for (ename, aname), is_json in zip(common, json_fields):
             ev, av = ef.GetField(ename), af.GetField(aname)
-            if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal):
+            if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal, json_text=is_json):
                 diffs.append(f"feature {checked - 1} field {ename}={av!r} vs {ev!r}")
                 break
         eg, ag = ef.GetGeometryRef(), af.GetGeometryRef()

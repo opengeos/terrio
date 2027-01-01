@@ -122,10 +122,18 @@ def _same_projjson_srs(
     ref_pj_raw = ref.ExportToPROJJSON()
     if ref_pj_raw:
         ref_pj = json.loads(ref_pj_raw)
-        ref_axes = ref_pj.get("coordinate_system", {}).get("axis", [])
-        if any("meridian" in ax for ax in ref_axes):
+        ref_cs, got_cs = ref_pj.get("coordinate_system", {}), pj_obj.get("coordinate_system", {})
+        ref_axes, got_axes = ref_cs.get("axis", []), got_cs.get("axis", [])
+        # Only the axes' directions and meridians may differ: not their number or units, nor the
+        # kind of coordinate system.
+        same_kind = (
+            ref_cs.get("subtype") == got_cs.get("subtype")
+            and len(ref_axes) == len(got_axes)
+            and all(r.get("unit") == g.get("unit") for r, g in zip(ref_axes, got_axes, strict=True))
+        )
+        if same_kind and any("meridian" in ax for ax in ref_axes):
             patched = dict(pj_obj)
-            patched["coordinate_system"] = ref_pj["coordinate_system"]
+            patched["coordinate_system"] = ref_cs
             patched_srs = osr.SpatialReference()
             try:
                 patched_srs.SetFromUserInput(json.dumps(patched))
@@ -188,7 +196,12 @@ def test_registry_epsg_exhaustive_sweep():
         # 1. WKT1 parity vs GDAL.
         ref_wkt1 = _safe_wkt(ref, "WKT1_GDAL")
         got_wkt = tcrs.to_wkt()
-        if ref_wkt1 and ref_p4 and "+proj=tmerczoned" not in ref_p4 and code not in KNOWN_WKT1_PROJ4_EXT_CODES:
+        if (
+            ref_wkt1
+            and ref_p4
+            and "+proj=tmerczoned" not in ref_p4
+            and code not in KNOWN_WKT1_PROJ4_EXT_CODES
+        ):
             parsed = osr.SpatialReference()
             try:
                 parsed.ImportFromWkt(got_wkt)
@@ -218,7 +231,10 @@ def test_registry_epsg_exhaustive_sweep():
                     # Allow known EPSG v12 vs v13 datum-name skew on older PROJ.
                     if proj_matches_epsg13:
                         wkt2_roundtrip_failures.append(
-                            (code, f"WKT2 equals(from_epsg) failed: {t_wkt2.to_proj4()} vs {got_p4}")
+                            (
+                                code,
+                                f"WKT2 equals(from_epsg) failed: {t_wkt2.to_proj4()} vs {got_p4}",
+                            )
                         )
 
         # 3. PROJJSON export: whenever terrio writes PROJJSON, it must parse as valid JSON and
@@ -233,9 +249,13 @@ def test_registry_epsg_exhaustive_sweep():
             except ValueError as exc:
                 projjson_mismatches.append((code, f"invalid JSON: {exc}"))
             else:
-                expected_type = "GeographicCRS" if entry["kind"] == "geographic_2d" else "ProjectedCRS"
+                expected_type = (
+                    "GeographicCRS" if entry["kind"] == "geographic_2d" else "ProjectedCRS"
+                )
                 if pj_obj.get("type") != expected_type:
-                    projjson_mismatches.append((code, f"type {pj_obj.get('type')} vs {expected_type}"))
+                    projjson_mismatches.append(
+                        (code, f"type {pj_obj.get('type')} vs {expected_type}")
+                    )
                 # Verify OSR parses PROJJSON as equivalent on a broad deterministic subset
                 # (1 in 5 = ~1,500 CRSs) plus key codes (including polar & WKT2 ensemble CRSs).
                 if idx % 5 == 0 or code in (3031, 3411, 3412, 8857, 8858, 8859, 32600, 32700):
@@ -251,13 +271,15 @@ def test_registry_epsg_exhaustive_sweep():
                         projjson_mismatches.append((code, msg))
 
     assert not empty_proj4_regressions, (
-        f"Empty to_proj4() for {len(empty_proj4_regressions)} EPSG codes: {empty_proj4_regressions[:10]}"
+        f"Empty to_proj4() for {len(empty_proj4_regressions)} EPSG codes: "
+        f"{empty_proj4_regressions[:10]}"
     )
     assert not wkt1_mismatches, (
         f"WKT1 mismatches for {len(wkt1_mismatches)} EPSG codes: {wkt1_mismatches[:10]}"
     )
     assert not wkt2_roundtrip_failures, (
-        f"WKT2 round-trip failures for {len(wkt2_roundtrip_failures)} EPSG codes: {wkt2_roundtrip_failures[:10]}"
+        f"WKT2 round-trip failures for {len(wkt2_roundtrip_failures)} EPSG codes: "
+        f"{wkt2_roundtrip_failures[:10]}"
     )
     assert not projjson_mismatches, (
         f"PROJJSON mismatches for {len(projjson_mismatches)} EPSG codes: {projjson_mismatches[:10]}"
@@ -304,21 +326,30 @@ def test_registry_esri_exhaustive_sweep():
                 if _proj_family(got_p4) != _proj_family(ref_p4):
                     family_mismatches.append((code, got_p4, ref_p4))
             if code in must_set:
-                assert _same_srs(ref, parsed), f"ESRI:{code} IsSame failed: {_safe_proj4(parsed)} vs {ref_p4}"
+                assert _same_srs(ref, parsed), (
+                    f"ESRI:{code} IsSame failed: {_safe_proj4(parsed)} vs {ref_p4}"
+                )
         ref_wkt2 = _safe_wkt(ref, "WKT2_2019")
         if ref_wkt2:
             try:
                 t_wkt2 = TerrioCRS.from_wkt(ref_wkt2)
                 if code in must_set:
-                    assert t_wkt2.equals(tcrs, ignore_axis_order=True), f"ESRI:{code} WKT2 equals failed"
+                    assert t_wkt2.equals(tcrs, ignore_axis_order=True), (
+                        f"ESRI:{code} WKT2 equals failed"
+                    )
             except Exception as exc:  # noqa: BLE001
                 wkt2_failures.append((code, str(exc)))
 
-    assert not empty_proj4, f"Empty to_proj4() for {len(empty_proj4)} ESRI codes: {empty_proj4[:10]}"
-    assert not family_mismatches, (
-        f"Projection family mismatches for {len(family_mismatches)} ESRI codes: {family_mismatches[:10]}"
+    assert not empty_proj4, (
+        f"Empty to_proj4() for {len(empty_proj4)} ESRI codes: {empty_proj4[:10]}"
     )
-    assert not wkt2_failures, f"WKT2 parse failures for {len(wkt2_failures)} ESRI codes: {wkt2_failures[:10]}"
+    assert not family_mismatches, (
+        f"Projection family mismatches for {len(family_mismatches)} ESRI codes: "
+        f"{family_mismatches[:10]}"
+    )
+    assert not wkt2_failures, (
+        f"WKT2 parse failures for {len(wkt2_failures)} ESRI codes: {wkt2_failures[:10]}"
+    )
 
 
 def test_registry_iau_exhaustive_sweep():
@@ -360,13 +391,18 @@ def test_registry_iau_exhaustive_sweep():
                 if _proj_family(got_p4) != _proj_family(ref_p4):
                     family_mismatches.append((code, got_p4, ref_p4))
             if code in must_set:
-                assert _same_srs(ref, parsed), f"IAU_2015:{code} IsSame failed: {_safe_proj4(parsed)} vs {ref_p4}"
+                assert _same_srs(ref, parsed), (
+                    f"IAU_2015:{code} IsSame failed: {_safe_proj4(parsed)} vs {ref_p4}"
+                )
                 pj = json.loads(tcrs.to_projjson())
                 assert pj.get("id", {}).get("authority") == "IAU"
 
-    assert not empty_proj4, f"Empty to_proj4() for {len(empty_proj4)} IAU_2015 codes: {empty_proj4[:10]}"
+    assert not empty_proj4, (
+        f"Empty to_proj4() for {len(empty_proj4)} IAU_2015 codes: {empty_proj4[:10]}"
+    )
     assert not family_mismatches, (
-        f"Projection family mismatches for {len(family_mismatches)} IAU_2015 codes: {family_mismatches[:10]}"
+        f"Projection family mismatches for {len(family_mismatches)} IAU_2015 codes: "
+        f"{family_mismatches[:10]}"
     )
 
 
@@ -404,7 +440,8 @@ def test_crs_equals_semantic_and_axis_order_matrix():
 @pytest.mark.parametrize(
     "definition",
     [
-        # Registry EPSG/ESRI CRSs covering geographic, UTM, polar, US survey feet, Swiss, Lambert, Albers, Equal Area, ESRI.
+        # Registry EPSG/ESRI CRSs covering geographic, UTM, polar, US survey feet, Swiss, Lambert,
+        # Albers, Equal Area, ESRI.
         "EPSG:4326",
         "EPSG:4269",
         "EPSG:3857",
@@ -446,7 +483,9 @@ def test_geokeys_and_wkt2_proj4_roundtrip(definition: str):
     t_wkt2 = TerrioCRS.from_wkt(wkt2)
     t_wkt1 = TerrioCRS.from_wkt(wkt1)
     assert t_wkt2.to_proj4().strip(), f"empty to_proj4() for WKT2 of {definition}"
-    assert t_wkt2.equals(t_wkt1, ignore_axis_order=True), f"expected terrio WKT2 == WKT1 for {definition}"
+    assert t_wkt2.equals(t_wkt1, ignore_axis_order=True), (
+        f"expected terrio WKT2 == WKT1 for {definition}"
+    )
 
     if definition.startswith("+"):
         t_proj = TerrioCRS.from_proj4(definition)
@@ -476,7 +515,9 @@ def test_geokeys_and_wkt2_proj4_roundtrip(definition: str):
         gd = gdal.Open(str(out))
         got_srs = gd.GetSpatialRef()
         assert got_srs is not None
-        assert _same_srs(ref, got_srs), f"GeoTIFF GeoKeys roundtrip mismatch for {definition}: {got_srs.ExportToWkt()}"
+        assert _same_srs(ref, got_srs), (
+            f"GeoTIFF GeoKeys roundtrip mismatch for {definition}: {got_srs.ExportToWkt()}"
+        )
 
 
 @pytest.mark.parametrize(

@@ -860,28 +860,19 @@ pub fn can_read_stream(driver: VectorDriver) -> bool {
 pub fn open_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let (readers, lists) = geojson::with_list_types(|| open_untyped_layers(path, options, batch));
     let mut readers = readers?;
-    // Emit driver-scoped open-option warnings for direct streaming paths (open_vector already warns
-    // when streaming falls back to whole-dataset reads).
-    if let Some(driver) = VectorDriver::for_extension(path)
-        && matches!(
-            driver,
-            VectorDriver::FlatGeobuf
-                | VectorDriver::Parquet
-                | VectorDriver::CSV
-                | VectorDriver::GeoJSON
-                | VectorDriver::GeoJSONSeq
-                | VectorDriver::GPKG
-                | VectorDriver::Shapefile
-        )
-    {
-        options.warn_unsupported_for_driver(driver);
-    }
     let layers: Vec<Layer> = readers.iter().map(|r| r.layer.clone()).collect();
     let typed = crate::VectorDataset::new(layers, VectorDriver::GeoJSON).with_list_types(lists);
     for r in &mut readers {
         r.list_types = typed.list_types.get(&r.layer.name).cloned().unwrap_or_default();
     }
     Ok(readers)
+}
+
+/// Warns of the open options `driver` does not read, once it opened a stream itself: a dataset read
+/// whole instead is warned of by `open_vector`, for the driver it finds.
+fn streamed_by<T>(driver: VectorDriver, options: &VectorOpenOptions, opened: T) -> T {
+    options.warn_unsupported_for_driver(driver);
+    opened
 }
 
 /// [`open_layers`] without the types of the list fields.
@@ -892,7 +883,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // sequence or CSV file at a URL is read as a stream from a local copy.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(path, options) {
-        return Ok(vec![open_remote_flatgeobuf(path, options, batch)?]);
+        return Ok(streamed_by(VectorDriver::FlatGeobuf, options, vec![open_remote_flatgeobuf(path, options, batch)?]));
     }
     let copy = remote_text_copy(path)?;
     if let Some(copy) = copy {
@@ -917,7 +908,8 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
             geoparquet::open_remote(&path_owned, bbox, batch)?
                 .ok_or_else(|| Error::InvalidData("remote GeoParquet source is no longer available".into()))
         });
-        return Ok(vec![FeatureReader::new(layer, Box::new(ParquetSource::new(s, reopen))).with_range(options)]);
+        let reader = FeatureReader::new(layer, Box::new(ParquetSource::new(s, reopen))).with_range(options);
+        return Ok(streamed_by(VectorDriver::Parquet, options, vec![reader]));
     }
     // A remote GeoPackage (named so by its URL's file name, a query string aside) is read in
     // place, its pages by range requests.
@@ -942,7 +934,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         let _scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
         match open_remote_shapefile(path, options, batch) {
-            Ok(Some(reader)) => return Ok(vec![reader]),
+            Ok(Some(reader)) => return Ok(streamed_by(VectorDriver::Shapefile, options, vec![reader])),
             Ok(None) => {}
             // A shapefile the native reader refuses is read by `open_vector`, which may hand it to
             // GDAL, as before.
@@ -954,7 +946,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     }
     #[cfg(all(feature = "osm", not(target_family = "wasm")))]
     if local && let Some(reader) = open_osm_relations(path, options, batch)? {
-        return Ok(vec![reader]);
+        return Ok(streamed_by(VectorDriver::OSM, options, vec![reader]));
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
         return open_layers_whole(path, options, batch);
@@ -985,7 +977,8 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         };
         crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
         let layer = crate::dataset::fix_layer(layer, path, driver);
-        return Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)]);
+        let reader = FeatureReader::new(layer, source).with_range(options).with_driver(driver);
+        return Ok(streamed_by(driver, options, vec![reader]));
     }
     let mut has_geometry_field = true;
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
@@ -1021,7 +1014,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // `open_vector` selects it (the stem selects a single layer either way).
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
     let layer = crate::dataset::fix_layer(layer, path, driver);
-    Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)])
+    Ok(streamed_by(driver, options, vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)]))
 }
 
 // OpenStreetMap
@@ -1213,6 +1206,7 @@ impl FeatureSource for GmlSource {
 /// [`gml::open_stream`]).
 fn open_gml(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let Some(streams) = crate::dataset::gml_streams(path, options)? else { return open_layers_whole(path, options, batch) };
+    options.warn_unsupported_for_driver(VectorDriver::GML);
     Ok(streams
         .into_iter()
         .map(|stream| {
@@ -1272,6 +1266,7 @@ fn open_interlis(path: &str, options: &VectorOpenOptions, batch: usize) -> Resul
     let result = interlis::open_stream(path).and_then(|streams| {
         let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
         let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), false)?;
+        options.warn_unsupported_for_driver(VectorDriver::Interlis);
         Ok(streams
             .into_iter()
             .zip(selected)
@@ -2725,7 +2720,8 @@ pub(crate) fn open_remote_gpkg(remote: &crate::http::Remote) -> Result<(crate::h
 #[cfg(feature = "sqlite")]
 fn open_gpkg(path: &str, options: &VectorOpenOptions, batch: usize, open: OpenGpkgDb) -> Result<Vec<FeatureReader>> {
     // Without `max_rows`, every layer is opened.
-    Ok(open_gpkg_within(path, options, batch, open, None)?.unwrap_or_default())
+    let readers = open_gpkg_within(path, options, batch, open, None)?.unwrap_or_default();
+    Ok(streamed_by(VectorDriver::GPKG, options, readers))
 }
 
 #[cfg(feature = "sqlite")]

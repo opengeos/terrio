@@ -217,13 +217,10 @@ fn header(src: &RasterDataset, o: &EnhanceOptions) -> Result<RasterDataset> {
     let same = src.raster.data_type == o.output_type;
     let band_nodata: Vec<Option<f64>> = (1..=bands).map(|b| src.band_nodata(b).filter(|_| same)).collect();
     profile.set_band_nodata(band_nodata, out.raster.nodata);
-    if !same {
-        profile.integer_nodata = None;
-        profile.band_integer_nodata.clear();
-    }
+    super::pixel::clear_exact_nodata(&mut profile);
     profile.band_metadata = (0..bands)
         .map(|b| {
-            let m = profile.band_metadata.get(b).cloned().unwrap_or_default();
+            let m = src.band_metadata.get(b).cloned().unwrap_or_default();
             crate::BandMetadata { description: m.description, color_interp: m.color_interp, ..Default::default() }
         })
         .collect();
@@ -407,6 +404,19 @@ mod tests {
         let out = enhance(&ds, &luts, &EnhanceOptions { output_type: DataType::F64, ..Default::default() }).unwrap();
         assert_eq!(out.raster.data.to_f64_vec(), vec![nodata, 42.]);
         assert_eq!(out.band_nodata(1), Some(nodata));
+    }
+
+    #[test]
+    fn a_rounded_integer_nodata_is_declared_as_it_is_written() {
+        let exact = 9_007_199_254_740_993u64;
+        let grid = super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let mut ds =
+            super::super::build_raster_data(grid, RasterData::U64(vec![exact, 5]), 1, Some(exact as f64), &Default::default()).unwrap();
+        ds.integer_nodata = Some(i128::from(exact));
+        let luts = linear_luts(1, 0., 255.).unwrap();
+        let out = enhance(&ds, &luts, &EnhanceOptions { output_type: DataType::U64, ..Default::default() }).unwrap();
+        let RasterData::U64(pixels) = &out.raster.data else { panic!("{:?}", out.raster.data_type) };
+        assert_eq!(out.band_integer_nodata(1).unwrap_or(out.nodata().unwrap() as i128), i128::from(pixels[0]));
     }
 
     #[test]

@@ -324,4 +324,34 @@ mod tests {
             );
         }
     }
+
+    /// Tile archive options are ignored with a warning by the drivers without zoom levels, as GDAL
+    /// reports an unknown creation option, and the file is written.
+    #[test]
+    fn tile_archive_options_warn_on_other_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layer = crate::Layer::new("pts").with_epsg(4326);
+        layer.add_feature(Some(crate::Geometry::point(1.0, 2.0)), &[]).unwrap();
+        let mut options = crate::VectorWriteOptions::default();
+        options.tiles.min_zoom = Some(2);
+        let path = dir.path().join("pts.geojson");
+        let _ = crate::warnings::take();
+        crate::write_vector(std::slice::from_ref(&layer), path.to_str().unwrap(), &options).unwrap();
+        let warned = crate::warnings::take();
+        assert_eq!(warned, ["driver GeoJSON ignores unsupported tile archive creation option"]);
+        assert_eq!(crate::open_vector(path.to_str().unwrap(), &Default::default()).unwrap().layers[0].len(), 1);
+    }
+
+    /// Grouped netCDF is written by the same writer as one raster, which refuses the same options.
+    #[cfg(feature = "netcdf-hdf5")]
+    #[test]
+    fn grouped_netcdf_refuses_the_options_one_netcdf_refuses() {
+        let grid = crate::ops::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let data = crate::raster::RasterData::U8(vec![1]);
+        let ds = crate::ops::build_raster_data(grid, data, 1, None, &Default::default()).unwrap();
+        let options = crate::RasterWriteOptions { metadata: vec![("A".into(), "1".into())], ..Default::default() };
+        let one = options.check_written_by_tiff_writer(crate::formats::RasterDriver::NetCDF).unwrap_err().to_string();
+        let grouped = crate::drivers::netcdf_groups_to_bytes(&[("a", &ds)], &options).unwrap_err().to_string();
+        assert_eq!(grouped, one);
+    }
 }

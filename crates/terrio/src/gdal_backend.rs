@@ -620,10 +620,6 @@ fn write_layer(ds: &mut GdalDataset, layer: &Layer, lco: &[&str]) -> Result<()> 
     let layer_type = layer.geom_type.or_else(|| common_geometry_type(layer));
     for (i, f) in layer.features.iter().enumerate() {
         let mut feature = gdal::vector::Feature::new(defn).map_err(gdal_err)?;
-        if let Some(fid) = f.fid {
-            // SAFETY: `feature` holds a valid OGRFeatureH; `OGR_F_SetFID` records the requested FID.
-            unsafe { gdal_sys::OGR_F_SetFID(feature.c_feature(), fid) };
-        }
         if let Some(g) = &f.geometry {
             let wkb = match promote(g, layer_type) {
                 Some(multi) => crate::vector::to_wkb(&multi),

@@ -1227,7 +1227,8 @@ fn transform_bounds(
 ///     given, as float64.
 ///
 /// Raises:
-///     CRSError: If a CRS cannot be parsed or a point cannot be transformed.
+///     CRSError: If a CRS cannot be parsed or a point cannot be transformed
+///         (:class:`terrio.errors.TransformDomainError` for a point outside the domain).
 #[pyfunction]
 #[pyo3(signature = (xs, ys, src_crs, dst_crs, zs=None, *, s_coord_epoch=None, t_coord_epoch=None, allow_ballpark=None, only_best=false, promote_to_3d=false, errcheck=true))]
 #[allow(clippy::too_many_arguments)]
@@ -1269,12 +1270,10 @@ fn transform_points<'py>(
         only_best,
         promote_to_3d,
     };
-    type Transformed3d = (Vec<f64>, Vec<f64>, Vec<f64>);
-    enum DomainOrError {
-        Domain,
-        Other(terrio::Error),
-    }
-    let batch = crate::with_warnings(py, || -> terrio::Result<std::result::Result<Transformed3d, DomainOrError>> {
+    // A point outside the domain is an ordinary failure of the call, so that `with_warnings` prefers
+    // it to a warning turned into an error, raised as the subclass callers tell it by.
+    let mut outside = None;
+    let transformed = crate::with_warnings(py, || -> terrio::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
         let t = Transformer::with_options(&src, &dst, &opts)?;
         let mut ox = Vec::with_capacity(xs.len());
         let mut oy = Vec::with_capacity(ys.len());
@@ -1286,10 +1285,18 @@ fn transform_points<'py>(
             };
             let (a, b, c) = match result {
                 Ok(Some(point)) => point,
-                Ok(None) if errcheck => return Ok(Err(DomainOrError::Domain)),
-                Ok(None) => (f64::INFINITY, f64::INFINITY, f64::INFINITY),
-                Err(error) if errcheck => return Ok(Err(DomainOrError::Other(error))),
-                Err(_) => (f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Ok(None) if errcheck => {
+                    // The error the checked transform gives for the point.
+                    let error = match &zs {
+                        Some(z) => t.transform_3d(*x, *y, z[i]).err(),
+                        None => t.transform(*x, *y).err(),
+                    }
+                    .unwrap_or_else(|| terrio::Error::Crs(format!("cannot transform ({x}, {y})")));
+                    outside = Some(error.to_string());
+                    return Err(error);
+                }
+                Err(error) if errcheck => return Err(error),
+                Ok(None) | Err(_) => (f64::INFINITY, f64::INFINITY, f64::INFINITY),
             };
             ox.push(a);
             oy.push(b);
@@ -1297,15 +1304,14 @@ fn transform_points<'py>(
                 oz.push(c);
             }
         }
-        Ok(Ok((ox, oy, oz)))
-    })?;
-    let (ox, oy, oz) = match batch {
-        Ok(pts) => pts,
-        Err(DomainOrError::Domain) => {
+        Ok((ox, oy, oz))
+    });
+    let (ox, oy, oz) = match (transformed, outside) {
+        (Err(_), Some(message)) => {
             let cls = py.import("terrio.errors")?.getattr("TransformDomainError")?.cast_into::<pyo3::types::PyType>()?;
-            return Err(PyErr::from_type(cls, "Point outside of projection domain"));
+            return Err(PyErr::from_type(cls, message));
         }
-        Err(DomainOrError::Other(err)) => return Err(crate::to_py(err)),
+        (transformed, _) => transformed?,
     };
     let (ox, oy) = (PyArray1::from_vec(py, ox), PyArray1::from_vec(py, oy));
     if zs.is_some() { PyTuple::new(py, [ox, oy, PyArray1::from_vec(py, oz)]) } else { PyTuple::new(py, [ox, oy]) }

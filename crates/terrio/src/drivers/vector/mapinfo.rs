@@ -646,7 +646,7 @@ fn to_strings(layer: &Layer) -> Result<(String, String)> {
 }
 
 fn write_coords(s: &mut String, cs: &[Coord], close: bool) {
-    let first = cs.first().filter(|_| close && crate::vector::ring_needs_closing(cs));
+    let first = cs.first().filter(|_| close && crate::vector::ring_needs_closing_xy(cs));
     let _ = writeln!(s, "  {}", cs.len() + usize::from(first.is_some()));
     for c in cs.iter().chain(first) {
         let _ = writeln!(s, "{} {}", c.x, c.y);
@@ -791,5 +791,21 @@ mod tests {
             let mif = format!("Version 300\nCharset \"UTF-8\"\nColumns 1\n  N Integer\nData\n\n{statement}\n1\n0 0\n");
             assert!(parse(mif.as_bytes(), None, "t").is_err(), "{statement}");
         }
+    }
+
+    /// MIF stores X and Y only: a ring whose ends differ in Z alone is closed, and is written with
+    /// its own vertices, as ogr2ogr 3.12.1 writes it.
+    #[test]
+    fn a_ring_that_closes_in_z_alone_gets_no_repeated_vertex() {
+        let ring: Vec<Coord> = [(0., 0., 1.), (4., 0., 2.), (4., 4., 3.), (0., 4., 4.), (0., 0., 5.)]
+            .iter()
+            .map(|&(x, y, z)| Coord { x, y, z: Some(z), m: None })
+            .collect();
+        let mut text = String::new();
+        write_coords(&mut text, &ring, true);
+        assert_eq!(text, "  5\n0 0\n4 0\n4 4\n0 4\n0 0\n");
+        text.clear();
+        write_coords(&mut text, &ring[..4], true);
+        assert_eq!(text, "  5\n0 0\n4 0\n4 4\n0 4\n0 0\n");
     }
 }

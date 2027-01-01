@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -342,12 +343,13 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
             problems.append(f"{bad_attr} features with other attributes")
         if bad_geom:
             problems.append(f"{bad_geom} features with other geometries")
-        # Include any strict oracle diffs (CRS, ring closure, exact vertex / Z / M, subtype)
-        # that weren't merely the known mojibake encoding difference.
-        if oracle_diffs and not (encoding and not bad_attr and not bad_geom and all("field " in d for d in oracle_diffs)):
-            for d in oracle_diffs:
-                if d not in problems:
-                    problems.append(f"oracle: {d}")
+        # Include any strict oracle diffs (CRS, ring closure, exact vertex / Z / M, schema and
+        # subtype). Only a value that differs by the known mojibake is left out, which the
+        # comparison above found to be every attribute difference.
+        only_encoding = encoding and not bad_attr and not bad_geom
+        for d in oracle_diffs:
+            if not (only_encoding and re.match(r"feature \d+ field ", d)):
+                problems.append(f"oracle: {d}")
         status = "OK" if not problems else "DIFF " + "; ".join(problems)
         if encoding:
             status += f" ({encoding} features differ only by the GeoJSON reader's UTF-8 decoding)"
