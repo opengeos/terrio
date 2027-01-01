@@ -327,6 +327,11 @@ pub(crate) struct Route {
     /// Candidate-area constraints for the hub availability query; point execution keeps its
     /// existing per-point operation selection.
     hub_areas: [Option<[f64; 4]>; 3],
+    /// Whether it has nothing but ballparks, in a search without them: no point goes through it.
+    refused: bool,
+    /// Whether it is a leg of a search without ballparks, whose operations rank a geoid model in
+    /// their areas alone: PROJ checks the areas of whole chains, of which there are others.
+    in_areas: bool,
 }
 
 fn legs(ops: &[Arc<Op>], reverse: bool) -> Vec<Leg> {
@@ -442,6 +447,8 @@ pub(crate) struct SearchedAreas {
     /// The areas the registered transformations are looked up by, which a CRS PROJ gives no
     /// [`extent`] has too.
     lookup: [Option<[f64; 4]>; 2],
+    /// Whether the search has no ballparks (GDAL's `ALLOW_BALLPARK=NO`).
+    no_ballpark: bool,
 }
 
 impl SearchedAreas {
@@ -454,7 +461,20 @@ impl SearchedAreas {
                 (a, _) => a,
             }
         };
-        Self { areas: [src, dst].map(|d| with_heights(d, extent(d))), lookup: [src, dst].map(|d| with_heights(d, d.area())) }
+        Self {
+            areas: [src, dst].map(|d| with_heights(d, extent(d))),
+            lookup: [src, dst].map(|d| with_heights(d, d.area())),
+            no_ballpark: false,
+        }
+    }
+
+    /// The same search, without ballparks when `no_ballpark`.
+    pub fn without_ballparks(self, no_ballpark: bool) -> Self {
+        Self { no_ballpark, ..self }
+    }
+
+    pub fn no_ballpark(&self) -> bool {
+        self.no_ballpark
     }
 
     /// The area the transformations must intersect: the smaller of the two, as PROJ's
@@ -615,19 +635,27 @@ impl Route {
     /// from ED50 + Ibiza height, the one of Catalonia to ETRS89-ESP [REGENTE], the CRS of Ibiza's
     /// geoid model.
     pub fn leg(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
-        Self::build(&OperationContext { leg: true, ..OperationContext::within(src, dst, all, searched) })
+        Self::searched(&OperationContext { leg: true, ..OperationContext::within(src, dst, all, searched) })
     }
 
     /// [`Route::leg`] to or from the CRS of a geoid model of the target, when the source has no
     /// heights of its own: PROJ searches from the target, and runs what it finds in reverse.
     pub fn leg_backwards(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
-        Self::build(&OperationContext { leg: true, backwards: true, ..OperationContext::within(src, dst, all, searched) })
+        Self::searched(&OperationContext { leg: true, backwards: true, ..OperationContext::within(src, dst, all, searched) })
     }
 
     /// The route from `src` to `dst`, of a search between CRSs of the areas `searched`, or with `all`
     /// as if every grid were available.
     pub fn whole(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
-        Self::build(&OperationContext::within(src, dst, all, searched))
+        Self::searched(&OperationContext::within(src, dst, all, searched))
+    }
+
+    /// The route of a search that may leave out ballparks.
+    fn searched(ctx: &OperationContext) -> Self {
+        let mut route = Self::build(ctx);
+        route.refused = ctx.searched.no_ballpark && !route.disallow_ballpark();
+        route.in_areas = ctx.searched.no_ballpark && ctx.leg;
+        route
     }
 
     /// Leaves out the chains through ETRS89, unless there is no other, to or from a national
@@ -781,7 +809,14 @@ impl Route {
             dst_ops: dst_ops.into_owned(),
             src_ops: src_ops.into_owned(),
             hub_areas: [ctx.searched.areas[0], ctx.searched.areas[1], ctx.aoi],
+            refused: false,
+            in_areas: false,
         }
+    }
+
+    /// Whether no point goes through it, in a search without ballparks.
+    pub fn is_refused(&self) -> bool {
+        self.refused
     }
 
     /// Refuse ballpark alternatives while retaining usable accurate operations.
@@ -915,6 +950,12 @@ impl Route {
         (pick(&self.src_ops, sb), pick(&self.dst_ops, db))
     }
 
+    /// The candidate that ranks the route for a point none holds: the first that needs no grid,
+    /// but for a leg ranked in the areas of its operations alone.
+    fn outside(&self, c: &Candidates) -> Option<usize> {
+        c.first_without_grids().filter(|_| !self.in_areas)
+    }
+
     /// The accuracy (metres) of the transformation [`Route::apply`] picks for a point, as PROJ
     /// adds it to the accuracy of a vertical transformation it chains with: 0 between CRSs of one
     /// datum, negative when unknown (a ballpark, or no transformation for the point).
@@ -925,11 +966,11 @@ impl Route {
             Kind::List(list) if list.is_empty() => -1.0,
             // PROJ's ballpark alone, which is exact when it is a longitude rotation.
             Kind::Chains { chains, ballpark } if chains.is_empty() => ballpark.as_ref().map_or(-1.0, |b| b.accuracy),
-            Kind::Chains { chains, ballpark: None } if chains.len() == 1 => chains[0].rank.accuracy,
+            Kind::Chains { chains, ballpark: None } if chains.len() == 1 && !self.in_areas => chains[0].rank.accuracy,
             Kind::Hub => -1.0,
             _ => {
                 let c = self.candidates(src, matches!(self.kind, Kind::Chains { .. })).expect("a list or chains");
-                c.best(&at, &[]).or_else(|| c.first_without_grids()).map_or(-1.0, |i| c.ops[i].accuracy)
+                c.best(&at, &[]).or_else(|| self.outside(&c)).map_or(-1.0, |i| c.ops[i].accuracy)
             }
         }
     }
@@ -962,7 +1003,7 @@ impl Route {
     /// `within`.
     pub fn named_at(&self, src: &Def, x: f64, y: f64, p: Point, within: Option<[f64; 4]>) -> Option<PickedOp> {
         let c = Candidates { within, ..self.candidates(src, matches!(self.kind, Kind::Chains { .. }))? };
-        let i = c.best(&At::new(src, x, y, p, false), &[]).or_else(|| c.first_without_grids())?;
+        let i = c.best(&At::new(src, x, y, p, false), &[]).or_else(|| self.outside(&c))?;
         let op = c.ops.get(i)?;
         let name = match &self.kind {
             Kind::List(list) => step_names(op, list.get(i)?.reverse).join(" + "),
@@ -993,6 +1034,9 @@ impl Route {
         record: &impl Fn(Option<&Op>, bool),
         ran: &mut impl FnMut(&Leg),
     ) -> Option<Point> {
+        if self.refused {
+            return None;
+        }
         let three_d = beside.three_d;
         let report = |result: Option<Point>, op: Option<&Op>, reverse: bool, outside: bool| {
             result.inspect(|_| {
@@ -2379,6 +2423,8 @@ mod tests {
             src_ops: Vec::new(),
             dst_ops: Vec::new(),
             hub_areas: [None; 3],
+            refused: false,
+            in_areas: false,
         };
         let p = Point { lon: 110_f64.to_radians(), lat: 35_f64.to_radians(), h: 0.0, t: None };
         let used_ballpark = std::cell::Cell::new(false);
@@ -2388,7 +2434,16 @@ mod tests {
 
     /// A route of one kind, for tests.
     fn route_of(kind: Kind) -> Route {
-        Route { kind, boxes: OnceLock::new(), hub_boxes: OnceLock::new(), src_ops: Vec::new(), dst_ops: Vec::new(), hub_areas: [None; 3] }
+        Route {
+            kind,
+            boxes: OnceLock::new(),
+            hub_boxes: OnceLock::new(),
+            src_ops: Vec::new(),
+            dst_ops: Vec::new(),
+            hub_areas: [None; 3],
+            refused: false,
+            in_areas: false,
+        }
     }
 
     #[test]
