@@ -91,7 +91,7 @@ def read(path):
     return {"data": data, "gt": ds.GetGeoTransform(), "srs": srs, "nodata": nodata, "type": ",".join(sorted(types)), "metadata": md}
 
 
-def compare(gdal_path, terrio_path, tol):
+def compare(gdal_path, terrio_path, tol, *, check_metadata=True):
     """Compares two rasters.
 
     Pixels are compared where GDAL's output is valid (not nodata). A pixel agrees exactly when
@@ -101,6 +101,7 @@ def compare(gdal_path, terrio_path, tol):
         gdal_path: GDAL's output.
         terrio_path: terrio's output.
         tol: The tolerance for the "within tolerance" count.
+        check_metadata: Compare default-domain dataset/band metadata via :mod:`gdal_oracle`.
 
     Returns:
         A dict of comparison results.
@@ -114,17 +115,25 @@ def compare(gdal_path, terrio_path, tol):
     }
     px = abs(g["gt"][1]) or 1.0
     res["gt_diff_px"] = max(abs(a - b) for a, b in zip(g["gt"], t["gt"])) / px
-    crs_diffs = gdal_oracle.compare_srs(g["srs"], t["srs"])
+    lower_path = gdal_path.lower()
+    is_tif = lower_path.endswith((".tif", ".tiff"))
+    is_vrt = lower_path.endswith(".vrt")
+    crs_diffs = gdal_oracle.compare_srs(
+        g["srs"],
+        t["srs"],
+        check_datum_ellipsoid_names=is_tif or is_vrt,
+        check_proj4_present=is_tif or is_vrt,
+    )
     res["same_crs"] = not crs_diffs
     if gdal_path.endswith(".nc"):
         # netCDF attributes, as GDAL reads them from both files.
         res["same_metadata"] = g["metadata"] == t["metadata"]
     if not res["same_size"]:
         return res
-    # Check band color tables and color interpretation on formats that preserve them.
-    lower_path = gdal_path.lower()
-    check_ct = lower_path.endswith((".tif", ".tiff", ".vrt", ".png"))
-    check_ci = lower_path.endswith((".tif", ".tiff", ".vrt"))
+    # Check full raster properties (nodata, masks, color tables/interp, metadata,
+    # IMAGE_STRUCTURE, statistics, and overviews) via the shared GDAL oracle.
+    check_ct = is_tif or is_vrt or lower_path.endswith(".png")
+    check_ci = is_tif or is_vrt
     if check_ct or check_ci:
         g_ds, t_ds = gdal.Open(gdal_path), gdal.Open(terrio_path)
         extra_diffs = gdal_oracle.compare_raster_datasets(
@@ -133,11 +142,15 @@ def compare(gdal_path, terrio_path, tol):
             check_geotransform=False,
             check_pixels=False,
             check_crs=False,
-            check_nodata=False,
+            check_nodata=is_tif or is_vrt,
             check_type=False,
-            check_masks=False,
+            check_masks=is_tif or is_vrt,
             check_color_table=check_ct,
             check_color_interp=check_ci,
+            check_metadata=is_tif and check_metadata,
+            check_image_structure=is_tif,
+            check_statistics=is_tif,
+            check_overviews=is_tif,
         )
         if extra_diffs:
             res["extra_diffs"] = extra_diffs
@@ -476,7 +489,7 @@ def main():
         try:
             run(gdal_command(c["gdal"], gout))
             run(terrio_command(a.terrio, c["terrio"], tout))
-            r = compare(gout, tout, c["tol"])
+            r = compare(gout, tout, c["tol"], check_metadata=not c["name"].startswith("mosaic"))
         except Exception as e:  # noqa: BLE001 - report and continue
             r = {"error": str(e).strip().splitlines()[-1][:200]}
         r["name"] = c["name"]

@@ -254,6 +254,17 @@ class VectorOracleTests(unittest.TestCase):
         self.assertTrue(gdal_oracle._attr_equal(1_000_000_000, 1_000_000_000))
         self.assertFalse(gdal_oracle._attr_equal(True, 1))
 
+    def test_unordered_comparison_handles_reordered_features_and_catches_zm_diffs(self):
+        import gdal_oracle
+
+        _ds1, l1 = self._make_layer(["POINT ZM (1 2 3 4)", "POINT ZM (5 6 7 8)"])
+        _ds2, l2 = self._make_layer(["POINT ZM (5 6 7 8)", "POINT ZM (1 2 3 4)"])
+        self.assertEqual(gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False), [])
+
+        _ds3, l3 = self._make_layer(["POINT ZM (5 6 7 9)", "POINT ZM (1 2 3 4)"])
+        diffs = gdal_oracle.compare_vector_layers(l1, l3, ordered=False, check_fids=False)
+        self.assertTrue(any("geometry/dimensions differ" in d for d in diffs), diffs)
+
 
 if __name__ == "__main__":
     unittest.main()

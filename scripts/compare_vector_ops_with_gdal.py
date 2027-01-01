@@ -32,6 +32,9 @@ from pathlib import Path
 import numpy as np
 from osgeo import gdal, ogr, osr
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gdal_oracle  # noqa: E402
+
 gdal.UseExceptions()
 ogr.UseExceptions()
 
@@ -303,10 +306,21 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
         g_fields = [f.lower() for f in g["fields"]]
         t_fields = [f.lower() for f in t["fields"]]
         problems = []
-        if len(g["rows"]) != len(t["rows"]):
-            problems.append(f"count {len(t['rows'])} != {len(g['rows'])}")
-        if g_fields != t_fields:
-            problems.append(f"fields {t['fields']} != {g['fields']}")
+        g_ds, t_ds = ogr.Open(str(g_out)), ogr.Open(str(t_out))
+        oracle_diffs = gdal_oracle.compare_vector_layers(
+            g_ds.GetLayer(0),
+            t_ds.GetLayer(0),
+            check_fids=False,
+            check_field_types=False,
+            check_field_subtypes=True,
+            check_crs=True,
+            check_ring_closure=True,
+            check_exact_vertices=True,
+            ordered=False,
+            case_insensitive_fields=True,
+            null_empty_str_equal=True,
+            coord_tol=1e-6,
+        )
         g_rows, t_rows = g["rows"], t["rows"]
         if not all(rows_match(a, b) for a, b in zip(g_rows, t_rows)):
             # GDAL reads GeoPackages through their spatial index when filtering: compare unordered.
@@ -320,10 +334,20 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
                     bad_attr += 1
             if (gg is None) != (tg is None) or (gg and not (gg[0] == tg[0] and close(gg[1:], tg[1:], 1e-6))):
                 bad_geom += 1
+        if len(g["rows"]) != len(t["rows"]):
+            problems.append(f"count {len(t['rows'])} != {len(g['rows'])}")
+        if g_fields != t_fields:
+            problems.append(f"fields {t['fields']} != {g['fields']}")
         if bad_attr:
             problems.append(f"{bad_attr} features with other attributes")
         if bad_geom:
             problems.append(f"{bad_geom} features with other geometries")
+        # Include any strict oracle diffs (CRS, ring closure, exact vertex / Z / M, subtype)
+        # that weren't merely the known mojibake encoding difference.
+        if oracle_diffs and not (encoding and not bad_attr and not bad_geom and all("field " in d for d in oracle_diffs)):
+            for d in oracle_diffs:
+                if d not in problems:
+                    problems.append(f"oracle: {d}")
         status = "OK" if not problems else "DIFF " + "; ".join(problems)
         if encoding:
             status += f" ({encoding} features differ only by the GeoJSON reader's UTF-8 decoding)"
@@ -359,12 +383,32 @@ def compare_append(data: Path, work: Path, terrio: Path) -> list[str]:
             run([terrio, "convert", src, t_out, *[o.replace("-", "--", 1).replace("_", "-") for o in mode + opts]])
     except RuntimeError as e:
         return [f"{'append/overwrite':<26} ERROR {e}"]
-    summary = []
-    for path in (g_out, t_out):
-        ds = ogr.Open(str(path))
-        summary.append(sorted((ds.GetLayer(i).GetName(), ds.GetLayer(i).GetFeatureCount()) for i in range(ds.GetLayerCount())))
-    status = "OK" if summary[0] == summary[1] else f"DIFF {summary[1]} != {summary[0]}"
-    return [f"{'append/overwrite':<26} layers {summary[0]}  {status}"]
+    g_ds, t_ds = ogr.Open(str(g_out)), ogr.Open(str(t_out))
+    g_summary = sorted((g_ds.GetLayer(i).GetName(), g_ds.GetLayer(i).GetFeatureCount()) for i in range(g_ds.GetLayerCount()))
+    t_summary = sorted((t_ds.GetLayer(i).GetName(), t_ds.GetLayer(i).GetFeatureCount()) for i in range(t_ds.GetLayerCount()))
+    problems = []
+    if g_summary != t_summary:
+        problems.append(f"{t_summary} != {g_summary}")
+    else:
+        for name, _ in g_summary:
+            layer_diffs = gdal_oracle.compare_vector_layers(
+                g_ds.GetLayerByName(name),
+                t_ds.GetLayerByName(name),
+                check_fids=False,
+                check_field_types=True,
+                check_field_subtypes=True,
+                check_crs=True,
+                check_ring_closure=True,
+                check_exact_vertices=True,
+                ordered=False,
+                case_insensitive_fields=True,
+                null_empty_str_equal=True,
+                coord_tol=1e-6,
+            )
+            if layer_diffs:
+                problems.append(f"{name}: {layer_diffs[0]}")
+    status = "OK" if not problems else "DIFF " + "; ".join(problems)
+    return [f"{'append/overwrite':<26} layers {g_summary}  {status}"]
 
 
 def value_match(a, b) -> bool:

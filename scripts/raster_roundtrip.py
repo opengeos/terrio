@@ -311,10 +311,13 @@ def compare(
     check_nodata=True,
     check_type=True,
     check_masks=False,
+    check_mask_flags=False,
     check_color_table=False,
     check_color_interp=False,
     check_metadata=False,
+    check_image_structure=False,
     check_statistics=False,
+    check_overviews=False,
     type_changes=None,
     default_fill=None,
 ):
@@ -328,10 +331,13 @@ def compare(
         check_nodata=check_nodata,
         check_type=check_type,
         check_masks=check_masks,
+        check_mask_flags=check_mask_flags,
         check_color_table=check_color_table,
         check_color_interp=check_color_interp,
         check_metadata=check_metadata,
+        check_image_structure=check_image_structure,
         check_statistics=check_statistics,
+        check_overviews=check_overviews,
         type_changes=type_changes,
         default_fill=default_fill,
     )
@@ -459,10 +465,12 @@ def check_format(fmt, sources, tmp):
                         lossy=3 if lossy else 0,
                         check_crs=check_crs,
                         check_crs_details=rich_tiff,
-                        check_masks=fmt in MASK_FORMATS and not lossy,
+                        check_masks=(fmt in MASK_FORMATS or (fmt in ("PNG", "JP2OpenJPEG") and name == "byte_rgba"))
+                        and not lossy,
                         check_color_table=fmt in PALETTE_FORMATS,
-                        check_color_interp=rich_tiff and not lossy,
+                        check_color_interp=(rich_tiff or (fmt == "PNG" and name in ("byte_rgba", "byte_palette"))) and not lossy,
                         check_metadata=rich_tiff,
+                        check_image_structure=rich_tiff and not lossy,
                         check_statistics=rich_tiff,
                     )
                     exported = exported_crs_differs(g_path, check_identifiers=rich_tiff) if check_crs else None
@@ -500,10 +508,12 @@ def check_format(fmt, sources, tmp):
                     check_nodata=fmt not in NO_NODATA,
                     check_type=fmt not in NO_TYPE,
                     check_crs_details=rich_tiff,
-                    check_masks=fmt in MASK_FORMATS and not variant_lossy,
+                    check_masks=(fmt in MASK_FORMATS or (fmt in ("PNG", "JP2OpenJPEG") and name == "byte_rgba"))
+                    and not variant_lossy,
                     check_color_table=fmt in PALETTE_FORMATS and not variant_lossy,
-                    check_color_interp=rich_tiff and not variant_lossy,
+                    check_color_interp=(rich_tiff or (fmt == "PNG" and name in ("byte_rgba", "byte_palette"))) and not variant_lossy,
                     check_metadata=rich_tiff,
+                    check_image_structure=rich_tiff and not variant_lossy,
                     check_statistics=rich_tiff,
                     type_changes=None if "FORMAT=NC4" in variant else TYPE_CHANGES.get(fmt),
                     default_fill=(NETCDF4_DEFAULT_FILL if "FORMAT=NC4" in variant else NETCDF_DEFAULT_FILL)

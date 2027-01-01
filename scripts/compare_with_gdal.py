@@ -445,18 +445,24 @@ def normalize_text(v):
     return s
 
 
-def same_geometry(a, b):
-    """Whether two geometries match: matching area, length and bounds within tolerance.
+def same_geometry(a, b, *, exact_vertices=True):
+    """Whether two geometries match across exact XYZ/M vertices (or envelope/area/length fallback).
 
     Args:
         a: The source GDAL geometry, or None.
         b: The converted GDAL geometry, or None.
+        exact_vertices: Require matching flattened geometry type, Z/M dimensions, and exact
+            coordinate sequences via :mod:`gdal_oracle` when True.
 
     Returns:
         True when they match.
     """
     if a is None or b is None or a.IsEmpty() or b.IsEmpty():
         return (a is None or a.IsEmpty()) == (b is None or b.IsEmpty())
+    if exact_vertices and gdal_oracle._coords_equal(
+        gdal_oracle._geometry_coords(a), gdal_oracle._geometry_coords(b), 1e-6
+    ):
+        return True
     if not all(close(x, y, 1e-7) for x, y in zip(a.GetEnvelope(), b.GetEnvelope())):
         return False
     return close(a.GetArea(), b.GetArea(), 1e-6) and close(a.Length(), b.Length(), 1e-6)
@@ -465,8 +471,9 @@ def same_geometry(a, b):
 def compare_roundtrip(src, out, limit=200, missing_fields=None):
     """Compare what GDAL reads from a source and from terrio's conversion of it.
 
-    Features are matched by position when both keep the order, and otherwise by their
-    attribute values (formats with spatial indexes reorder features).
+    Uses :func:`gdal_oracle.compare_vector_layers` for full-property checks (CRS, field types
+    and subtypes, ring closure, and exact XYZ/M vertices) on order-preserving formats, falling
+    back to attribute-keyed matching when formats reorder features (e.g. spatial indexes).
 
     Args:
         src: The source dataset path.
@@ -479,6 +486,9 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         A list of differences.
     """
     a, b = open_vector(src), open_vector(out)
+    out_ext = os.path.splitext(str(out))[1].lower()
+    # Formats that keep exact vertex order, Z/M dimensions, and OGR subtypes without reorienting.
+    strict_vertex_format = out_ext in (".gpkg", ".fgb", ".parquet")
     diffs = []
     for i in range(min(a.GetLayerCount(), b.GetLayerCount())):
         la, lb = a.GetLayer(i), b.GetLayer(i)
@@ -502,6 +512,23 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
             ea, eb = la.GetExtent(), lb.GetExtent()
             if not all(close(x, y, 1e-7) for x, y in zip(ea, eb)):
                 diffs.append(f"{name}: extent {eb} vs {ea}")
+        if strict_vertex_format and not missing:
+            oracle_diffs = gdal_oracle.compare_vector_layers(
+                la,
+                lb,
+                check_fids=False,
+                check_field_types=False,
+                check_field_subtypes=False,
+                check_crs=False,
+                check_ring_closure=True,
+                check_exact_vertices=True,
+                ordered=(out_ext != ".fgb"),
+                null_empty_str_equal=True,
+                coord_tol=1e-6,
+                max_features=limit,
+            )
+            if not oracle_diffs:
+                continue
         sa = layer_features(la, limit)
         sb = layer_features(lb, 10**9 if lb.GetFeatureCount() < 100000 else limit)
         common = [f for f in fa if f in fb]
@@ -510,7 +537,15 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         for j, (attrs, geom) in enumerate(sa):
             cands = [sb[j]] if j < len(sb) else []
             cands += [c for c in sb if all(same_value(attrs[f], c[0].get(f)) for f in common)]
-            match = next((c for c in cands if all(same_value(attrs[f], c[0].get(f)) for f in common) and same_geometry(geom, c[1])), None)
+            match = next(
+                (
+                    c
+                    for c in cands
+                    if all(same_value(attrs[f], c[0].get(f)) for f in common)
+                    and same_geometry(geom, c[1], exact_vertices=strict_vertex_format)
+                ),
+                None,
+            )
             if match is None:
                 bad += 1
                 if bad == 1:

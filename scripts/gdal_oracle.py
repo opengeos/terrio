@@ -37,6 +37,7 @@ IGNORED_IMAGE_STRUCTURE_KEYS = frozenset(
         "COMPRESSION",
         "INTERLEAVE",
         "LAYOUT",
+        "OVERVIEW_RESAMPLING",
         "PREDICTOR",
         "SOURCE_COLOR_SPACE",
         "TILING_SCHEME",
@@ -387,13 +388,40 @@ def rings_closed(geom: ogr.Geometry | None) -> list[str]:
     return issues
 
 
-def _attr_equal(a: Any, b: Any, *, tol: float = 1e-9) -> bool:
+def _json_equal(a: Any, b: Any, *, tol: float = 1e-9) -> bool:
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k], tol=tol) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y, tol=tol) for x, y in zip(a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return _close_scalar(a, b, rel_tol=tol, abs_tol=tol)
+    return a == b
+
+
+def _try_parse_json(v: Any) -> tuple[bool, Any]:
+    if isinstance(v, (list, dict)):
+        return True, v
+    if isinstance(v, str):
+        s = v.strip()
+        if (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+            try:
+                return True, json.loads(s)
+            except ValueError:
+                pass
+    return False, v
+
+
+def _attr_equal(a: Any, b: Any, *, tol: float = 1e-9, null_empty_str_equal: bool = False) -> bool:
+    if null_empty_str_equal and a in (None, "") and b in (None, ""):
+        return True
     if a is None or b is None:
         return a is b
-    if isinstance(a, list) or isinstance(b, list):
-        na = json.dumps(a, separators=(",", ":")) if isinstance(a, list) else str(a).replace(" ", "")
-        nb = json.dumps(b, separators=(",", ":")) if isinstance(b, list) else str(b).replace(" ", "")
-        return na == nb
+    ja_ok, ja = _try_parse_json(a)
+    jb_ok, jb = _try_parse_json(b)
+    if ja_ok and jb_ok:
+        return _json_equal(ja, jb, tol=tol)
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     if isinstance(a, int) and isinstance(b, int):
@@ -401,6 +429,41 @@ def _attr_equal(a: Any, b: Any, *, tol: float = 1e-9) -> bool:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return _close_scalar(a, b, rel_tol=tol, abs_tol=tol)
     return a == b
+
+
+def _canonical_json_key(v: Any) -> Any:
+    if isinstance(v, dict):
+        return ("d", tuple(sorted((k, _canonical_json_key(val)) for k, val in v.items())))
+    if isinstance(v, list):
+        return ("l", tuple(_canonical_json_key(x) for x in v))
+    if isinstance(v, bool):
+        return ("b", int(v))
+    if isinstance(v, (int, float)):
+        return ("n", round(float(v), 6))
+    return ("s", str(v))
+
+
+def _sort_key_value(v: Any, *, null_empty_str_equal: bool = False) -> tuple[int, Any]:
+    if v is None or (null_empty_str_equal and v == ""):
+        return (0, "")
+    if isinstance(v, bool):
+        return (1, int(v))
+    if isinstance(v, (int, float)):
+        return (2, round(float(v), 6))
+    j_ok, jv = _try_parse_json(v)
+    if j_ok:
+        return (3, _canonical_json_key(jv))
+    return (4, str(v))
+
+
+def _sort_key_coords(coords: Any) -> Any:
+    if coords is None:
+        return (0,)
+    if isinstance(coords, tuple) and len(coords) == 4 and isinstance(coords[0], int) and isinstance(coords[3], list):
+        return (1, coords[0], int(coords[1]), int(coords[2]), tuple(_sort_key_coords(c) for c in coords[3]))
+    if isinstance(coords, tuple):
+        return tuple(round(float(x), 6) if isinstance(x, (int, float)) else x for x in coords)
+    return coords
 
 
 def compare_vector_layers(
@@ -414,6 +477,9 @@ def compare_vector_layers(
     check_strict_axis_order: bool = False,
     check_ring_closure: bool = True,
     check_exact_vertices: bool = True,
+    ordered: bool = True,
+    case_insensitive_fields: bool = False,
+    null_empty_str_equal: bool = False,
     coord_tol: float = 1e-9,
     max_features: int | None = None,
 ) -> list[str]:
@@ -422,13 +488,17 @@ def compare_vector_layers(
     Args:
         expected: Reference OGR layer.
         actual: Layer under test.
-        check_fids: Require identical feature ID sequences.
+        check_fids: Require identical feature ID sequences (ignored when ``ordered=False``).
         check_field_types: Require matching OGR field types.
         check_field_subtypes: Require matching OGR field subtypes (such as JSON).
         check_crs: Compare layer spatial references.
         check_strict_axis_order: Require exact axis-order agreement on CRS.
         check_ring_closure: Verify every polygon ring in ``actual`` is closed in XY(Z).
         check_exact_vertices: Compare full vertex coordinate sequences including Z and M.
+        ordered: Compare features in iteration order; when False, sort canonically to tolerate
+            spatial-index reordering while still verifying exact attributes and vertices.
+        case_insensitive_fields: Match field names case-insensitively.
+        null_empty_str_equal: Treat None and empty string attribute values as equal.
         coord_tol: Coordinate tolerance for vertex comparisons.
         max_features: Optional limit on features checked.
 
@@ -455,7 +525,9 @@ def compare_vector_layers(
     afields = [adefn.GetFieldDefn(i) for i in range(adefn.GetFieldCount())]
     enames = [f.GetName() for f in efields]
     anames = [f.GetName() for f in afields]
-    if enames != anames:
+    norm_e = [n.lower() for n in enames] if case_insensitive_fields else enames
+    norm_a = [n.lower() for n in anames] if case_insensitive_fields else anames
+    if norm_e != norm_a:
         diffs.append(f"field names {anames} vs {enames}")
     else:
         for ef, af in zip(efields, afields):
@@ -466,7 +538,56 @@ def compare_vector_layers(
 
     expected.ResetReading()
     actual.ResetReading()
-    common = [name for name in enames if name in set(anames)]
+    a_lookup = {n.lower() if case_insensitive_fields else n: n for n in anames}
+    common = [
+        (name, a_lookup[name.lower() if case_insensitive_fields else name])
+        for name in enames
+        if (name.lower() if case_insensitive_fields else name) in a_lookup
+    ]
+
+    if not ordered:
+        exp_rows = []
+        act_rows = []
+        for idx, ef in enumerate(expected):
+            if max_features is not None and idx >= max_features:
+                break
+            attrs = [ef.GetField(ename) for ename, _ in common]
+            coords = _geometry_coords(ef.GetGeometryRef()) if check_exact_vertices else None
+            exp_rows.append((attrs, coords))
+        for idx, af in enumerate(actual):
+            if max_features is not None and idx >= max_features:
+                break
+            ag = af.GetGeometryRef()
+            if check_ring_closure:
+                ring_issues = rings_closed(ag)
+                if ring_issues:
+                    diffs.append(f"feature {idx} {ring_issues[0]}")
+                    return diffs
+            attrs = [af.GetField(aname) for _, aname in common]
+            coords = _geometry_coords(ag) if check_exact_vertices else None
+            act_rows.append((attrs, coords))
+        exp_rows.sort(
+            key=lambda r: (
+                tuple(_sort_key_value(v, null_empty_str_equal=null_empty_str_equal) for v in r[0]),
+                _sort_key_coords(r[1]),
+            )
+        )
+        act_rows.sort(
+            key=lambda r: (
+                tuple(_sort_key_value(v, null_empty_str_equal=null_empty_str_equal) for v in r[0]),
+                _sort_key_coords(r[1]),
+            )
+        )
+        for idx, ((ea, ec), (aa, ac)) in enumerate(zip(exp_rows, act_rows)):
+            for (ename, _), ev, av in zip(common, ea, aa):
+                if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal):
+                    diffs.append(f"feature {idx} field {ename}={av!r} vs {ev!r}")
+                    return diffs
+            if check_exact_vertices and not _coords_equal(ec, ac, coord_tol):
+                diffs.append(f"feature {idx} geometry/dimensions differ ({ac!r:.120s} vs {ec!r:.120s})")
+                return diffs
+        return diffs
+
     checked = 0
     for ef, af in zip(expected, actual):
         if max_features is not None and checked >= max_features:
@@ -475,10 +596,10 @@ def compare_vector_layers(
         if check_fids and ef.GetFID() != af.GetFID():
             diffs.append(f"feature {checked - 1} FID {af.GetFID()} vs {ef.GetFID()}")
             break
-        for name in common:
-            ev, av = ef.GetField(name), af.GetField(name)
-            if not _attr_equal(ev, av):
-                diffs.append(f"feature {checked - 1} field {name}={av!r} vs {ev!r}")
+        for ename, aname in common:
+            ev, av = ef.GetField(ename), af.GetField(aname)
+            if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal):
+                diffs.append(f"feature {checked - 1} field {ename}={av!r} vs {ev!r}")
                 break
         eg, ag = ef.GetGeometryRef(), af.GetGeometryRef()
         if check_ring_closure:
