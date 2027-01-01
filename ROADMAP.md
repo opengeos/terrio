@@ -820,7 +820,7 @@ WebAssembly (the `terrio-js` npm package):
       and copied by GDAL 3.13.3 on real rasters (the `cog-area-matched` conformance suite) and
       by GDAL 3.12.2 through rasterio (`python/tests/test_cog_area_matched.py`).
 - [ ] Streamed and bounded-memory writing of area-matched overviews.
-- [ ] Dataset metadata items on raster writes in the CLI and MCP, as `gdal_translate -mo` sets
+- [x] Dataset metadata items on raster writes in the CLI and MCP, as `gdal_translate -mo` sets
       them. Rust (`RasterWriteOptions::metadata`), Python (`Raster.write(metadata=)`) and
       JavaScript (`toBytes`'s `metadata`) take them since
       [#1268](https://github.com/opengeos/terrio/pull/1268).

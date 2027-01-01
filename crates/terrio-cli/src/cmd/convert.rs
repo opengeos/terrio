@@ -93,6 +93,10 @@ pub struct Args {
     /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]
     raster_options: Vec<String>,
+    /// A raster dataset metadata item `KEY=VALUE`, set over the output's own (`gdal_translate -mo`;
+    /// repeatable, GeoTIFF and COG).
+    #[arg(long, visible_alias = "mo", value_name = "KEY=VALUE")]
+    metadata: Vec<String>,
     /// Tile archives (PMTiles, MBTiles, MVT): the lowest zoom level written.
     #[arg(long)]
     minzoom: Option<u8>,
@@ -204,6 +208,15 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     // input is read; for other outputs the whole conversion reports them once the input turns
     // out to be vector data.
     let vector_only = VectorDriver::is_vector_only_output(a.format.as_deref(), &a.output);
+    if !a.metadata.is_empty() {
+        return if vector_only {
+            Err(terrio::Error::InvalidArgument(
+                "--metadata (--mo) applies to GeoTIFF and COG raster outputs; use `terrio edit --metadata` for vector datasets".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    }
     match write.set_creation_options(&a.output, key_values(&a.creation_options)?) {
         Err(e) if vector_only => return Err(e),
         Err(_) => return Ok(None),
@@ -251,12 +264,14 @@ fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, Raste
         key_values(&a.raster_options)?.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     creation_options.extend(a.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
     creation_options.extend(a.maxzoom.map(|z| ("MAXZOOM".to_string(), z.to_string())));
+    let metadata = terrio::ops::vector_edit::parse_metadata_items(&a.metadata)?;
     let mut options = RasterWriteOptions {
         driver,
         compression: a.compress.clone(),
         tile_size: a.tile_size,
         bigtiff: a.bigtiff,
         creation_options,
+        metadata,
         ..Default::default()
     };
     r.keep_unreferenced(&mut options, &a.output);
@@ -281,11 +296,17 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
     {
         return Err(terrio::Error::InvalidArgument("--cityjson-version applies to CityJSON output".into()));
     }
+    let raster_metadata = terrio::ops::vector_edit::parse_metadata_items(&a.metadata)?;
     let coordinate_options = a.vector.coordinate_options()?;
     a.input = super::with_driver(&a.input, a.driver.as_deref())?;
     if terrio::pointcloud::is_point_cloud_path(&a.input) {
         if a.preserve_fid {
             return Err(terrio::Error::InvalidArgument("--preserve-fid applies to vector inputs only".into()));
+        }
+        if !raster_metadata.is_empty() {
+            return Err(terrio::Error::InvalidArgument(
+                "--metadata (--mo) applies to GeoTIFF and COG raster outputs, not point clouds".into(),
+            ));
         }
         let t_srs = a.t_srs.as_deref().map(SpatialRef::parse).transpose()?;
         if t_srs.is_some() && a.vector.has_transform_options() {
@@ -383,6 +404,11 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             creation_options.extend(a.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
             creation_options.extend(a.maxzoom.map(|z| ("MAXZOOM".to_string(), z.to_string())));
             if append {
+                if !raster_metadata.is_empty() {
+                    return Err(terrio::Error::Unsupported(
+                        "metadata items are written to GeoTIFF and COG files, not tile archives".into(),
+                    ));
+                }
                 if output_mask.is_some() {
                     return Err(terrio::Error::InvalidArgument(
                         "tile archive writes do not preserve dataset masks; write GeoTIFF or COG".into(),
@@ -415,6 +441,11 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                     _ => None,
                 };
                 if let Some(d) = gdal_driver {
+                    if !raster_metadata.is_empty() {
+                        return Err(terrio::Error::Unsupported(format!(
+                            "supplied overviews and metadata items are not written through GDAL's {d} driver"
+                        )));
+                    }
                     if output_mask.is_some() {
                         return Err(terrio::Error::InvalidArgument(format!(
                             "GDAL's {d} driver does not preserve dataset masks; write GeoTIFF or COG"
@@ -440,6 +471,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 tile_size: a.tile_size,
                 bigtiff: a.bigtiff,
                 creation_options,
+                metadata: raster_metadata,
                 mask: output_mask,
                 ..Default::default()
             };
@@ -455,6 +487,11 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             terrio::write_raster_dataset(&r, &a.output, &opts)
         }
         Dataset::Vector(v) => {
+            if !raster_metadata.is_empty() {
+                return Err(terrio::Error::InvalidArgument(
+                    "--metadata (--mo) applies to GeoTIFF and COG raster outputs; use `terrio edit --metadata` for vector datasets".into(),
+                ));
+            }
             // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
             let kml_output = a.format.as_deref().map_or_else(|| VectorDriver::for_extension(&a.output), VectorDriver::from_name);
             let kml_output = kml_output.is_some_and(|d| d.holds_style_table());

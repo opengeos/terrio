@@ -97,3 +97,126 @@ fn invalid_overview_and_move_options_are_rejected() {
     assert_eq!(run(&["create-raster", "bad.png", "--like", "input.tif", "--copy-overviews"], directory.path()).status.code(), Some(1));
     assert!(!directory.path().join("bad.png").exists());
 }
+
+#[test]
+fn raster_writes_set_and_override_dataset_metadata_items() {
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    ok(
+        &[
+            "create-raster",
+            "source.tif",
+            "--size",
+            "16,16",
+            "--burn",
+            "5",
+            "--crs",
+            "EPSG:3857",
+            "--bbox",
+            "0,0,16,16",
+            "--metadata",
+            "KEEP=orig",
+            "--mo",
+            "REPLACE=old",
+        ],
+        d,
+    );
+
+    let item = |file: &str, key: &str| -> Option<String> {
+        let ds = terrio::open_raster(d.join(file).to_str().unwrap()).unwrap();
+        ds.raster.metadata.into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    };
+
+    ok(
+        &[
+            "convert",
+            "source.tif",
+            "converted_cog.tif",
+            "-f",
+            "COG",
+            "--mo",
+            "REPLACE=first",
+            "--metadata",
+            "REPLACE=second",
+            "--mo",
+            "ADDED=1",
+            "--mo",
+            "AREA_OR_POINT=Point",
+        ],
+        d,
+    );
+    assert_eq!(item("converted_cog.tif", "KEEP").as_deref(), Some("orig"));
+    assert_eq!(item("converted_cog.tif", "REPLACE").as_deref(), Some("second"));
+    assert_eq!(item("converted_cog.tif", "ADDED").as_deref(), Some("1"));
+    assert_eq!(item("converted_cog.tif", "AREA_OR_POINT").as_deref(), Some("Point"));
+
+    ok(&["convert", "source.tif", "windowed.tif", "--srcwin", "0", "0", "8", "8", "--mo", "WINDOW_TAG=sub"], d);
+    assert_eq!(item("windowed.tif", "WINDOW_TAG").as_deref(), Some("sub"));
+
+    ok(&["translate", "source.tif", "translated.tif", "--mo", "REPLACE=translated", "--metadata", "EXTRA=ok"], d);
+    assert_eq!(item("translated.tif", "KEEP").as_deref(), Some("orig"));
+    assert_eq!(item("translated.tif", "REPLACE").as_deref(), Some("translated"));
+    assert_eq!(item("translated.tif", "EXTRA").as_deref(), Some("ok"));
+
+    ok(&["warp", "source.tif", "warped.tif", "--t-srs", "EPSG:4326", "--mo", "WARPED=yes"], d);
+    assert_eq!(item("warped.tif", "KEEP").as_deref(), Some("orig"));
+    assert_eq!(item("warped.tif", "WARPED").as_deref(), Some("yes"));
+
+    // Case-insensitive metadata key matching: `-mo keep=lower` replaces `KEEP=orig` (both key and
+    // value), and `-mo area_or_point=Point` sets `AREA_OR_POINT=Point` with no stray lowercase item.
+    ok(&["translate", "source.tif", "case_insensitive.tif", "--mo", "keep=lower", "--mo", "area_or_point=Point"], d);
+    let ci_meta = terrio::open_raster(d.join("case_insensitive.tif").to_str().unwrap()).unwrap().raster.metadata;
+    assert_eq!(item("case_insensitive.tif", "keep").as_deref(), Some("lower"));
+    assert_eq!(item("case_insensitive.tif", "KEEP"), None, "{ci_meta:?}");
+    assert_eq!(item("case_insensitive.tif", "AREA_OR_POINT").as_deref(), Some("Point"));
+    assert_eq!(item("case_insensitive.tif", "area_or_point"), None, "{ci_meta:?}");
+
+    // In-place `nearblack --update --mo` refuses keys shadowed by a kept `.aux.xml` sidecar before
+    // writing, while non-shadowed keys update the GeoTIFF cleanly.
+    ok(
+        &[
+            "create-raster",
+            "collar.tif",
+            "--size",
+            "16,16",
+            "--burn",
+            "5",
+            "--crs",
+            "EPSG:3857",
+            "--bbox",
+            "0,0,16,16",
+            "--mo",
+            "KEEP=orig",
+        ],
+        d,
+    );
+    std::fs::write(d.join("collar.tif.aux.xml"), r#"<PAMDataset><Metadata><MDI key="KEEP">side</MDI></Metadata></PAMDataset>"#).unwrap();
+    let collar_before = std::fs::read(d.join("collar.tif")).unwrap();
+    for shadowed in ["KEEP=new", "keep=new"] {
+        let out = run(&["nearblack", "collar.tif", "--update", "--mo", shadowed], d);
+        assert_eq!(out.status.code(), Some(1), "expected refusal for shadowed sidecar key {shadowed}");
+        assert_eq!(std::fs::read(d.join("collar.tif")).unwrap(), collar_before);
+    }
+    ok(&["nearblack", "collar.tif", "--update", "--mo", "UNSHADOWED=added"], d);
+    assert_eq!(item("collar.tif", "KEEP").as_deref(), Some("side"));
+    assert_eq!(item("collar.tif", "UNSHADOWED").as_deref(), Some("added"));
+
+    std::fs::write(
+        d.join("pts.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
+    )
+    .unwrap();
+    for (bad_out, args) in [
+        ("out.png", vec!["translate", "source.tif", "out.png", "--mo", "A=B"]),
+        ("conv.png", vec!["convert", "source.tif", "conv.png", "--mo", "A=B"]),
+        ("mosaic.vrt", vec!["mosaic", "source.tif", "source.tif", "mosaic.vrt", "--mo", "A=B"]),
+        ("pts.csv", vec!["convert", "pts.geojson", "pts.csv", "--mo", "A=B"]),
+        ("pts.gpkg", vec!["convert", "pts.geojson", "pts.gpkg", "--mo", "A=B"]),
+        ("bad_kv.tif", vec!["translate", "source.tif", "bad_kv.tif", "--mo", "NO_EQUALS"]),
+        ("empty_key.tif", vec!["translate", "source.tif", "empty_key.tif", "--mo", "=VALUE"]),
+    ] {
+        let out = run(&args, d);
+        assert_eq!(out.status.code(), Some(1), "expected refusal for {args:?}, got {:?}", out.status);
+        assert!(!d.join(bad_out).exists(), "{bad_out} must not be created on error");
+    }
+}

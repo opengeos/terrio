@@ -17,7 +17,7 @@ fn flag_arity(s: &str) -> Option<usize> {
     }
     match s {
         "-b" | "--band" | "--ot" | "--projwin-srs" | "-r" | "--resampling" | "--overview" | "--ovr" | "--exponent" | "--a-nodata"
-        | "--a-srs" | "-f" | "--format" | "--of" | "--compress" | "--tile-size" | "--co" => Some(1),
+        | "--a-srs" | "-f" | "--format" | "--of" | "--compress" | "--tile-size" | "--co" | "--metadata" | "--mo" => Some(1),
         "--outsize" | "--tr" => Some(2),
         "--srcwin" | "--projwin" | "--a-ullr" => Some(4),
         "--bigtiff" | "-h" | "--help" | "-V" | "--version" => Some(0),
