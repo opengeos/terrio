@@ -22,7 +22,7 @@ pub struct Args {
 enum Command {
     /// Create the STAC Items of point clouds.
     ///
-    /// Describes each's footprint and date in STAC 1.1, from its header. `--with-pointcloud` adds the
+    /// Describes each item's footprint and date in STAC 1.1, from its header. `--with-pointcloud` adds the
     /// point count, dimensions and statistics, `--with-classification` the points of each class,
     /// `--with-proj` the CRS. Prints the items, or writes them with `-o` as GeoJSON, NDJSON, STAC
     /// GeoParquet or a folder.
@@ -30,7 +30,7 @@ enum Command {
     PointCloud(PointCloudArgs),
     /// Create the STAC Items of rasters (like rio stac).
     ///
-    /// Describes each's footprint, date and bands, with their statistics, in STAC 1.1. `--with-proj`,
+    /// Describes each item's footprint, date and bands, with their statistics, in STAC 1.1. `--with-proj`,
     /// `--with-raster` and `--with-eo` add extensions. `--stats sample` estimates the statistics from
     /// a small overview or from blocks spread over the raster, `--stats none` reads only the header.
     /// Prints the items, or writes them with `-o` as GeoJSON, NDJSON, STAC GeoParquet or a folder.
@@ -296,11 +296,12 @@ fn create_items(given: Vec<String>, kind: StacItemOptions, a: ItemArgs, dataset:
     };
     let jobs = a.jobs.and_then(|n| std::num::NonZeroUsize::new(n as usize));
     // A count of the datasets done, on a terminal, over itself at most ten times a second.
-    let shown = std::sync::Mutex::new(None::<std::time::Instant>);
+    let shown = std::sync::Mutex::new(None::<(usize, std::time::Instant)>);
     let show = |done: usize, of: usize| {
         let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
-        if done == of || shown.is_none_or(|t| t.elapsed().as_millis() >= 100) {
-            *shown = Some(std::time::Instant::now());
+        // Threads can come here in another order than they were counted.
+        if shown.is_none_or(|(last, t)| done > last && (done == of || t.elapsed().as_millis() >= 100)) {
+            *shown = Some((done, std::time::Instant::now()));
             eprint!("\r{done} of {of}");
             if done == of {
                 // Clears the count, for what follows.

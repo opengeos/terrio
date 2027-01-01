@@ -3,6 +3,7 @@
 import http.server
 import json
 import threading
+from collections import UserList
 
 import numpy as np
 import pytest
@@ -217,6 +218,11 @@ def test_items_of_a_list(raster, tmp_path):
         paths, tmp_path / "web.ndjson", datetime="2024-06-01", asset_base_url="https://a.com/dems/"
     )
     assert web["features"][1]["assets"]["data"]["href"] == "https://a.com/dems/b.tif"
+
+    # Any sequence is a list of paths, and text is one path.
+    same = terrio.create_stac_raster(UserList(paths), datetime="2024-06-01")
+    assert same == items
+    assert terrio.create_stac_raster(str(paths[0]), datetime="2024-06-01")["type"] == "Feature"
 
     with pytest.warns(UserWarning, match=r"no item was created of .*missing\.tif"):
         some = terrio.create_stac_raster([*paths, tmp_path / "missing.tif"], datetime="2024-06-01")

@@ -620,10 +620,88 @@ fn a_dataset_that_fails_does_not_stop_the_others() {
     assert_eq!(out.status.code(), Some(1));
     assert!(err.contains("1 of 3 datasets have no item") && err.contains("missing.tif"), "{err}");
     assert_eq!(read(d.join("x.ndjson")).lines().count(), 2);
+    // A folder keeps the earlier item of one that fails.
+    std::fs::create_dir(d.join("again")).unwrap();
+    std::fs::write(d.join("again/missing.json"), "old").unwrap();
+    let out = run(d, &["stac", "raster", "@list.txt", WHEN[0], WHEN[1], "--overwrite", "-o", "again/"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(read(d.join("again/missing.json")) == "old" && d.join("again/b.json").exists());
     // Without a date, none has an item: nothing is written.
     let out = run(d, &["stac", "raster", "tiles/*.tif", "-o", "y.ndjson"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(!d.join("y.ndjson").exists());
+    // Nor are the folders created for them left.
+    std::fs::create_dir(d.join("kept")).unwrap();
+    for output in ["new/items/", "kept/"] {
+        let out = run(d, &["stac", "raster", "tiles/*.tif", "-o", output]);
+        assert_eq!(out.status.code(), Some(1), "{output}");
+    }
+    assert!(!d.join("new").exists() && d.join("kept").exists());
+}
+
+#[test]
+fn several_point_clouds_are_described_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_points(d, "a.laz", utm17(), NEW_YEAR_2017, 1.0);
+    write_points(d, "b.las", utm17(), NEW_YEAR_2017, 1.0);
+    ok(d, &["stac", "pointcloud", "a.laz", "b.las", "-o", "x.ndjson", "--with-pointcloud"]);
+    let items: Vec<Value> = read(d.join("x.ndjson")).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(items.len(), 2);
+    for (item, name) in items.iter().zip(["a.laz", "b.las"]) {
+        let alone = points_item(d, &[name, "--with-pointcloud"]);
+        assert_eq!((&item["id"], &item["properties"]), (&alone["id"], &alone["properties"]));
+        assert_eq!(item["assets"]["data"]["href"], format!("./{name}"));
+    }
+}
+
+/// With a limit on the size of files, as a full disk has.
+#[cfg(unix)]
+#[test]
+fn outputs_that_cannot_be_written_leave_the_files_they_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    tiles(d);
+    std::fs::create_dir(d.join("items")).unwrap();
+    let old = "old".repeat(3000);
+    for name in ["x.ndjson", "x.parquet", "items/a.json", "items/b.json"] {
+        std::fs::write(d.join(name), &old).unwrap();
+    }
+    for output in ["x.ndjson", "x.parquet", "items/"] {
+        let args = ["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "--with-proj", "--overwrite", "-o", output];
+        let out = Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_terrio")])
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{output}: {err}");
+        assert!(output != "items/" || err.contains("its item could not be written to"), "{err}");
+    }
+    for name in ["x.ndjson", "x.parquet", "items/a.json", "items/b.json"] {
+        assert_eq!(read(d.join(name)), old, "{name}");
+    }
+    for folder in [d.to_path_buf(), d.join("items")] {
+        let partial = |e: std::io::Result<std::fs::DirEntry>| e.unwrap().file_name().to_string_lossy().contains("partial");
+        assert!(!std::fs::read_dir(folder).unwrap().any(partial));
+    }
+}
+
+#[test]
+fn filters_by_area_find_items_across_the_antimeridian() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write(d, "fiji.tif", Some(4326), (10, 5), [175.0, 1.0, 0.0, -15.0, 0.0, -1.0], |_| {});
+    write(d, "rome.tif", Some(4326), (5, 5), [10.0, 1.0, 0.0, 45.0, 0.0, -1.0], |_| {});
+    ok(d, &["stac", "raster", "fiji.tif", "rome.tif", WHEN[0], WHEN[1], "-o", "x.parquet"]);
+    let found = |bbox: (f64, f64, f64, f64)| {
+        let options = terrio::VectorOpenOptions { spatial_filter: Some(bbox), ..Default::default() };
+        terrio::open_vector(d.join("x.parquet").to_str().unwrap(), &options).unwrap().layers[0].features.len()
+    };
+    assert_eq!(found((176.0, -19.0, 177.0, -18.0)), 1);
+    assert_eq!(found((-178.0, -19.0, -177.0, -18.0)), 1);
+    assert_eq!(found((11.0, 41.0, 12.0, 42.0)), 1);
 }
 
 #[test]
@@ -688,6 +766,6 @@ fn stac_geoparquet_has_a_row_per_item() {
     assert!(rows[1].contains("./tiles/b.tif") && rows[1].contains("EPSG:32612") && rows[1].contains("nodata: null"), "{}", rows[1]);
     let info: Value = serde_json::from_str(&ok(d, &["info", "x.parquet", "--json"])).unwrap();
     assert!(info.to_string().contains("Polygon"), "{info}");
-    // A property cannot take the column of a member.
-    refused(d, "raster", &["tiles/*.tif", WHEN[0], WHEN[1], "-p", "links=1", "-o", "y.parquet"], "the property 'links'");
+    // A property cannot take the column of a member, which is said before any dataset is read.
+    refused(d, "raster", &["no.tif", "none.tif", "-p", "links=1", "-o", "y.parquet"], "the property 'links'");
 }

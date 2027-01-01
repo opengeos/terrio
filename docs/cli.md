@@ -509,15 +509,24 @@ terrio stac raster 'dems/*.tif' -o dems.parquet --asset-base-url https://example
 - `--asset-base-url URL` links each asset to that folder and its file name, instead of the local file: for
   items made from local copies of files that are, or will be, published.
 - A dataset that cannot be described does not keep the others from being written: it is listed at the end,
-  and the exit status is 1. Nothing is written when all fail.
+  and the exit status is 1. Nothing is written when all fail. A folder that is written again keeps the item
+  that such a dataset had there.
 - A wildcard or list makes a collection even when it names one dataset. Without `-o`, the ItemCollection,
   or with `--format ndjson` its lines, are printed.
 - A GeoParquet column has one type. Where the units of `proj:projjson` are names (`"degree"`) and objects,
   all are written as objects, which is the same CRS.
 - STAC GeoParquet has a row per item, with its properties as columns, its times as timestamps, and its
-  assets and links as nested columns. An item reads back with the fields that other items have as null.
-  A field with values of several types, such as a `nodata` of `-9999` and `"nan"`, is written as text,
-  with a warning. The STAC Collection is not included in the file.
+  assets and links as nested columns. A field that only some of the items have is null for the others:
+  `stac validate` takes it as absent, and other readers can give it as null.
+  The STAC Collection is not included in the file.
+- A GeoParquet field with values of several types is written as text, with a warning. Where the `nodata` of
+  some rasters is `-9999` and of others `"nan"`, the numbers become `"-9999.0"`, which `stac validate` and
+  some readers refuse: write such rasters to separate files, or use another format. Objects without any
+  field are also written as text.
+- Times in GeoParquet are UTC with microseconds: other offsets are converted, a date is its midnight, and
+  further decimals are dropped. `proj:geometry` is WKB.
+- A GeoParquet file with items across the antimeridian does not declare its bounding boxes as a `covering`,
+  which would make readers that filter by area skip them. They compare the geometries instead.
 
 #### Speed and memory
 
@@ -526,7 +535,7 @@ any setting. On a terminal, a count of the datasets done is shown.
 
 | Read | Default jobs | Memory to allow per job |
 | --- | --- | --- |
-| Headers only (`--stats none`, or point clouds without `--with-pointcloud`) | 8 | 0.1 GB |
+| Headers only (`--stats none`, or point clouds without `--with-pointcloud` or `--with-classification`) | 8 | 0.1 GB |
 | Every pixel of tiled GeoTIFFs | 8, or the cores if fewer | 0.25 GB |
 | Every point (`--with-pointcloud`, `--with-classification`) of LAS, LAZ, COPC or PLY files | one per core | 0.25 GB |
 | Every point of E57 files | 1 | the size of the file |

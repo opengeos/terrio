@@ -5,7 +5,7 @@
 //! folder ([`write_stac_items`]): a GeoJSON ItemCollection, newline-delimited JSON, STAC GeoParquet
 //! or an item per file. [`crate::stac_item`] describes each.
 
-use crate::stac_item::{ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, link_from};
+use crate::stac_item::{ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, link_from, replace_file};
 use crate::vfs::Location;
 use crate::vsi::redact_diagnostic_location;
 use crate::{Error, Result};
@@ -180,6 +180,10 @@ pub fn write_stac_items(
     if format == StacItemsFormat::GeoParquet && !cfg!(feature = "parquet") {
         return Err(Error::Unsupported("STAC GeoParquet needs terrio's 'parquet' feature".into()));
     }
+    #[cfg(feature = "parquet")]
+    if format == StacItemsFormat::GeoParquet {
+        crate::stac_geoparquet::check_property_names(options.properties.keys())?;
+    }
     let Location::Local(path) = Location::parse(output) else {
         return Err(Error::Unsupported(format!("'{shown}': STAC items are written to a local file or folder")));
     };
@@ -209,6 +213,8 @@ pub fn write_stac_items(
             return Err(Error::InvalidArgument(format!("'{shown}': the output would overwrite the input")));
         }
     }
+    // The folders to create, from the innermost.
+    let missing: Vec<&Path> = folder.ancestors().take_while(|p| is_folder && !p.as_os_str().is_empty() && !p.exists()).collect();
     if is_folder {
         std::fs::create_dir_all(folder)?;
     }
@@ -217,10 +223,15 @@ pub fn write_stac_items(
         link_from(folder, input, &mut options);
         let item = dataset.create(input, &options)?;
         if is_folder {
-            std::fs::write(&outputs[i], pretty(&item)?)?;
+            replace_file(&outputs[i], &pretty(&item)?).map_err(|e| not_written(&outputs[i], e))?;
         }
         Ok(item)
-    })?;
+    });
+    if made.as_ref().map_or(true, |made| made.items.is_empty()) {
+        // One that is not empty by now is not removed.
+        missing.iter().for_each(|folder| drop(std::fs::remove_dir(folder)));
+    }
+    let made = made?;
     if made.items.is_empty() || is_folder {
         return Ok(made);
     }
@@ -231,8 +242,15 @@ pub fn write_stac_items(
         StacItemsFormat::NdJson => lines(&made.items, "\n").into_bytes(),
         _ => format!("{{\"type\":\"FeatureCollection\",\"features\":[\n{}]}}\n", lines(&made.items, ",\n")).into_bytes(),
     };
-    std::fs::write(&path, bytes)?;
+    replace_file(&path, &bytes)?;
     Ok(made)
+}
+
+/// The error of an item that was created, but whose file was not.
+fn not_written(path: &Path, error: Error) -> Error {
+    let kind = if let Error::Io(e) = &error { e.kind() } else { std::io::ErrorKind::Other };
+    let shown = crate::vfs::shown_local_path(&path.to_string_lossy()).to_string();
+    Error::Io(std::io::Error::new(kind, format!("its item could not be written to '{shown}': {error}")))
 }
 
 /// The items, one per line; `separator` ends each line but the last, which ends with a newline.
@@ -283,7 +301,11 @@ fn published_options(input: &str, batch: &StacBatch, options: &StacItemOptions) 
 /// The URL of the dataset at `location` once it is in the folder `base`. An EPT dataset is a folder.
 fn published(base: &str, location: &str) -> Result<String> {
     let is_url = location.contains("://");
-    let path = if is_url { location.split(['?', '#']).next().unwrap_or(location) } else { location };
+    let starts = |text: &str, schemes: &[&str]| schemes.iter().any(|s| text.get(..s.len()).is_some_and(|t| t.eq_ignore_ascii_case(s)));
+    // Names are encoded in the URLs of web servers and files, and those of local files and the keys of
+    // object stores are not.
+    let encoded = starts(location, &["http://", "https://", "file://"]);
+    let path = if encoded { location.split(['?', '#']).next().unwrap_or(location) } else { location };
     let separators: &[char] = if is_url || !cfg!(windows) { &['/'] } else { &['/', '\\'] };
     let mut parts = path.rsplit(separators);
     let mut name = parts.next().unwrap_or_default().to_string();
@@ -295,18 +317,20 @@ fn published(base: &str, location: &str) -> Result<String> {
     if name.is_empty() {
         return Err(Error::InvalidArgument("a base URL needs a dataset with a file name: give the asset's href".into()));
     }
-    // The names of local files are not encoded, and those in the keys of object stores never are.
-    let web = ["http://", "https://"].iter().any(|s| base.get(..s.len()).is_some_and(|b| b.eq_ignore_ascii_case(s)));
-    if web && !is_url {
-        let mut encoded = String::new();
+    let web = starts(base, &["http://", "https://"]);
+    if encoded && !web {
+        name = crate::vsi::listing::percent_decoded(&name);
+    }
+    if web && !encoded {
+        let mut url = String::new();
         for b in name.bytes() {
             if b.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@".contains(&b) {
-                encoded.push(b.into());
+                url.push(b.into());
             } else {
-                encoded.push_str(&format!("%{b:02X}"));
+                url.push_str(&format!("%{b:02X}"));
             }
         }
-        name = encoded;
+        name = url;
     }
     Ok(format!("{}/{name}", base.trim_end_matches('/')))
 }
@@ -373,6 +397,10 @@ mod tests {
             ("s3://bucket/dems/", "x/a b.tif", "s3://bucket/dems/a b.tif"),
             ("https://a.com", "https://b.com/x/a%20b.tif?sig=1", "https://a.com/a%20b.tif"),
             ("https://a.com", "data/tiles/ept.json", "https://a.com/tiles/ept.json"),
+            // The keys of object stores are not encoded, and can have any character.
+            ("https://a.com", "s3://b/x/a b#1.tif", "https://a.com/a%20b%231.tif"),
+            ("s3://bucket/dems", "https://b.com/a%20b%231.tif?sig=1", "s3://bucket/dems/a b#1.tif"),
+            ("s3://bucket/dems", "gs://b/a%20b.tif", "s3://bucket/dems/a%20b.tif"),
         ] {
             assert_eq!(published(base, location).unwrap(), href);
         }

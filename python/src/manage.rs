@@ -131,8 +131,9 @@ fn stac_items<'py>(
     asset_base_url: Option<&str>,
     options: &terrio::stac_item::StacItemOptions,
 ) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::types::{PyBytes, PySequence, PyString};
     use terrio::stac_items as si;
-    let several = src.is_instance_of::<pyo3::types::PyList>() || src.is_instance_of::<pyo3::types::PyTuple>();
+    let several = src.cast::<PySequence>().is_ok() && !src.is_instance_of::<PyString>() && !src.is_instance_of::<PyBytes>();
     let paths: Vec<std::path::PathBuf> = if several { src.extract()? } else { vec![src.extract()?] };
     let inputs = paths
         .into_iter()

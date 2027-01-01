@@ -16,7 +16,7 @@ use crate::{Error, Result};
 use arrow_array::{Array, cast::AsArray, types::*};
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    TimestampMicrosecondArray,
+    TimestampMicrosecondArray, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 #[cfg(feature = "stac-validate")]
@@ -37,6 +37,8 @@ const MEMBERS: [&str; 7] = ["type", "id", "stac_version", "stac_extensions", "co
 const GEOMETRY: &str = "geometry";
 const BBOX: &str = "bbox";
 const PROJJSON: &str = "proj:projjson";
+/// The property that is a GeoJSON geometry, which the specification has as WKB.
+const PROJ_GEOMETRY: &str = "proj:geometry";
 /// The common metadata that are times.
 const TIMES: [&str; 8] = ["datetime", "start_datetime", "end_datetime", "created", "updated", "expires", "published", "unpublished"];
 
@@ -46,9 +48,12 @@ enum Type {
     Null,
     Bool,
     Int,
+    /// Integers past those of `Int`.
+    UInt,
     Float,
     Text,
     Time,
+    Geometry,
     List(Box<Type>),
     Struct(Vec<(String, Type)>),
 }
@@ -59,12 +64,26 @@ impl Type {
             Value::Null => Self::Null,
             Value::Bool(_) => Self::Bool,
             Value::Number(n) if n.is_i64() => Self::Int,
+            Value::Number(n) if n.is_u64() => Self::UInt,
             Value::Number(_) => Self::Float,
             Value::String(_) => Self::Text,
             Value::Array(values) => Self::List(Box::new(Self::all(values.iter(), path, mixed))),
-            // Parquet has no group without fields.
-            Value::Object(map) if map.is_empty() => Self::Null,
             Value::Object(map) => Self::Struct(map.iter().map(|(k, v)| (k.clone(), Self::of(v, &format!("{path}.{k}"), mixed))).collect()),
+        }
+    }
+
+    /// The type of a property's value.
+    fn of_property(name: &str, value: &Value, mixed: &mut Vec<String>) -> Self {
+        if name == PROJ_GEOMETRY && parse_geometry_value(value).is_ok() { Self::Geometry } else { Self::of(value, name, mixed) }
+    }
+
+    /// Adds the paths of the objects that have no fields in any item, which Parquet has no group for.
+    fn without_fields(&self, path: &str, found: &mut Vec<String>) {
+        match self {
+            Self::Struct(fields) if fields.is_empty() => found.push(path.into()),
+            Self::Struct(fields) => fields.iter().for_each(|(name, t)| t.without_fields(&format!("{path}.{name}"), found)),
+            Self::List(inner) => inner.without_fields(path, found),
+            _ => {}
         }
     }
 
@@ -113,12 +132,18 @@ fn column(t: &Type, values: &[Option<&Value>]) -> ArrayRef {
         Type::Bool => Arc::new(BooleanArray::from_iter(values.iter().map(|v| v.and_then(Value::as_bool)))),
         Type::Int => Arc::new(Int64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_i64)))),
         Type::Float => Arc::new(Float64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_f64)))),
+        Type::UInt => Arc::new(UInt64Array::from_iter(values.iter().map(|v| v.and_then(Value::as_u64)))),
+        Type::Struct(fields) if fields.is_empty() => column(&Type::Text, values),
         Type::Text => Arc::new(StringArray::from_iter(
             values.iter().map(|v| v.filter(|v| !v.is_null()).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))),
         )),
         Type::Time => {
-            let micros = values.iter().map(|v| v.and_then(Value::as_str).and_then(instant).map(|ms| ms * 1000));
+            let micros = values.iter().map(|v| v.and_then(Value::as_str).and_then(microseconds));
             Arc::new(TimestampMicrosecondArray::from_iter(micros).with_timezone("UTC"))
+        }
+        Type::Geometry => {
+            let wkb = values.iter().map(|v| v.and_then(|v| parse_geometry_value(v).ok()).map(|g| g.to_wkb()));
+            Arc::new(BinaryArray::from_iter(wkb))
         }
         Type::List(inner) => {
             let lists = values.iter().map(|v| v.and_then(Value::as_array));
@@ -142,16 +167,34 @@ fn column(t: &Type, values: &[Option<&Value>]) -> ArrayRef {
     }
 }
 
+/// The microseconds since the Unix epoch of a time, as [`instant`] gives its milliseconds.
+fn microseconds(text: &str) -> Option<i64> {
+    let ms = instant(text)?;
+    let digits = text.split_once('.').map_or("", |(_, rest)| &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()]);
+    let after_ms = digits.get(3..).map_or(Ok(0), |rest| format!("{:0<3.3}", rest).parse::<i64>()).ok()?;
+    ms.checked_mul(1000)?.checked_add(after_ms)
+}
+
+/// Refuses the names of properties that are those of an item's members, whose columns they would share.
+pub(crate) fn check_property_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    match names.into_iter().find(|name| MEMBERS.contains(&name.as_str()) || [GEOMETRY, BBOX, "properties"].contains(&name.as_str())) {
+        Some(name) => Err(Error::InvalidArgument(format!(
+            "STAC GeoParquet: the property '{name}' has the name of a member of an item, which its columns cannot hold"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The items of a STAC GeoParquet file, whichever program wrote it. Null fields are left out, as those of
 /// an item without them are null in the file, but for the `datetime` that STAC requires.
 #[cfg(feature = "stac-validate")]
 pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Vec<Value>> {
     let mut items = Vec::new();
-    for batch in crate::drivers::vector::geoparquet::record_batches(bytes)? {
-        let schema = batch.schema();
-        if let Some(missing) = ["id", GEOMETRY, "assets"].iter().find(|name| schema.index_of(name).is_err()) {
-            return Err(Error::InvalidData(format!("the Parquet file has no column '{missing}': it is not STAC GeoParquet")));
-        }
+    let (schema, batches) = crate::drivers::vector::geoparquet::record_batches(bytes)?;
+    if let Some(missing) = ["id", GEOMETRY, "assets"].iter().find(|name| schema.index_of(name).is_err()) {
+        return Err(Error::InvalidData(format!("the Parquet file has no column '{missing}': it is not STAC GeoParquet")));
+    }
+    for batch in batches {
         for row in 0..batch.num_rows() {
             let (mut item, mut properties) = (Map::new(), Map::new());
             item.insert("type".into(), json!("Feature"));
@@ -159,6 +202,9 @@ pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Vec<Value>> {
                 let name = field.name().as_str();
                 let value = match name {
                     GEOMETRY => geometry_value(array, row)?,
+                    PROJ_GEOMETRY if matches!(array.data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => {
+                        geometry_value(array, row)?
+                    }
                     BBOX => bbox_value(json_value(array, row)?),
                     _ => json_value(array, row)?,
                 };
@@ -234,13 +280,18 @@ fn json_value(array: &ArrayRef, row: usize) -> Result<Value> {
             Value::Object(map)
         }
         DataType::Timestamp(unit, _) => {
-            let ms = match unit {
-                TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(row).saturating_mul(1000),
-                TimeUnit::Millisecond => array.as_primitive::<TimestampMillisecondType>().value(row),
-                TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().value(row).div_euclid(1000),
-                TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row).div_euclid(1_000_000),
+            let us = match unit {
+                TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(row).saturating_mul(1_000_000),
+                TimeUnit::Millisecond => array.as_primitive::<TimestampMillisecondType>().value(row).saturating_mul(1000),
+                TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().value(row),
+                TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row).div_euclid(1000),
             };
-            json!(crate::drivers::vector::datetime::format_datetime(ms, true))
+            let time = |ms: i64, utc: bool| crate::drivers::vector::datetime::format_datetime(ms, utc);
+            if us % 1000 == 0 {
+                json!(time(us / 1000, true))
+            } else {
+                json!(format!("{}.{:06}Z", time(us.div_euclid(1_000_000) * 1000, false), us.rem_euclid(1_000_000)))
+            }
         }
         t => return Err(Error::Unsupported(format!("STAC GeoParquet: a column of type {t}"))),
     })
@@ -296,11 +347,10 @@ pub(crate) fn to_bytes(items: &[Value]) -> Result<Vec<u8>> {
                 *t = std::mem::replace(t, Type::Null).with(other, name, &mut mixed);
             }
         }
-        for (name, value) in item["properties"].as_object().into_iter().flatten() {
-            if MEMBERS.contains(&name.as_str()) || [GEOMETRY, BBOX, "properties"].contains(&name.as_str()) {
-                return Err(error(&format!("the property '{name}' has the name of a member of an item, which its columns cannot hold")));
-            }
-            let other = Type::of(value, name, &mut mixed);
+        let properties = item["properties"].as_object();
+        check_property_names(properties.into_iter().flat_map(|p| p.keys()))?;
+        for (name, value) in properties.into_iter().flatten() {
+            let other = Type::of_property(name, value, &mut mixed);
             match columns[MEMBERS.len()..].iter_mut().find(|(n, _)| n == name) {
                 Some((_, t)) => *t = std::mem::replace(t, Type::Null).with(other, name, &mut mixed),
                 None => columns.push((name, other)),
@@ -320,6 +370,11 @@ pub(crate) fn to_bytes(items: &[Value]) -> Result<Vec<u8>> {
     if !mixed.is_empty() {
         crate::warnings::warn(format!("STAC GeoParquet: values of several types are written as text: {}", mixed.join(", ")));
     }
+    let mut empty = Vec::new();
+    columns.iter().for_each(|(name, t)| t.without_fields(name, &mut empty));
+    if !empty.is_empty() {
+        crate::warnings::warn(format!("STAC GeoParquet: objects without fields are written as text: {}", empty.join(", ")));
+    }
 
     let mut fields = Vec::new();
     let mut arrays: Vec<ArrayRef> = Vec::new();
@@ -335,8 +390,8 @@ pub(crate) fn to_bytes(items: &[Value]) -> Result<Vec<u8>> {
         arrays.push(array);
     }
     let (geometry, types) = geometries(items)?;
-    let (bbox, extent) = bounds(items);
-    // Beside the ids, where the item has them.
+    let (bbox, extent, wraps) = bounds(items);
+    // After the version and extensions.
     for (name, array) in [(BBOX, bbox), (GEOMETRY, geometry)] {
         fields.insert(4, Field::new(name, array.data_type().clone(), true));
         arrays.insert(4, array);
@@ -347,8 +402,12 @@ pub(crate) fn to_bytes(items: &[Value]) -> Result<Vec<u8>> {
     let mut primary = json!({
         "encoding": "WKB",
         "geometry_types": types,
-        "covering": { "bbox": { "xmin": corner("xmin"), "ymin": corner("ymin"), "xmax": corner("xmax"), "ymax": corner("ymax") } },
     });
+    // GeoParquet does not support it for geometries across the antimeridian: readers would skip them.
+    if !wraps {
+        primary["covering"] =
+            json!({ "bbox": { "xmin": corner("xmin"), "ymin": corner("ymin"), "xmax": corner("xmax"), "ymax": corner("ymax") } });
+    }
     if let Some(extent) = extent {
         primary["bbox"] = json!(extent);
     }
@@ -391,17 +450,18 @@ fn geometries(items: &[Value]) -> Result<(ArrayRef, Vec<&str>)> {
     Ok((Arc::new(BinaryArray::from_iter(encoded)), types))
 }
 
-/// The items' bounding boxes, and their extent. That of a box across the antimeridian, whose west is
-/// greater than its east, is every longitude.
-fn bounds(items: &[Value]) -> (ArrayRef, Option<[f64; 4]>) {
+/// The items' bounding boxes, their extent, and whether any is across the antimeridian: its west is
+/// greater than its east, and its extent is every longitude.
+fn bounds(items: &[Value]) -> (ArrayRef, Option<[f64; 4]>, bool) {
     let boxes: Vec<Option<[f64; 4]>> = items.iter().map(|item| serde_json::from_value(item[BBOX].clone()).ok()).collect();
+    let wraps = boxes.iter().flatten().any(|[w, _, e, _]| w > e);
     let extent = boxes.iter().flatten().map(|&[w, s, e, n]| if w > e { [-180.0, s, 180.0, n] } else { [w, s, e, n] });
     let extent = extent.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
     let names = ["xmin", "ymin", "xmax", "ymax"];
     let fields: Fields = names.iter().map(|name| Field::new(*name, DataType::Float64, true)).collect();
     let columns = (0..4).map(|i| Arc::new(Float64Array::from_iter(boxes.iter().map(|b| b.map(|b| b[i])))) as ArrayRef).collect();
     let valid = NullBuffer::from_iter(boxes.iter().map(Option::is_some));
-    (Arc::new(StructArray::new(fields, columns, Some(valid))), extent)
+    (Arc::new(StructArray::new(fields, columns, Some(valid))), extent, wraps)
 }
 
 #[cfg(all(test, feature = "stac-validate"))]
@@ -425,5 +485,57 @@ mod tests {
         // Units that fit one column stay as they are.
         let named = json!([{ "unit": "degree" }, { "unit": "metre" }]);
         assert_eq!(units(&from_bytes(to_bytes(&[item("a", named.clone())]).unwrap()).unwrap()[0]), named);
+    }
+
+    /// An item with these properties, written and read back, and the warnings of writing it.
+    fn round_trip(properties: &[Value]) -> (Vec<Value>, Vec<String>) {
+        let items: Vec<Value> = properties
+            .iter()
+            .map(|p| {
+                let mut item = json!({ "type": "Feature", "id": "a", "geometry": null, "links": [],
+                    "assets": { "data": { "href": "a.tif" } }, "properties": { "datetime": "2024-06-01T00:00:00Z" } });
+                item["properties"].as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+                item
+            })
+            .collect();
+        let (bytes, warnings) = crate::warnings::capture(|| to_bytes(&items).unwrap());
+        (from_bytes(bytes).unwrap().into_iter().map(|item| item["properties"].clone()).collect(), warnings)
+    }
+
+    #[test]
+    fn values_are_kept_or_named_in_a_warning() {
+        let polygon = json!({ "type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]] });
+        let kept = json!({
+            "source_id": u64::MAX,
+            "created": "2020-01-01T00:00:00.123456Z",
+            "updated": "1969-12-31T23:59:59.000007Z",
+            "published": "2020-01-01T00:00:00.5Z",
+            "proj:geometry": polygon,
+        });
+        let (read, warnings) = round_trip(&[kept.clone(), json!({ "proj:geometry": null })]);
+        for (name, value) in kept.as_object().unwrap() {
+            let expected = if name == "published" { json!("2020-01-01T00:00:00.500Z") } else { value.clone() };
+            assert_eq!(read[0][name], expected);
+        }
+        assert!(read[1].get("proj:geometry").is_none() && warnings.is_empty(), "{read:?} {warnings:?}");
+
+        let (read, warnings) = round_trip(&[json!({ "custom": {}, "list": [{}], "some": {} }), json!({ "some": { "a": 1 } })]);
+        assert_eq!((&read[0]["custom"], &read[0]["list"], &read[0]["some"]), (&json!("{}"), &json!(["{}"]), &json!({})));
+        assert!(warnings.len() == 1 && warnings[0].ends_with("without fields are written as text: custom, list"), "{warnings:?}");
+        let (read, warnings) = round_trip(&[json!({ "n": u64::MAX }), json!({ "n": -1 })]);
+        assert_eq!((&read[0]["n"], &read[1]["n"]), (&json!(u64::MAX.to_string()), &json!("-1")));
+        assert!(warnings.len() == 1 && warnings[0].ends_with(": n"), "{warnings:?}");
+    }
+
+    #[test]
+    fn files_without_the_columns_of_items_are_refused_even_when_empty() {
+        for rows in [0, 1] {
+            let array: ArrayRef = Arc::new(Int64Array::from(vec![1; rows]));
+            let batch = RecordBatch::try_from_iter([("id", array)]).unwrap();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            let error = from_bytes(writer.into_inner().unwrap()).unwrap_err().to_string();
+            assert!(error.contains("no column 'geometry'"), "{rows}: {error}");
+        }
     }
 }

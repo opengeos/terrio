@@ -230,8 +230,17 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
     let item = create(path, &options)?;
     let mut text = serde_json::to_vec_pretty(&item).map_err(|e| Error::InvalidData(e.to_string()))?;
     text.push(b'\n');
-    std::fs::write(&output_path, text)?;
+    replace_file(&output_path, &text)?;
     Ok(item)
+}
+
+/// Writes a file whole or not at all, so that a failure leaves the one it replaces as it was. What is
+/// not a regular file, such as `/dev/stdout`, is written in place.
+pub(crate) fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Ok(std::fs::write(path, bytes)?);
+    }
+    crate::vsi::write_local_atomic(path, |file| Ok(std::io::Write::write_all(file, bytes)?))
 }
 
 /// Links a local dataset relative to `folder`, where its item is written, unless `options` give its
