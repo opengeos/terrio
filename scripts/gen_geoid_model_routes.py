@@ -47,6 +47,9 @@ GRIDS = {
     "ca_nrc_CGG2013n83.tif": 24.0,
     "fr_ign_ggm00v2.tif": 25.0,
     "fr_ign_RAMART2016.tif": 26.0,
+    "es_ign_egm08-rednap.tif": 27.0,
+    # A horizontal grid, which PROJ only looks for in the cases here: they are out of its area.
+    "es_cat_icgc_100800401.tif": 28.0,
 }
 CASES = [
     # Through a time-dependent transformation to a WGS 84 realization and back.
@@ -80,6 +83,10 @@ CASES = [
     # Between national realizations of ETRS89, whose accuracy counts once.
     ("EPSG:8403", "EPSG:11199+8357", 13.48688, 49.25626),
     ("EPSG:9060+5720", "EPSG:11198", 4.74152, 50.21167),
+    # Through other datums, as the heights' area is out of that of the only transformation straight
+    # to the model's CRS, Catalonia's.
+    ("EPSG:4230+9394", "EPSG:4979", 1.2435, 38.8213),
+    ("EPSG:4230+10354", "EPSG:4979", -2.94435, 35.34906),
 ]
 
 

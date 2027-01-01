@@ -11,10 +11,10 @@
 //! constant grids made here.
 
 use std::io::Cursor;
-use terrio_crs::{SpatialRef, Transformer};
+use terrio_crs::{SpatialRef, TransformOptions, Transformer};
 
 /// As in the script.
-const GRIDS: [(&str, f32); 17] = [
+const GRIDS: [(&str, f32); 19] = [
     ("us_nga_egm08_25.tif", 10.0),
     ("us_nga_egm96_15.tif", 11.0),
     ("us_noaa_g2018u0.tif", 12.0),
@@ -32,6 +32,8 @@ const GRIDS: [(&str, f32); 17] = [
     ("ca_nrc_CGG2013n83.tif", 24.0),
     ("fr_ign_ggm00v2.tif", 25.0),
     ("fr_ign_RAMART2016.tif", 26.0),
+    ("es_ign_egm08-rednap.tif", 27.0),
+    ("es_cat_icgc_100800401.tif", 28.0),
 ];
 
 /// A grid of 2 × 2 nodes over the whole world, read as pixel-is-point, of one value.
@@ -51,13 +53,17 @@ fn constant_grid(value: f32) -> Vec<u8> {
     bytes.into_inner()
 }
 
-#[test]
-fn heights_through_another_datum_s_geoid_model_are_proj_s() {
+fn register_grids() {
     terrio_crs::set_grid_search_paths(Some(Vec::new()));
     terrio_crs::set_network_enabled(Some(false));
     for (name, value) in GRIDS {
         terrio_crs::register_grid(name, constant_grid(value));
     }
+}
+
+#[test]
+fn heights_through_another_datum_s_geoid_model_are_proj_s() {
+    register_grids();
     let (mut checked, mut wrong) = (0, Vec::new());
     for line in include_str!("data/geoid_model_routes.tsv").lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -71,6 +77,20 @@ fn heights_through_another_datum_s_geoid_model_are_proj_s() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 36);
+    assert_eq!(checked, 40);
     assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A transformation out of the area of the heights does not stand for a datum shift: Catalonia's,
+/// the only one straight from ED50 to the CRS of Ibiza's geoid model. PROJ 9.9.1 goes through
+/// ETRS89, and so moves the height to the ellipsoid of ED50.
+#[test]
+fn heights_out_of_the_area_of_the_direct_transformation_go_through_other_datums() {
+    register_grids();
+    let options = TransformOptions { allow_ballpark: Some(false), promote_to_3d: true, ..Default::default() };
+    let (ibiza, ed50) = (SpatialRef::parse("EPSG:4230+9394").unwrap(), SpatialRef::parse("EPSG:4230").unwrap());
+    for (from, to, proj) in [(&ibiza, &ed50, 1762.281205), (&ed50, &ibiza, 1845.93919)] {
+        let (_, _, height) = Transformer::with_options(from, to, &options).unwrap().transform_3d(1.2435, 38.8213, 1804.11).unwrap();
+        assert!((height - proj).abs() < 1e-4, "{height}, PROJ {proj}");
+    }
 }
