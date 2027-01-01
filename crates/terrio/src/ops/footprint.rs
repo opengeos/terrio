@@ -154,19 +154,22 @@ fn finish_footprint(header: &RasterDataset, valid: Vec<u8>, options: &FootprintO
     Ok(if options.singlepart { super::geometry::singleparts(&out) } else { out })
 }
 
-/// Strip height for [`footprint_lazy_with_mask`], accounting for both the selected source bands
-/// and any streamed lazy mask band, and dropping block alignment when a single row of blocks
-/// would exceed either [`super::strips::bounded_alignment`] or a quarter of usable memory
-/// (capped at `4 * FOOTPRINT_STRIP_BYTES`) so wide rasters or masks with tall tiles stay within
-/// memory limits.
-fn footprint_strip_rows(
+struct StripSizing {
     cols: usize,
     bands: usize,
     value_size: usize,
     mask_value_size: usize,
     block_h: Option<usize>,
     usable: Option<u64>,
-) -> usize {
+}
+
+/// Strip height for [`footprint_lazy_with_mask`], accounting for both the selected source bands
+/// and any streamed lazy mask band, and dropping block alignment when a single row of blocks
+/// would exceed either [`super::strips::bounded_alignment`] or a quarter of usable memory
+/// (capped at `4 * FOOTPRINT_STRIP_BYTES`) so wide rasters or masks with tall tiles stay within
+/// memory limits.
+fn footprint_strip_rows(sizing: StripSizing) -> usize {
+    let StripSizing { cols, bands, value_size, mask_value_size, block_h, usable } = sizing;
     let budget =
         usable.map_or(FOOTPRINT_STRIP_BYTES, |m| usize::try_from(m / 16).unwrap_or(usize::MAX).clamp(1 << 20, FOOTPRINT_STRIP_BYTES));
     let max_aligned = usable
@@ -283,19 +286,29 @@ fn footprint_lazy_in_strips(
     } else {
         0
     };
-    let block_h = if whole_src.is_none() {
-        src.row_alignment().map(|bh| bh.max(1))
-    } else {
-        mask.as_deref_mut().and_then(|m| m.row_alignment()).map(|bh| bh.max(1))
+    let read_src_windows = whole_src.is_none();
+    let read_mask_windows = options.mask.is_none() && whole_lazy_mask.is_none() && mask.is_some();
+    let src_align = if read_src_windows { src.row_alignment().map(|bh| bh.max(1)) } else { None };
+    let mask_align = if read_mask_windows { mask.as_deref_mut().and_then(|m| m.row_alignment()).map(|bh| bh.max(1)) } else { None };
+    let block_h = match (src_align, mask_align) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     };
     let strip_h = strip_override
-        .unwrap_or_else(|| footprint_strip_rows(cols, bands.len(), src_value_size, mask_value_size, block_h, crate::usable_memory()))
+        .unwrap_or_else(|| {
+            footprint_strip_rows(StripSizing {
+                cols,
+                bands: bands.len(),
+                value_size: src_value_size,
+                mask_value_size,
+                block_h,
+                usable: crate::usable_memory(),
+            })
+        })
         .max(1);
     let strip_bands: Vec<usize> = (1..=bands.len()).collect();
     let win_opts = WindowOptions { bands: bands.clone(), overview: None };
     let mask_win_opts = WindowOptions { bands: vec![1], overview: None };
-    let read_src_windows = whole_src.is_none();
-    let read_mask_windows = options.mask.is_none() && whole_lazy_mask.is_none() && mask.is_some();
 
     super::strips::pipelined(
         rows.div_ceil(strip_h),
@@ -353,23 +366,51 @@ mod tests {
         // 65,536-wide single-band U64 raster with 1,024-row blocks: one block row is 512 MiB.
         // Under a 256 MiB usable-memory limit (16 MiB strip budget, 64 MiB max aligned block row),
         // alignment must drop to 32 rows (16 MiB) rather than requesting a 512 MiB window.
-        let rows_limited = footprint_strip_rows(65_536, 1, 8, 0, Some(1_024), Some(256 << 20));
+        let rows_limited = footprint_strip_rows(StripSizing {
+            cols: 65_536,
+            bands: 1,
+            value_size: 8,
+            mask_value_size: 0,
+            block_h: Some(1_024),
+            usable: Some(256 << 20),
+        });
         assert_eq!(rows_limited, 32);
         assert!(rows_limited * 65_536 * 8 <= 16 << 20);
 
         // Without an explicit usable-memory cap, 512 MiB exceeds the 256 MiB alignment cap,
         // so alignment drops and the 64 MiB strip budget selects 128 rows.
-        let rows_unbounded = footprint_strip_rows(65_536, 1, 8, 0, Some(1_024), None);
+        let rows_unbounded = footprint_strip_rows(StripSizing {
+            cols: 65_536,
+            bands: 1,
+            value_size: 8,
+            mask_value_size: 0,
+            block_h: Some(1_024),
+            usable: None,
+        });
         assert_eq!(rows_unbounded, 128);
 
         // Moderate 60-band Float32 COG (1,440 px wide, 512-row tiles = 168.75 MiB <= 256 MiB) keeps block alignment.
-        let rows_cog = footprint_strip_rows(1_440, 60, 4, 0, Some(512), None);
+        let rows_cog = footprint_strip_rows(StripSizing {
+            cols: 1_440,
+            bands: 60,
+            value_size: 4,
+            mask_value_size: 0,
+            block_h: Some(512),
+            usable: None,
+        });
         assert_eq!(rows_cog, 512);
 
         // 8,192-wide U8 source (36 MiB block row at 4,608 rows) paired with an F64 lazy mask
         // (288 MiB block row, combined 324 MiB > 64 MiB under 256 MiB usable memory) must drop
         // source alignment so neither window exceeds the 16 MiB strip budget.
-        let rows_with_mask = footprint_strip_rows(8_192, 1, 1, 8, Some(4_608), Some(256 << 20));
+        let rows_with_mask = footprint_strip_rows(StripSizing {
+            cols: 8_192,
+            bands: 1,
+            value_size: 1,
+            mask_value_size: 8,
+            block_h: Some(4_608),
+            usable: Some(256 << 20),
+        });
         assert_eq!(rows_with_mask, 227);
         assert!(rows_with_mask * 8_192 * (1 + 8) <= 16 << 20);
     }
@@ -510,24 +551,34 @@ mod tests {
         let expected = footprint(&f64_ds, &FootprintOptions::default()).unwrap();
 
         let f64_path = dir.path().join("wide_tall_blocks_f64.tif");
-        let u8_path = dir.path().join("wide_tall_blocks_u8.tif");
-        let write_opts = crate::RasterWriteOptions {
+        let u8_small_blocks_path = dir.path().join("wide_small_blocks_u8.tif");
+        let tall_tile_opts = crate::RasterWriteOptions {
             creation_options: [("TILED", "YES"), ("BLOCKXSIZE", "256"), ("BLOCKYSIZE", "1024"), ("COMPRESS", "DEFLATE")]
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             ..Default::default()
         };
-        crate::write_raster_dataset(&f64_ds, f64_path.to_str().unwrap(), &write_opts).unwrap();
-        crate::write_raster_dataset(&u8_ds, u8_path.to_str().unwrap(), &write_opts).unwrap();
+        let small_strip_opts = crate::RasterWriteOptions {
+            creation_options: [("BLOCKYSIZE", "16"), ("COMPRESS", "DEFLATE")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&f64_ds, f64_path.to_str().unwrap(), &tall_tile_opts).unwrap();
+        crate::write_raster_dataset(&u8_ds, u8_small_blocks_path.to_str().unwrap(), &small_strip_opts).unwrap();
         drop(f64_ds);
         drop(u8_ds);
 
         let f64_str = f64_path.to_str().unwrap();
-        let u8_str = u8_path.to_str().unwrap();
-        // 1) F64 source alone: one 1,024-row block row is 32 MiB (> 24 MiB limit and > 16 MiB UNCHECKED).
-        // 2) U8 source (4 MiB block row, which fits alone) + F64 lazy mask (32 MiB block row):
-        //    the combined 36 MiB block row must also drop 1,024-row alignment so the mask window succeeds.
+        let u8_str = u8_small_blocks_path.to_str().unwrap();
+        // Under a 24 MiB usable-memory limit (1.5 MiB strip budget, 6 MiB max aligned block row):
+        // 1) F64 source with 1,024-row tiles has a 32 MiB block row, so open_raster is refused while
+        //    footprint_lazy drops block alignment and streams within budget.
+        // 2) U8 source with 16-row strips paired with the 1,024-row-tiled F64 lazy mask derives
+        //    combined alignment max(16, 1_024) = 1_024, sees 36 MiB > 6 MiB, drops alignment to
+        //    streamed 43-row windows, and succeeds without exceeding the memory limit.
         crate::dataset::fallible::with_usable_memory(Some(24 << 20), || {
             assert!(matches!(crate::open_raster(f64_str), Err(Error::ResourceLimit(_))));
             let mut lazy_f64 = crate::open_raster_lazy(f64_str).unwrap();
@@ -536,7 +587,9 @@ mod tests {
             assert_features_eq(&streamed, &expected);
 
             let mut lazy_u8_src = crate::open_raster_lazy(u8_str).unwrap();
+            assert_eq!(lazy_u8_src.row_alignment(), Some(16));
             let mut lazy_f64_mask = crate::open_raster_lazy(f64_str).unwrap();
+            assert_eq!(lazy_f64_mask.row_alignment(), Some(1_024));
             let streamed_masked =
                 footprint_lazy_with_mask(&mut lazy_u8_src, Some(&mut lazy_f64_mask), &FootprintOptions::default()).unwrap();
             assert_features_eq(&streamed_masked, &expected);

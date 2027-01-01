@@ -222,6 +222,102 @@ def compare_footprint(terrio: Path, source: Path, work: Path) -> None:
         )
 
 
+def compare_footprint_per_band_nodata(terrio: Path, source: Path, work: Path) -> None:
+    """Compare a two-band VRT stack whose bands declare distinct nodata values."""
+    src_ds = gdal.Open(str(source))
+    second_band = 2 if src_ds.RasterCount >= 2 else 1
+    src_ds = None
+
+    b1_path = work / f"{source.stem}-nd-b1.tif"
+    b2_path = work / f"{source.stem}-nd-b2.tif"
+    ds1 = gdal.Translate(
+        str(b1_path),
+        str(source),
+        format="GTiff",
+        bandList=[1],
+        outputType=gdal.GDT_Float32,
+    )
+    ds2 = gdal.Translate(
+        str(b2_path),
+        str(source),
+        format="GTiff",
+        bandList=[second_band],
+        outputType=gdal.GDT_Float32,
+    )
+    width, height = ds1.RasterXSize, ds1.RasterYSize
+
+    band1 = ds1.GetRasterBand(1)
+    v1 = band1.ReadAsArray()
+    band1.SetNoDataValue(-9999.0)
+    v1[:, width // 2 : width // 2 + 2] = -9999.0
+    # -1.0 is band 2's nodata, but valid in band 1.
+    v1[height // 4 : height // 4 + 4, width // 4 : width // 4 + 4] = -1.0
+    band1.WriteArray(v1)
+    band1 = None
+    ds1 = None
+
+    band2 = ds2.GetRasterBand(1)
+    v2 = band2.ReadAsArray()
+    band2.SetNoDataValue(-1.0)
+    v2[height // 2 : height // 2 + 4, width // 3 : width // 3 + 4] = -1.0
+    # -9999.0 is band 1's nodata, but valid in band 2.
+    v2[height // 3 : height // 3 + 4, (2 * width) // 3 : (2 * width) // 3 + 4] = -9999.0
+    band2.WriteArray(v2)
+    band2 = None
+    ds2 = None
+
+    stack = work / f"{source.stem}-per-band-nodata.vrt"
+    vrt_ds = gdal.BuildVRT(str(stack), [str(b1_path), str(b2_path)], separate=True)
+    assert vrt_ds.GetRasterBand(1).GetNoDataValue() == -9999.0
+    assert vrt_ds.GetRasterBand(2).GetNoDataValue() == -1.0
+    vrt_ds = None
+
+    for label, intersection, band in (
+        ("union", False, None),
+        ("intersection", True, None),
+        ("band2", False, 2),
+    ):
+        out = work / f"{stack.stem}-{label}.shp"
+        cli_args = ["--attribute", "label=survey=2026"]
+        if intersection:
+            cli_args.append("--intersection")
+        if band is not None:
+            cli_args.extend(["--band", str(band)])
+        run(terrio, "footprint", stack, out, *cli_args)
+        got = features(out)
+        gdal_kwargs = {
+            "format": "MEM",
+            "simplify": 0,
+            "maxPoints": "unlimited",
+            "combineBands": "intersection" if intersection else "union",
+        }
+        if band is not None:
+            gdal_kwargs["bands"] = [band]
+        ds = gdal.Footprint("", str(stack), **gdal_kwargs)
+        expected = list(ds.GetLayer(0))
+        assert len(got) == len(expected) == 1
+        actual_srs = ogr.Open(str(out))
+        assert (
+            actual_srs.GetLayer(0)
+            .GetSpatialRef()
+            .IsSame(ds.GetLayer(0).GetSpatialRef())
+        )
+        feature = got[0]
+        reference = expected[0]
+        assert feature["location"] == str(stack) == reference["location"]
+        assert feature["label"] == "survey=2026"
+        actual = feature.GetGeometryRef()
+        geometry = reference.GetGeometryRef()
+        assert actual.IsValid()
+        difference = actual.SymDifference(geometry).GetArea()
+        tolerance = max(1e-6, geometry.GetArea() * 1e-12)
+        assert difference <= tolerance, (stack.name, label, difference, tolerance)
+        print(
+            f"PASS {stack.name} footprint {label}: "
+            f"{len(got)} features; attributes/CRS identical; difference area {difference:.3g}"
+        )
+
+
 def traditional(srs):
     srs = srs.Clone()
     srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
@@ -311,11 +407,13 @@ def main() -> None:
         if args.only_footprint:
             for name in ("dem.tif", "landsat.tif"):
                 compare_footprint(terrio, data / name, work)
+            compare_footprint_per_band_nodata(terrio, data / "landsat.tif", work)
             return
         for name in ("countries.geojson", "cables.geojson", "TN_Counties.geojson"):
             compare_geometry(terrio, data / name, work)
         for name in ("dem.tif", "landsat.tif"):
             compare_footprint(terrio, data / name, work)
+        compare_footprint_per_band_nodata(terrio, data / "landsat.tif", work)
         compare_sample(
             terrio,
             [data / name for name in ("dem.tif", "landsat.tif", "nlcd_knoxville.tif")],

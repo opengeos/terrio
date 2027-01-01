@@ -491,7 +491,14 @@ fn footprint_lazy_fetches_only_selected_band_tiles_from_remote_band_interleaved_
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
                     && let Some((a, b)) = v.trim().split_once('-')
                 {
-                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                    if let Ok(sfx) = b.parse::<usize>()
+                        && a.is_empty()
+                    {
+                        range = Some((bytes.len().saturating_sub(sfx), bytes.len() - 1));
+                    } else if let Ok(start) = a.parse::<usize>() {
+                        let end = b.parse::<usize>().unwrap_or(bytes.len() - 1);
+                        range = Some((start, end));
+                    }
                 }
             }
             let (a, b) = range.unwrap_or((0, bytes.len() - 1));

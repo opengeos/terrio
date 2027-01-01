@@ -4606,12 +4606,11 @@ def suite_analysis_bindings(ctx):
 
 
 def suite_footprint(ctx):
-    """Source attributes and multipart/singlepart footprints on real rasters."""
+    """Source attributes, per-band nodata stacks and multipart/singlepart footprints on real rasters."""
     suite = Suite(
         "footprint", "Raster footprints", "GDAL Footprint and OGR",
-        "DEM and Landsat footprints with added nodata gaps, union/intersection and multipart/singlepart, "
-        "written as Shapefiles. Feature counts, source paths, custom text and CRS must match; "
-        "symmetric-difference area <= max(1e-6, reference area * 1e-12).",
+        "DEM and Landsat footprints with added nodata gaps, two-band stacks with distinct per-band nodata values "
+        "(union, intersection and single-band) and multipart/singlepart Shapefiles; attributes, CRS and area <= max(1e-6, ref * 1e-12).",
     )
     if missing_modules("osgeo"):
         suite.skipped = "needs osgeo"
@@ -4623,7 +4622,7 @@ def suite_footprint(ctx):
     for line in out.splitlines():
         if line.startswith("PASS "):
             suite.cases.append(Case("footprint", line[5:].split(":", 1)[0], TOLERANCE, line.split(":", 1)[1].strip()))
-    if code != 0 or len(suite.cases) != 8:
+    if code != 0 or len(suite.cases) != 11:
         suite.error = tail(err or out)
     return suite
 
