@@ -92,18 +92,29 @@ pub fn unscale(ds: &RasterDataset, o: &UnscaleOptions) -> Result<RasterDataset> 
         });
     }
     let mut out = super::derived(ds, data, nbands)?;
-    clear_packing(&mut out);
-    out.band_metadata = (0..nbands)
+    let mut profile = ds.profile().derive_for_type_cast(ds.raster.data_type, dst);
+    profile.strip_band_statistics();
+    profile.clear_color_tables();
+    profile.metadata_domains.clear();
+    profile.band_metadata = (0..nbands)
         .map(|b| {
-            let mut m = ds.band_metadata.get(b).cloned().unwrap_or_default();
+            let mut m = profile.band_metadata.get(b).cloned().unwrap_or_default();
             m.scale = None;
             m.offset = None;
-            m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
             m
         })
         .collect();
-    copy_nodata(ds, &mut out);
-    Ok(out)
+    if ds.band_nodata.is_empty() {
+        profile.has_nodata = ds.nodata().is_some();
+        profile.nodata = ds.nodata().unwrap_or(out.raster.nodata);
+        profile.band_nodata.clear();
+    } else {
+        let nds: Vec<Option<f64>> = (1..=ds.raster.bands).map(|b| ds.band_nodata(b)).collect();
+        profile.set_band_nodata(nds, out.raster.nodata);
+    }
+    profile.apply_same_grid_to(&mut out);
+    clear_packing(&mut out);
+    Ok(out.unreferenced_as(ds))
 }
 
 /// Converts each computed sample directly into its final typed band slot.
@@ -154,13 +165,6 @@ pub fn band_scale_offset(ds: &RasterDataset, band: usize) -> (f64, f64) {
     let scale = meta.and_then(|m| m.scale).or_else(|| internal("SCALE")).unwrap_or(1.0);
     let offset = meta.and_then(|m| m.offset).or_else(|| internal("OFFSET")).unwrap_or(0.0);
     (scale, offset)
-}
-
-/// Gives `out` the nodata values of `ds`'s bands.
-fn copy_nodata(ds: &RasterDataset, out: &mut RasterDataset) {
-    out.has_nodata = ds.nodata().is_some();
-    out.raster.nodata = ds.nodata().unwrap_or(out.raster.nodata);
-    out.band_nodata = if ds.band_nodata.is_empty() { Vec::new() } else { (1..=ds.raster.bands).map(|b| ds.band_nodata(b)).collect() };
 }
 
 /// Options for [`nodata_to_alpha`].
@@ -223,13 +227,17 @@ pub fn nodata_to_alpha(ds: &RasterDataset, o: &NodataToAlphaOptions) -> Result<R
     }
     let data = with_alpha!(U8: u8, I8: i8, U16: u16, I16: i16, U32: u32, I32: i32, U64: u64, I64: i64, F32: f32, F64: f64);
     let mut out = super::derived(ds, data, nbands + 1)?;
-    out.band_metadata = (0..nbands).map(|b| ds.band_metadata.get(b).cloned().unwrap_or_default()).collect();
+    let mut profile = ds.profile().preserve_for_copy();
+    profile.clear_nodata();
+    profile.metadata_domains.clear();
+    profile.band_metadata = (0..nbands).map(|b| profile.band_metadata.get(b).cloned().unwrap_or_default()).collect();
     // Unrelated metadata (such as scale/offset) must not hide a driver's default color.
-    for (b, metadata) in out.band_metadata.iter_mut().enumerate() {
+    for (b, metadata) in profile.band_metadata.iter_mut().enumerate() {
         metadata.color_interp.get_or_insert_with(|| ds.band_color_interp(b + 1).to_string());
     }
-    out.band_metadata.push(crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() });
-    Ok(out)
+    profile.band_metadata.push(crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() });
+    profile.apply_same_grid_to(&mut out);
+    Ok(out.unreferenced_as(ds))
 }
 
 /// A value read by `strtod` from the start of `s`: the value and the number of bytes read, or
@@ -630,14 +638,27 @@ pub fn reclassify(ds: &RasterDataset, o: &ReclassifyOptions) -> Result<RasterDat
         }
     }
     let mut out = super::derived(ds, data, r.bands)?;
-    clear_packing(&mut out);
+    let mut profile = ds.profile().derive_for_type_cast(ds.raster.data_type, dst);
+    profile.clear_color_tables();
+    profile.metadata_domains.clear();
     // GDAL's derived bands carry nodata values only: no color table, descriptions or scales.
     // Its GeoTIFFs then call several bands Undefined, and a single band Gray.
-    if r.bands > 1 {
-        out.band_metadata = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; r.bands];
+    profile.band_metadata = if r.bands > 1 {
+        vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; r.bands]
+    } else {
+        Vec::new()
+    };
+    if ds.band_nodata.is_empty() {
+        profile.has_nodata = ds.nodata().is_some();
+        profile.nodata = ds.nodata().unwrap_or(out.raster.nodata);
+        profile.band_nodata.clear();
+    } else {
+        let nds: Vec<Option<f64>> = (1..=ds.raster.bands).map(|b| ds.band_nodata(b)).collect();
+        profile.set_band_nodata(nds, out.raster.nodata);
     }
-    copy_nodata(ds, &mut out);
-    Ok(out)
+    profile.apply_same_grid_to(&mut out);
+    clear_packing(&mut out);
+    Ok(out.unreferenced_as(ds))
 }
 
 #[cfg(test)]

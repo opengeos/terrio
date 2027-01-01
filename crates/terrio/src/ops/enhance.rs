@@ -210,23 +210,24 @@ fn check(luts: &[BandLut], bands: usize, o: &EnhanceOptions) -> Result<()> {
 fn header(src: &RasterDataset, o: &EnhanceOptions) -> Result<RasterDataset> {
     let bands = src.band_count();
     let mut out = super::raster_header(super::Grid::of(&src.raster), o.output_type, bands, None, &src.crs())?;
-    if let Some(gt) = src.affine {
-        out.set_geo_transform(gt);
-    }
-    out.gcps = src.gcps.clone();
-    out.raster.metadata = src.raster.metadata.iter().filter(|(k, _)| !k.starts_with("STATISTICS_")).cloned().collect();
+    let mut profile = src.profile().derive_for_type_cast(src.raster.data_type, o.output_type);
+    profile.strip_statistics();
+    profile.clear_color_tables();
+    profile.metadata_domains.clear();
     let same = src.raster.data_type == o.output_type;
-    out.band_nodata = (1..=bands).map(|b| src.band_nodata(b).filter(|_| same)).collect();
-    out.has_nodata = out.band_nodata.first().copied().flatten().is_some();
-    if let Some(nd) = out.band_nodata.first().copied().flatten() {
-        out.raster.nodata = nd;
+    let band_nodata: Vec<Option<f64>> = (1..=bands).map(|b| src.band_nodata(b).filter(|_| same)).collect();
+    profile.set_band_nodata(band_nodata, out.raster.nodata);
+    if !same {
+        profile.integer_nodata = None;
+        profile.band_integer_nodata.clear();
     }
-    out.band_metadata = (0..bands)
+    profile.band_metadata = (0..bands)
         .map(|b| {
-            let m = src.band_metadata.get(b).cloned().unwrap_or_default();
+            let m = profile.band_metadata.get(b).cloned().unwrap_or_default();
             crate::BandMetadata { description: m.description, color_interp: m.color_interp, ..Default::default() }
         })
         .collect();
+    profile.apply_same_grid_to(&mut out);
     Ok(out.unreferenced_as(src))
 }
 

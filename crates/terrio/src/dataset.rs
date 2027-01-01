@@ -175,14 +175,21 @@ impl Geolocation {
     }
 }
 
-/// Unified metadata carrier for a [`RasterDataset`]'s band/domain/GCP/palette properties.
+/// Unified metadata carrier for a [`RasterDataset`]'s sidecar properties.
 ///
-/// Centralizes per-band nodata, band metadata, color tables, metadata domains, GCPs,
-/// and complex-band layout so operations derive and apply output metadata explicitly
-/// rather than rebuilding fields piecemeal. Every field stored here is written back by
-/// [`RasterProfile::apply_to`].
-#[derive(Debug, Clone, Default)]
+/// Centralizes driver, nodata (shared, per-band, and exact 64-bit integer), band metadata,
+/// per-band color tables, dataset/non-default metadata domains, GCPs, georeferencing
+/// (`affine`, `geotransform_present`, `geolocation`), complex-band layout, and optional
+/// per-dataset validity masks so operations derive and apply output metadata explicitly
+/// rather than rebuilding fields piecemeal.
+#[derive(Debug, Clone)]
 pub(crate) struct RasterProfile {
+    /// Source raster driver.
+    pub(crate) driver: RasterDriver,
+    /// Whether the dataset declares a shared nodata value.
+    pub(crate) has_nodata: bool,
+    /// Shared nodata value carried on `Raster::nodata`.
+    pub(crate) nodata: f64,
     /// Per-band nodata values in band order (empty when shared nodata applies).
     pub(crate) band_nodata: Vec<Option<f64>>,
     /// Dataset-wide exact 64-bit integer nodata (when shared nodata applies).
@@ -193,34 +200,82 @@ pub(crate) struct RasterProfile {
     pub(crate) band_metadata: Vec<BandMetadata>,
     /// Ground control points in the raster CRS.
     pub(crate) gcps: Vec<Gcp>,
+    /// Non-north-up affine geotransform, when present.
+    pub(crate) affine: Option<[f64; 6]>,
+    /// Explicit presence/absence of a source geotransform.
+    pub(crate) geotransform_present: Option<bool>,
     /// Whether the raster stores complex bands as real/imaginary pairs.
     pub(crate) complex: bool,
+    /// Geolocation arrays metadata, when present.
+    pub(crate) geolocation: Option<Geolocation>,
     /// Non-default metadata domains (such as per-band `IMAGE_STRUCTURE/NBITS`).
     pub(crate) metadata_domains: Vec<MetadataDomain>,
     /// Band 1 RGBA color table entries from index 0.
     pub(crate) color_table: Vec<[u8; 4]>,
+    /// Dataset default-domain metadata items (`Raster::metadata`).
+    pub(crate) dataset_metadata: Vec<(String, String)>,
+    /// Optional per-dataset validity mask (`GMF_PER_DATASET`, 0 = invalid, 255 = valid).
+    pub(crate) dataset_mask: Option<Vec<u8>>,
+}
+
+impl Default for RasterProfile {
+    fn default() -> Self {
+        Self {
+            driver: RasterDriver::GTiff,
+            has_nodata: false,
+            nodata: -9999.0,
+            band_nodata: Vec::new(),
+            integer_nodata: None,
+            band_integer_nodata: Vec::new(),
+            band_metadata: Vec::new(),
+            gcps: Vec::new(),
+            affine: None,
+            geotransform_present: None,
+            complex: false,
+            geolocation: None,
+            metadata_domains: Vec::new(),
+            color_table: Vec::new(),
+            dataset_metadata: Vec::new(),
+            dataset_mask: None,
+        }
+    }
 }
 
 impl RasterProfile {
+    /// Preserves all sidecar metadata for a full-grid, same-type copy of a dataset.
+    pub(crate) fn preserve_for_copy(&self) -> Self {
+        self.clone()
+    }
+
     /// Derives metadata for a 1-based band subset `bands` (such as `translate -b`).
     ///
-    /// Renumbers per-band nodata, band metadata, color tables, and per-band
-    /// `IMAGE_STRUCTURE/NBITS` (dropping unrelated source domains), preserving the invariant
-    /// that band 1's color table lives in [`Self::color_table`] and bands 2+ live in
-    /// [`BandMetadata::color_table`], and clears `complex` because band selection can split
-    /// real/imaginary pairs.
+    /// Renumbers per-band nodata, exact integer nodata, band metadata, color tables,
+    /// band-scoped dataset metadata items, and per-band `IMAGE_STRUCTURE/NBITS` (dropping
+    /// unrelated source domains), preserving the invariant that band 1's color table lives
+    /// in [`Self::color_table`] and bands 2+ live in [`BandMetadata::color_table`], and
+    /// clears `complex` because band selection can split real/imaginary pairs.
     pub(crate) fn derive_for_band_subset(&self, bands: &[usize]) -> Self {
         let band_nodata = if self.band_nodata.is_empty() {
             Vec::new()
         } else {
             bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_nodata.get(i).copied().flatten())).collect()
         };
+        let (has_nodata, nodata) = if band_nodata.is_empty() {
+            (self.has_nodata, self.nodata)
+        } else {
+            let first = band_nodata.first().copied().flatten();
+            (first.is_some(), first.unwrap_or(self.nodata))
+        };
         let band_integer_nodata = if self.band_integer_nodata.is_empty() {
             Vec::new()
         } else {
             bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_integer_nodata.get(i).copied().flatten())).collect()
         };
-        let integer_nodata = if self.band_nodata.is_empty() { self.integer_nodata } else { None };
+        let integer_nodata = if self.band_nodata.is_empty() {
+            self.integer_nodata
+        } else {
+            band_integer_nodata.first().copied().flatten()
+        };
         let mut band_metadata = if self.band_metadata.is_empty() {
             Vec::new()
         } else {
@@ -251,15 +306,24 @@ impl RasterProfile {
             }
         }
         let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        let dataset_metadata = crate::ops::translate::select_band_items(&self.dataset_metadata, bands);
         Self {
+            driver: self.driver,
+            has_nodata,
+            nodata,
             band_nodata,
             integer_nodata,
             band_integer_nodata,
             band_metadata,
             gcps: self.gcps.clone(),
+            affine: self.affine,
+            geotransform_present: self.geotransform_present,
             complex: false,
+            geolocation: self.geolocation.clone(),
             metadata_domains,
             color_table,
+            dataset_metadata,
+            dataset_mask: self.dataset_mask.clone(),
         }
     }
 
@@ -279,15 +343,109 @@ impl RasterProfile {
         };
         let metadata_domains = selected_nbits(&self.metadata_domains, bands);
         Self {
+            driver: self.driver,
+            has_nodata: self.has_nodata,
+            nodata: self.nodata,
             band_nodata: self.band_nodata.clone(),
             integer_nodata: self.integer_nodata,
             band_integer_nodata: self.band_integer_nodata.clone(),
             band_metadata,
             gcps: self.gcps.clone(),
+            affine: self.affine,
+            geotransform_present: self.geotransform_present,
             complex,
+            geolocation: self.geolocation.clone(),
             metadata_domains,
             color_table: self.color_table.clone(),
+            dataset_metadata: self.dataset_metadata.clone(),
+            dataset_mask: self.dataset_mask.clone(),
         }
+    }
+
+    /// Derives metadata for a spatial crop or pixel-window resize: strips stale statistics,
+    /// shifts and scales GCPs (or clears them when `!keep_gcps`), shifts geolocation offsets
+    /// on pure crops (clearing them on rescaling), and drops the uncropped dataset mask.
+    pub(crate) fn derive_for_crop(&self, x_off: f64, y_off: f64, x_scale: f64, y_scale: f64, keep_gcps: bool) -> Self {
+        let mut out = self.clone();
+        out.strip_statistics();
+        out.gcps = if keep_gcps {
+            self.gcps
+                .iter()
+                .cloned()
+                .map(|mut g| {
+                    g.pixel = (g.pixel - x_off) * x_scale;
+                    g.line = (g.line - y_off) * y_scale;
+                    g
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if (x_scale - 1.0).abs() <= f64::EPSILON && (y_scale - 1.0).abs() <= f64::EPSILON {
+            if let Some(geoloc) = &mut out.geolocation {
+                geoloc.pixel_offset -= x_off;
+                geoloc.line_offset -= y_off;
+            }
+        } else {
+            out.geolocation = None;
+        }
+        out.dataset_mask = None;
+        out
+    }
+
+    /// Derives metadata for a warped/reprojected output: clears source GCPs, geolocation arrays,
+    /// source affine/geotransform flags, `NBITS` packing domains, exact integer nodata, and
+    /// stale statistics; drops source `.prj` text when `reprojected` is true; retains color
+    /// tables only when `keep_color_table` is true and `out_type` is `U8` or `U16`.
+    pub(crate) fn derive_for_warp(&self, out_type: crate::raster::DataType, reprojected: bool, keep_color_table: bool) -> Self {
+        use crate::raster::DataType::{F32, F64, I16, I32, U8, U16};
+        let mut out = self.clone();
+        out.strip_statistics();
+        out.gcps.clear();
+        out.geolocation = None;
+        out.affine = None;
+        out.geotransform_present = None;
+        out.metadata_domains.clear();
+        out.integer_nodata = None;
+        out.band_integer_nodata.clear();
+        out.dataset_mask = None;
+        if reprojected {
+            out.dataset_metadata.retain(|(k, _)| !k.ends_with("_prj_text"));
+        }
+        if !keep_color_table || !matches!(out_type, U8 | U16) {
+            out.clear_color_tables();
+        }
+        if out.complex && !matches!(out_type, I16 | I32 | F32 | F64) {
+            out.complex = false;
+        }
+        out
+    }
+
+    /// Derives metadata for a pixel data-type cast from `src_type` to `out_type`.
+    ///
+    /// When the type changes, strips stale statistics, clears color tables (converting
+    /// `Palette` to `Gray`), clears `NBITS` packing domains and exact 64-bit integer nodata,
+    /// and clears `complex` if `out_type` cannot hold complex components.
+    pub(crate) fn derive_for_type_cast(&self, src_type: crate::raster::DataType, out_type: crate::raster::DataType) -> Self {
+        use crate::raster::DataType::{F32, F64, I16, I32};
+        let mut out = self.clone();
+        if out_type != src_type {
+            out.strip_statistics();
+            out.clear_color_tables();
+            out.metadata_domains.clear();
+            out.integer_nodata = None;
+            out.band_integer_nodata.clear();
+            if out.complex && !matches!(out_type, I16 | I32 | F32 | F64) {
+                out.complex = false;
+            }
+        }
+        out
+    }
+
+    /// Strips stale `STATISTICS_*` items from both dataset and per-band metadata.
+    pub(crate) fn strip_statistics(&mut self) {
+        self.dataset_metadata.retain(|(k, _)| !k.starts_with("STATISTICS_"));
+        strip_band_statistics(&mut self.band_metadata);
     }
 
     /// Strips stale `STATISTICS_*` items from per-band metadata.
@@ -306,16 +464,52 @@ impl RasterProfile {
         }
     }
 
-    /// Applies derived band/domain/GCP/color-table metadata onto an output [`RasterDataset`].
+    /// Replaces per-band nodata and keeps `has_nodata` and `nodata` synchronized.
+    pub(crate) fn set_band_nodata(&mut self, band_nodata: Vec<Option<f64>>, fallback: f64) {
+        let first = band_nodata.first().copied().flatten();
+        self.has_nodata = first.is_some();
+        self.nodata = first.unwrap_or(fallback);
+        self.band_nodata = band_nodata;
+    }
+
+    /// Clears all nodata declarations on the profile.
+    pub(crate) fn clear_nodata(&mut self) {
+        self.has_nodata = false;
+        self.band_nodata.clear();
+        self.integer_nodata = None;
+        self.band_integer_nodata.clear();
+    }
+
+    /// Applies derived band/domain/GCP/nodata/color-table metadata onto an output
+    /// [`RasterDataset`] whose grid (`affine`, `geotransform_present`) was already set by the
+    /// operation.
     pub(crate) fn apply_to(self, ds: &mut RasterDataset) {
+        ds.driver = self.driver;
         ds.complex = self.complex;
         ds.band_metadata = self.band_metadata;
         ds.color_table = self.color_table;
         ds.metadata_domains = self.metadata_domains;
         ds.gcps = self.gcps;
+        ds.has_nodata = self.has_nodata;
+        ds.raster.nodata = self.nodata;
         ds.band_nodata = self.band_nodata;
         ds.integer_nodata = self.integer_nodata;
         ds.band_integer_nodata = self.band_integer_nodata;
+    }
+
+    /// Applies all profile fields—including georeferencing (`affine`, `geotransform_present`,
+    /// `geolocation`) and dataset default-domain metadata—onto a same-grid output
+    /// [`RasterDataset`].
+    pub(crate) fn apply_same_grid_to(self, ds: &mut RasterDataset) {
+        let affine = self.affine;
+        let geotransform_present = self.geotransform_present;
+        let geolocation = self.geolocation.clone();
+        let dataset_metadata = self.dataset_metadata.clone();
+        self.apply_to(ds);
+        ds.affine = affine;
+        ds.geotransform_present = geotransform_present;
+        ds.geolocation = geolocation;
+        ds.raster.metadata = dataset_metadata;
     }
 }
 
@@ -335,17 +529,25 @@ fn strip_band_statistics(bands: &mut [BandMetadata]) {
 }
 
 impl RasterDataset {
-    /// Extracts this dataset's band/domain/GCP/palette metadata into a [`RasterProfile`].
+    /// Extracts this dataset's sidecar metadata into a [`RasterProfile`].
     pub(crate) fn profile(&self) -> RasterProfile {
         RasterProfile {
+            driver: self.driver,
+            has_nodata: self.has_nodata,
+            nodata: self.raster.nodata,
             band_nodata: self.band_nodata.clone(),
             integer_nodata: self.integer_nodata,
             band_integer_nodata: self.band_integer_nodata.clone(),
             band_metadata: self.band_metadata.clone(),
             gcps: self.gcps.clone(),
+            affine: self.affine,
+            geotransform_present: self.geotransform_present,
             complex: self.complex,
+            geolocation: self.geolocation.clone(),
             metadata_domains: self.metadata_domains.clone(),
             color_table: self.color_table.clone(),
+            dataset_metadata: self.raster.metadata.clone(),
+            dataset_mask: None,
         }
     }
 
@@ -5468,6 +5670,77 @@ mod raster_profile_tests {
         assert_eq!(retyped.band_metadata.len(), 2);
         assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
         assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
+    }
+
+    #[test]
+    fn preserve_for_copy_crop_warp_and_type_cast_derive_sidecars_consistently() {
+        let mut ds = sample_dataset();
+        ds.driver = RasterDriver::Cog;
+        ds.affine = Some([10.0, 1.0, 0.2, 20.0, 0.1, -1.0]);
+        ds.geotransform_present = Some(true);
+        ds.gcps = vec![Gcp { id: "1".into(), info: String::new(), pixel: 10.0, line: 20.0, x: 100.0, y: 200.0, z: 0.0 }];
+        ds.geolocation = Some(Geolocation {
+            srs: "EPSG:4326".into(),
+            x_dataset: "lon.tif".into(),
+            x_band: 1,
+            y_dataset: "lat.tif".into(),
+            y_band: 1,
+            pixel_offset: 5.0,
+            pixel_step: 1.0,
+            line_offset: 8.0,
+            line_step: 1.0,
+            pixel_center: false,
+        });
+        ds.raster.metadata = vec![
+            ("STATISTICS_MEAN".into(), "42".into()),
+            ("AREA_OR_POINT".into(), "Area".into()),
+            ("foo_prj_text".into(), "GEOGCS[...]".into()),
+        ];
+        ds.integer_nodata = Some(0);
+        ds.band_integer_nodata = vec![Some(0), Some(255)];
+
+        let mut profile = ds.profile();
+        profile.dataset_mask = Some(vec![255; 4]);
+
+        let copied = profile.preserve_for_copy();
+        assert_eq!(copied.driver, RasterDriver::Cog);
+        assert_eq!(copied.affine, ds.affine);
+        assert_eq!(copied.dataset_mask.as_deref(), Some(&[255u8; 4][..]));
+
+        let cropped = profile.derive_for_crop(2.0, 4.0, 1.0, 1.0, true);
+        assert_eq!(cropped.gcps[0].pixel, 8.0);
+        assert_eq!(cropped.gcps[0].line, 16.0);
+        assert_eq!(cropped.geolocation.as_ref().unwrap().pixel_offset, 3.0);
+        assert_eq!(cropped.geolocation.as_ref().unwrap().line_offset, 4.0);
+        assert!(cropped.dataset_mask.is_none());
+        assert!(!cropped.dataset_metadata.iter().any(|(k, _)| k.starts_with("STATISTICS_")));
+        assert!(!cropped.band_metadata[0].items.iter().any(|(k, _)| k.starts_with("STATISTICS_")));
+
+        let scaled_crop = profile.derive_for_crop(2.0, 4.0, 0.5, 0.5, true);
+        assert_eq!(scaled_crop.gcps[0].pixel, 4.0);
+        assert_eq!(scaled_crop.gcps[0].line, 8.0);
+        assert!(scaled_crop.geolocation.is_none());
+
+        let warped = profile.derive_for_warp(DataType::F32, true, true);
+        assert!(warped.gcps.is_empty());
+        assert!(warped.geolocation.is_none());
+        assert!(warped.affine.is_none());
+        assert!(warped.metadata_domains.is_empty());
+        assert!(warped.color_table.is_empty());
+        assert!(warped.integer_nodata.is_none());
+        assert!(!warped.dataset_metadata.iter().any(|(k, _)| k.ends_with("_prj_text")));
+        assert!(warped.dataset_metadata.iter().any(|(k, _)| k == "AREA_OR_POINT"));
+
+        let warped_u8 = profile.derive_for_warp(DataType::U8, false, true);
+        assert_eq!(warped_u8.color_table, ds.color_table);
+
+        let cast = profile.derive_for_type_cast(DataType::U8, DataType::F32);
+        assert!(cast.color_table.is_empty());
+        assert_eq!(cast.band_metadata[0].color_interp.as_deref(), Some("Gray"));
+        assert!(cast.metadata_domains.is_empty());
+        assert!(cast.integer_nodata.is_none());
+        assert!(cast.band_integer_nodata.is_empty());
+        assert!(!cast.dataset_metadata.iter().any(|(k, _)| k.starts_with("STATISTICS_")));
     }
 
     #[test]

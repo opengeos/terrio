@@ -3169,16 +3169,18 @@ fn warp_reader_selected(
     let effective_type = o.output_type.or(working).unwrap_or(header.raster.data_type);
     let valid_complex_type = is_complex_component(effective_type) && working.is_none_or(is_complex_component);
     if let Some(bands) = selection {
-        header.band_nodata = bands.iter().map(|b| header.band_nodata(*b)).collect();
-        header.has_nodata = header.band_nodata[0].is_some();
-        header.raster.nodata = header.band_nodata[0].unwrap_or(-9999.);
+        let mut profile = if header.complex {
+            let mut p = header.profile().derive_for_complex_subset(bands, effective_type);
+            p.complex = p.complex && working.is_none_or(is_complex_component);
+            p
+        } else {
+            header.profile().derive_for_band_subset(bands)
+        };
+        let band_nodata: Vec<Option<f64>> = bands.iter().map(|b| header.band_nodata(*b)).collect();
+        profile.set_band_nodata(band_nodata, -9999.);
         header.raster.bands = bands.len();
         header.raster.data = RasterData::new_filled(header.raster.data_type, 0, 0.);
-        if header.complex {
-            header.complex = valid_complex_type
-                && bands.len().is_multiple_of(2)
-                && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
-        }
+        profile.apply_to(&mut header);
     } else if header.complex && !valid_complex_type {
         header.complex = false;
     }

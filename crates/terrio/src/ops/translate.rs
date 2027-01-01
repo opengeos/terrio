@@ -432,7 +432,7 @@ fn internal_packing_item(key: &str) -> Option<(usize, &str)> {
 /// The dataset `items` of a source for an output that has its `bands` (from 1): the `BAND_<n>#<key>`
 /// and internal `TERRIO#BAND_<n>_SCALE`/`OFFSET` items, which describe a band, are numbered by the
 /// output's bands, and those of other bands left out.
-pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> Vec<(String, String)> {
+pub(crate) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> Vec<(String, String)> {
     let mut outputs = std::collections::HashMap::<usize, Vec<usize>>::new();
     for (i, band) in bands.iter().enumerate() {
         outputs.entry(*band).or_default().push(i + 1);
@@ -796,6 +796,7 @@ fn translate_pixels(
     } else {
         ds.profile().derive_for_complex_subset(&bands, out_type)
     };
+    profile = profile.derive_for_type_cast(r.data_type, out_type);
     let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
     if !retain_color_tables {
         profile.clear_color_tables();
@@ -825,32 +826,18 @@ fn translate_pixels(
         profile.metadata_domains.clear();
     }
 
-    if win != (0., 0., w, h)
-        || ow != full_cols
-        || oh != full_rows
-        || out_type != r.data_type
-        || o.scale.is_some()
-        || o.exponent.is_some()
-        || o.assign_nodata.is_some()
-    {
+    let cropped_or_scaled = win != (0., 0., w, h) || ow != full_cols || oh != full_rows;
+    let keep_gcps = o.assign_ullr.is_none();
+    if cropped_or_scaled {
+        profile.gcps = whole.gcps.clone();
+        profile = profile.derive_for_crop(win.0, win.1, ow as f64 / win.2, oh as f64 / win.3, keep_gcps);
+    } else {
+        profile.gcps = if keep_gcps { whole.gcps.clone() } else { Vec::new() };
+    }
+    if o.scale.is_some() || o.exponent.is_some() || o.assign_nodata.is_some() {
         profile.strip_band_statistics();
     }
-
-    profile.gcps = if o.assign_ullr.is_none() {
-        whole
-            .gcps
-            .iter()
-            .cloned()
-            .map(|mut g| {
-                g.pixel = (g.pixel - win.0) * ow as f64 / win.2;
-                g.line = (g.line - win.1) * oh as f64 / win.3;
-                g
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    profile.band_nodata = out_nodata;
+    profile.set_band_nodata(out_nodata, res.raster.nodata);
     if o.assign_nodata.is_some() || out_type != r.data_type || o.scale.is_some() || o.exponent.is_some() || !nearest {
         profile.integer_nodata = None;
         profile.band_integer_nodata.clear();
@@ -862,7 +849,6 @@ fn translate_pixels(
     // selected.
     res.raster.metadata = translated_items(ds, o, win, (full_cols, full_rows), &bands, overview);
     profile.apply_to(&mut res);
-    res.driver = ds.driver;
     Ok(if o.assign_ullr.is_none() { res.unreferenced_as(ds) } else { res })
 }
 
@@ -1607,40 +1593,37 @@ impl LazyRead {
         }
         // A whole read keeps the source's band statistics, unless the values change.
         if self.whole {
-            header.band_metadata = src.bands_metadata(&self.read.bands);
-            if self.values.output_type.is_some_and(|t| t != src.data_type()) || self.values.assign_nodata.is_some() {
-                for band in &mut header.band_metadata {
-                    band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
-                }
+            let out_type = self.values.output_type.unwrap_or(src.data_type());
+            let mut profile = src.header().profile().derive_for_band_subset(&self.read.bands);
+            profile.band_metadata = src.bands_metadata(&self.read.bands);
+            profile = profile.derive_for_type_cast(src.data_type(), out_type);
+            if self.values.assign_nodata.is_some() {
+                profile.strip_band_statistics();
             }
             if retains_color_tables(
                 src.data_type(),
-                self.values.output_type.unwrap_or(src.data_type()),
+                out_type,
                 self.values.scale.is_some(),
                 self.values.exponent.is_some(),
                 self.read.resampling == Resampling::Nearest,
                 src.is_complex(),
             ) {
                 if let Some(&first_band) = self.read.bands.first() {
-                    header.color_table = src.band_color_table(first_band).to_vec();
+                    profile.color_table = src.band_color_table(first_band).to_vec();
                 }
-                if let Some(first) = header.band_metadata.first_mut() {
+                if let Some(first) = profile.band_metadata.first_mut() {
                     first.color_table.clear();
                 }
                 for (out_idx, &src_band) in self.read.bands.iter().enumerate().skip(1) {
-                    if let Some(md) = header.band_metadata.get_mut(out_idx) {
+                    if let Some(md) = profile.band_metadata.get_mut(out_idx) {
                         md.color_table = src.band_color_table(src_band).to_vec();
                     }
                 }
             } else {
-                header.color_table.clear();
-                for band in &mut header.band_metadata {
-                    band.color_table.clear();
-                    if band.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("Palette")) {
-                        band.color_interp = Some("Gray".into());
-                    }
-                }
+                profile.clear_color_tables();
             }
+            header.band_metadata = profile.band_metadata;
+            header.color_table = profile.color_table;
         }
         header
     }

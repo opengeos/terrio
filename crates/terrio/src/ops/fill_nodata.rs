@@ -128,10 +128,17 @@ pub(super) fn valid_pixels(ds: &RasterDataset, band: usize, mask: Option<&[u8]>)
 /// the band's own type, also its color interpretation, color table, categories and attribute table.
 pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData, classes: bool) -> Result<RasterDataset> {
     let mut out = super::derived(ds, data, 1)?;
-    out.raster.metadata = super::translate::select_band_items(&ds.raster.metadata, &[band]);
+    let mut profile = ds.profile().derive_for_band_subset(&[band]);
+    profile.strip_band_statistics();
     let nodata = ds.band_nodata(band);
-    out.has_nodata = nodata.is_some();
-    out.raster.nodata = nodata.unwrap_or(ds.raster.nodata);
+    profile.has_nodata = nodata.is_some();
+    profile.nodata = nodata.unwrap_or(ds.raster.nodata);
+    profile.band_nodata.clear();
+    profile.integer_nodata = ds.band_integer_nodata(band);
+    profile.band_integer_nodata.clear();
+    if !classes {
+        profile.color_table.clear();
+    }
     if let Some(m) = ds.band_metadata.get(band - 1) {
         let mut kept = crate::BandMetadata {
             description: m.description.clone(),
@@ -146,12 +153,12 @@ pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData, cla
             kept.categories.clone_from(&m.categories);
             kept.rat.clone_from(&m.rat);
         }
-        out.band_metadata = vec![kept];
+        profile.band_metadata = vec![kept];
+    } else {
+        profile.band_metadata.clear();
     }
-    if classes {
-        out.color_table = ds.band_color_table(band).to_vec();
-    }
-    Ok(out)
+    profile.apply_same_grid_to(&mut out);
+    Ok(out.unreferenced_as(ds))
 }
 
 fn check_options(complex: bool, cols: usize, rows: usize, bands: usize, o: &FillNodataOptions<'_>) -> Result<()> {

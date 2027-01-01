@@ -395,15 +395,7 @@ fn select_source_bands(ds: &RasterDataset, bands: &[usize]) -> Result<RasterData
     let mut selected = ds.clone();
     selected.raster.bands = bands.len();
     selected.raster.data = data;
-    let profile = ds.profile().derive_for_band_subset(bands);
-    if profile.band_nodata.is_empty() && ds.has_nodata {
-        selected.has_nodata = true;
-        selected.raster.nodata = ds.raster.nodata;
-    } else {
-        selected.has_nodata = profile.band_nodata.first().copied().flatten().is_some();
-        selected.raster.nodata = profile.band_nodata.first().copied().flatten().unwrap_or(-9999.0);
-    }
-    profile.apply_to(&mut selected);
+    ds.profile().derive_for_band_subset(bands).apply_to(&mut selected);
     Ok(selected)
 }
 
