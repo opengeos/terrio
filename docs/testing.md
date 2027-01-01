@@ -1432,8 +1432,9 @@ frame names are rejected. Counts may vary with source placement and are not
 hardcoded. The polar sample is pinned to the GDAL 3.13.3 commit and its SHA-256 digest is
 verified both after download and when using an existing fixture.
 
-The direct footprint binding uses the materialized raster engine; contour reads the raster
-by window a strip of rows at a time (see "Contours from lazily read rasters" below). A
+The JavaScript footprint binding uses the materialized raster engine; CLI and Python footprint,
+like contour, read the raster by window a strip of rows at a time (see "Contours from lazily read
+rasters" below). A
 cold-cache Python contour run at elevation 2500 on the real `usgs_dem.tif` served over local
 HTTP, measured when contour still read the whole raster, read 16,384 bytes while opening lazily
 and another 38,182,736 bytes during contour extraction (38,199,120 payload bytes total, two

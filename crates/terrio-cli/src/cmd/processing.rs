@@ -306,14 +306,15 @@ fn footprint_location(input: &str) -> String {
 }
 
 pub fn footprint(a: FootprintArgs) -> Result<()> {
-    let raster = super::quiet(|| terrio::open_raster(&a.input))?;
-    let mask = a.mask.as_deref().map(|p| super::quiet(|| terrio::open_raster(p))).transpose()?;
+    let mut raster = super::quiet(|| terrio::open_raster_lazy_or_whole(&a.input))?.into_lazy();
+    let mut mask = a.mask.as_deref().map(|p| super::quiet(|| terrio::open_raster_lazy_or_whole(p)).map(|r| r.into_lazy())).transpose()?;
     let mut attributes = a.attributes;
     if !a.no_location {
         attributes.insert(0, (a.location_field, footprint_location(&a.input)));
     }
-    let options = FootprintOptions { bands: a.bands, intersection: a.intersection, mask, singlepart: a.singlepart, attributes };
-    a.output.write(vec![terrio::ops::footprint::footprint(&raster, &options)?])
+    let options = FootprintOptions { bands: a.bands, intersection: a.intersection, mask: None, singlepart: a.singlepart, attributes };
+    let layer = super::quiet(|| terrio::ops::footprint::footprint_lazy_with_mask(&mut raster, mask.as_mut(), &options))?;
+    a.output.write(vec![layer])
 }
 
 #[derive(clap::Args)]
