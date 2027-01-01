@@ -14,7 +14,7 @@ use std::io::Cursor;
 use terrio_crs::{SpatialRef, TransformOptions, Transformer};
 
 /// As in the script.
-const GRIDS: [(&str, f32); 26] = [
+const GRIDS: [(&str, f32); 28] = [
     ("us_nga_egm08_25.tif", 10.0),
     ("us_nga_egm96_15.tif", 11.0),
     ("us_noaa_g2018u0.tif", 12.0),
@@ -41,6 +41,8 @@ const GRIDS: [(&str, f32); 26] = [
     ("si_gurs_SLO-VRP2016-Koper.tif", 33.0),
     ("uk_os_OSGM15_GB.tif", 34.0),
     ("at_bev_GEOID_BESSEL_Oesterreich.tif", 35.0),
+    ("mx_inegi_ggm10.tif", 36.0),
+    ("us_noaa_geoid09_conus.tif", 37.0),
 ];
 
 /// A grid of 2 × 2 nodes over the whole world, read as pixel-is-point, of one value.
@@ -85,7 +87,7 @@ fn heights_through_another_datum_s_geoid_model_are_proj_s() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 66);
+    assert_eq!(checked, 68);
     assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
 }
 

@@ -3130,7 +3130,11 @@ impl<'a> ModelRanking<'a> {
             return false;
         }
         let Some(shift) = self.named(ends.0, ends.1, None) else { return false };
-        let Some(held) = datum::pick_in(ops, |op, _| op.contains(lon, lat)).filter(|op| is_geoid_model(op)) else { return true };
+        let holding = |ops| datum::pick_in(ops, |op, _| op.contains(lon, lat)).filter(|op| is_geoid_model(op));
+        let Some(held) = holding(ops) else {
+            // A later geoid model may hold the point (that of Mexico, from PZ-90.11 + NAVD88 height).
+            return !side.models.iter().any(|(_, ops)| holding(ops).is_some());
+        };
         let within = self.area([Some(model), None]);
         let on = if source { self.path(*i, 0, false).1 } else { self.path(0, *i, false).1 };
         let on: Vec<_> = on.windows(2).filter_map(|w| self.named(w[0], w[1], within)).collect();

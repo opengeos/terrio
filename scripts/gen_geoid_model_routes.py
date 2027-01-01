@@ -58,6 +58,8 @@ GRIDS = {
     "si_gurs_SLO-VRP2016-Koper.tif": 33.0,
     "uk_os_OSGM15_GB.tif": 34.0,
     "at_bev_GEOID_BESSEL_Oesterreich.tif": 35.0,
+    "mx_inegi_ggm10.tif": 36.0,
+    "us_noaa_geoid09_conus.tif": 37.0,
 }
 CASES = [
     # Through a time-dependent transformation to a WGS 84 realization and back.
@@ -108,11 +110,15 @@ CASES = [
     # finds the other way round.
     ("EPSG:4173+5701", "EPSG:4937", -6.2516, 53.5312),
 ]
-# Through a longitude rotation between CRSs on one ellipsoid: PROJ gives it an accuracy of 0 m, but
-# refuses it without ballparks. One way each, as longitudes count from Bern in EPSG:4801.
-ROTATIONS = [
+# Those PROJ refuses without ballparks, one way each.
+BALLPARKS = [
+    # Through a longitude rotation between CRSs on one ellipsoid, which it gives an accuracy of 0 m.
+    # Longitudes count from Bern in EPSG:4801.
     ("EPSG:4801+9274", "EPSG:4979", 2.5465, 47.1473),
     ("EPSG:4979", "EPSG:4801+9274", 9.9859, 47.1473),
+    # By a later geoid model (Mexico's), where the first ones do not hold the point.
+    ("EPSG:9475+5703", "EPSG:4979", -113.7015, 18.152),
+    ("EPSG:4979", "EPSG:9475+5703", -113.7015, 18.152),
 ]
 # To the geoid model and back to the same CRS, in 3D, by the same transformations.
 RETURNS = [
@@ -176,9 +182,9 @@ def main():
         pyproj.network.set_network_enabled(False)
         lines = []
         cases = [(False, *case) for case in CASES] + [(True, *case) for case in RETURNS]
-        cases += [(False, *case) for case in ROTATIONS]
+        cases += [(False, *case) for case in BALLPARKS]
         for promoted, source, target, x, y in cases:
-            one_way = (source, target, x, y) in ROTATIONS
+            one_way = (source, target, x, y) in BALLPARKS
             for a, b in ((source, target), (target, source))[: 1 if one_way else 2]:
                 ends = (CRS(c).to_3d() if promoted else CRS(c) for c in (a, b))
                 t = Transformer.from_crs(*ends, always_xy=True, allow_ballpark=one_way)
