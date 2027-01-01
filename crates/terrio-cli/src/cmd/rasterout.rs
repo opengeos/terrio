@@ -29,9 +29,28 @@ pub struct OutputArgs {
     /// FORMAT=NC|NC2|NC5|NC4|NC4C, COMPRESS=DEFLATE, ZLEVEL=1..9, CHUNKING=YES|NO).
     #[arg(long = "co", value_name = "KEY=VALUE")]
     pub creation_options: Vec<String>,
+    /// A dataset metadata item `KEY=VALUE`, set over the output's own (`gdal_translate -mo`;
+    /// repeatable, GeoTIFF and COG; `create-raster` also writes items to other formats).
+    #[arg(long, visible_alias = "mo", value_name = "KEY=VALUE")]
+    pub metadata: Vec<String>,
 }
 
 impl OutputArgs {
+    /// Parses `--metadata` (`--mo`) `KEY=VALUE` items, rejecting missing `=` or empty keys.
+    pub fn metadata_items(&self) -> terrio::Result<Vec<(String, String)>> {
+        terrio::ops::vector_edit::parse_metadata_items(&self.metadata)
+    }
+
+    /// Refuses `--metadata` (`--mo`) for a virtual raster (`.vrt`) output.
+    pub fn refuse_metadata_for_vrt(&self) -> terrio::Result<()> {
+        if !self.metadata.is_empty() {
+            return Err(terrio::Error::Unsupported(
+                "metadata items are written to GeoTIFF and COG files (in a compression terrio encodes), not by the VRT writer".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Writes a raster to `path`.
     pub fn write(&self, ds: &RasterDataset, path: &str) -> terrio::Result<()> {
         terrio::write_raster_dataset(ds, path, &self.options()?)
@@ -54,12 +73,14 @@ impl OutputArgs {
             .transpose()?;
         let creation_options =
             super::convert::key_values(&self.creation_options)?.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let metadata = self.metadata_items()?;
         Ok(RasterWriteOptions {
             driver,
             compression: self.compress.clone(),
             tile_size: self.tile_size,
             bigtiff: self.bigtiff,
             creation_options,
+            metadata,
             ..Default::default()
         })
     }

@@ -43,9 +43,6 @@ pub struct Args {
     /// The value of every pixel: once for every band, or once per band (repeatable).
     #[arg(long, allow_hyphen_values = true)]
     burn: Vec<f64>,
-    /// A dataset metadata item `KEY=VALUE` (repeatable).
-    #[arg(long, alias = "mo", value_name = "KEY=VALUE")]
-    metadata: Vec<String>,
     /// Copy the template's dataset and band metadata.
     #[arg(long, requires = "like")]
     copy_metadata: bool,
@@ -76,6 +73,8 @@ pub fn run(a: Args) -> terrio::Result<()> {
         })
         .transpose()?;
     let nodata = a.nodata.as_deref().map(parse_nodata).transpose()?;
+    let mut write = a.out.options()?;
+    let metadata = std::mem::take(&mut write.metadata);
     let o = CreateOptions {
         size,
         band_count: a.band_count,
@@ -85,10 +84,10 @@ pub fn run(a: Args) -> terrio::Result<()> {
         nodata: nodata.flatten(),
         unset_nodata: nodata.is_some_and(|n| n.is_none()),
         burn: a.burn.clone(),
-        metadata: super::convert::key_values(&a.metadata)?.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        metadata,
         copy_metadata: a.copy_metadata,
         copy_overviews: a.copy_overviews,
         overwrite: a.overwrite,
     };
-    super::quiet_write(&a.output, || create_raster_file(&a.output, a.like.as_deref(), &o, &a.out.options()?))
+    super::quiet_write(&a.output, || create_raster_file(&a.output, a.like.as_deref(), &o, &write))
 }

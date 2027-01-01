@@ -76,6 +76,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         output_type: a.ot.as_deref().map(parse_data_type).transpose()?,
     };
     if is_vrt {
+        a.out.refuse_metadata_for_vrt()?;
         return terrio::ops::pansharpen::vrt::PansharpenVrt::from_paths(input, &spectral, &o)?.write(output);
     }
     terrio::ops::pansharpen::vrt::pansharpen_to_path(input, &spectral, &o, output, &a.out.options()?)

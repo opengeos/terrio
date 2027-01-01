@@ -111,15 +111,20 @@ fn plan(like: Option<&LazyRaster>, o: &CreateOptions) -> Result<(RasterDataset, 
         && let Some(l) = like
     {
         let src = l.header();
-        header.raster.metadata.extend(src.raster.metadata.iter().filter(|(k, _)| k != "AREA_OR_POINT").cloned());
+        header.raster.metadata.extend(src.raster.metadata.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("AREA_OR_POINT")).cloned());
         header.band_metadata = src.band_metadata.iter().take(bands).cloned().collect();
     }
-    if o.metadata.iter().any(|(k, _)| k == NOT_GEOREFERENCED) {
+    if o.metadata.iter().any(|(k, _)| k.eq_ignore_ascii_case(NOT_GEOREFERENCED)) {
         return Err(Error::InvalidArgument(format!("'{NOT_GEOREFERENCED}' is a reserved metadata key")));
     }
     for (k, v) in &o.metadata {
-        header.raster.metadata.retain(|(n, _)| n != k);
-        header.raster.metadata.push((k.clone(), v.clone()));
+        match header.raster.metadata.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            Some(item) => {
+                item.0.clone_from(k);
+                item.1.clone_from(v);
+            }
+            None => header.raster.metadata.push((k.clone(), v.clone())),
+        }
     }
     Ok((header, fill))
 }

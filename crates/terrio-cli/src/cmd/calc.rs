@@ -142,6 +142,8 @@ pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
                 | "--tile-size"
                 | "--overview-resampling"
                 | "--co"
+                | "--metadata"
+                | "--mo"
         ) {
             out.push(arg);
             if let Some(val) = it.next() {
