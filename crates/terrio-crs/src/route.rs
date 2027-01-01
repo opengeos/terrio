@@ -21,6 +21,7 @@
 //! accurate whose area holds it, else the first that needs no grid (PROJ's `proj_trans`); a list
 //! of one is used for every point.
 
+use super::catalog;
 use super::datum::{self, Op, Point, Step};
 use super::def::Def;
 use super::epsg;
@@ -420,6 +421,31 @@ fn extent(d: &Def) -> Option<[f64; 4]> {
     if d.bound_elsewhere() { None } else { d.area() }
 }
 
+/// The areas of the two CRSs PROJ searches operations between: of a CRS with heights, the part its
+/// vertical CRS's area has in common with its horizontal one's.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SearchedAreas([Option<[f64; 4]>; 2]);
+
+impl SearchedAreas {
+    pub fn new(src: &Def, dst: &Def) -> Self {
+        let area = |d: &Def| {
+            let vertical = d.vertical().and_then(|v| v.code).and_then(catalog::epsg_area);
+            match (extent(d), vertical) {
+                // Areas apart leave the horizontal one.
+                (Some(a), Some(b)) => intersection(&a, &b).or(Some(a)),
+                (a, _) => a,
+            }
+        };
+        Self([area(src), area(dst)])
+    }
+
+    /// Whether `op` is in both areas, as PROJ asks its database for the transformations between
+    /// two CRSs: also for those between other CRSs on the way, such as a geoid model's.
+    fn reach(&self, op: &Op) -> bool {
+        self.0.iter().flatten().all(|a| intersects(&op.bounds, a))
+    }
+}
+
 /// The smaller of two areas, as PROJ measures them.
 fn smaller(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> Option<[f64; 4]> {
     match (a, b) {
@@ -463,12 +489,14 @@ struct OperationContext<'a> {
     /// Whether every transformation is chained with PROJ's ballpark vertical transformation,
     /// which makes it of unknown accuracy (see [`Route::with_ballpark_heights`]).
     ballpark_heights: bool,
+    /// The areas of the CRSs of the whole search, which this may be a leg of (see [`Route::leg`]).
+    searched: SearchedAreas,
 }
 
 impl<'a> OperationContext<'a> {
     fn new(src: &'a Def, dst: &'a Def, all: bool) -> Self {
         let framed = [src, dst].iter().any(|d| d.unresolved().is_some_and(|u| u.ballpark));
-        Self { src, dst, aoi: area_of_interest(src, dst), all, framed, ballpark_heights: false }
+        Self { src, dst, aoi: area_of_interest(src, dst), all, framed, ballpark_heights: false, searched: SearchedAreas::new(src, dst) }
     }
 
     /// A transformation as PROJ frames it between the CRSs: of unknown accuracy, when framed by a
@@ -518,6 +546,14 @@ impl Route {
     pub fn with_ballpark_heights(src: &Def, dst: &Def) -> Self {
         let ctx = OperationContext { framed: true, ballpark_heights: true, ..OperationContext::new(src, dst, false) };
         Self::build(&ctx)
+    }
+
+    /// The route from `src` to `dst`, or with `all` as if every grid were available, as a leg of a
+    /// search between CRSs of the areas `searched`. A transformation out of them does not keep PROJ
+    /// from going through other datums: from ED50 + Ibiza height, the one of Catalonia to
+    /// ETRS89-ESP [REGENTE], the CRS of Ibiza's geoid model.
+    pub fn leg(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
+        Self::build(&OperationContext { searched, ..OperationContext::new(src, dst, all) })
     }
 
     /// The route assuming all grids are available.
@@ -594,7 +630,9 @@ impl Route {
                     // none it can use between the two for the CRSs' areas (NAD83(CSRS) to NAD83
                     // between Arctic CRSs, outside the offshore area of their only one, or with
                     // the grids missing).
-                    Some((ops, reverse)) if ops.iter().any(|o| !o.ballpark && keep(o)) => {
+                    // The CRSs' areas are those of the whole search, heights included.
+                    Some((mut ops, reverse)) if ops.iter().any(|o| !o.ballpark && keep(o) && ctx.searched.reach(o)) => {
+                        ops.retain(|o| o.ballpark || ctx.searched.reach(o));
                         let mut kind = list(&ops, reverse);
                         // GDAL's order is for the two geographic CRSs: between CRSs of another
                         // area of interest, PROJ sorts the transformations for theirs.

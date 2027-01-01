@@ -2652,6 +2652,8 @@ struct Heights {
     common: std::sync::OnceLock<Option<[f64; 4]>>,
     /// Whether every grid counts as available, for the grids a point needs.
     all: bool,
+    /// The areas of the source and target CRSs, which limit the operations of every route here.
+    searched: route::SearchedAreas,
 }
 
 /// The geographic 3D CRSs of a source and a target compound CRS.
@@ -2675,7 +2677,7 @@ enum Node {
 impl Side {
     /// With `all`, the models and routes as if every grid were available (for the grids a point
     /// needs).
-    fn new(def: &Def, source: bool, all: bool) -> Self {
+    fn new(def: &Def, source: bool, all: bool, searched: route::SearchedAreas) -> Self {
         let mut s = Side { defs: vec![def.clone()], models: Vec::new(), routes: vec![None] };
         let Some(v) = def.vertical() else { return s };
         let horizontal = def.horizontal();
@@ -2716,7 +2718,7 @@ impl Side {
             }
             let Some(gd) = g.and_then(def_of) else { continue };
             let (from, to) = if source { (&horizontal, &gd) } else { (&gd, &horizontal) };
-            let r = if all { route::Route::all(from, to) } else { route::Route::new(from, to) };
+            let r = route::Route::leg(from, to, all, searched);
             s.defs.push(gd);
             s.routes.push(Some(r));
             s.models.push((s.defs.len() - 1, ops.clone()));
@@ -2816,7 +2818,12 @@ fn missing_grid_message(names: &str) -> String {
 /// Vertical transformations, each with the horizontal route from the source's horizontal CRS
 /// to the geographic CRS it interpolates in, when that is on another datum.
 /// With `all`, routes as if every grid were available (for the grids a point needs).
-fn with_vertical_routes(ops: Vec<epsg::VerticalOp>, horizontal: &Def, all: bool) -> Vec<(std::sync::Arc<datum::Op>, Option<route::Route>)> {
+fn with_vertical_routes(
+    ops: Vec<epsg::VerticalOp>,
+    horizontal: &Def,
+    all: bool,
+    searched: route::SearchedAreas,
+) -> Vec<(std::sync::Arc<datum::Op>, Option<route::Route>)> {
     ops.into_iter()
         .map(|v| {
             // On the geographic 2D CRS of a 3D one (ETRS89 for EPSG:4937).
@@ -2825,7 +2832,7 @@ fn with_vertical_routes(ops: Vec<epsg::VerticalOp>, horizontal: &Def, all: bool)
                 .map(|g| epsg::get(g).map_or(g, |e| e.geog))
                 .and_then(def_of)
                 .filter(|g| g.datum_code().is_none() || g.datum_code() != horizontal.datum_code())
-                .map(|g| if all { route::Route::all(horizontal, &g) } else { route::Route::new(horizontal, &g) });
+                .map(|g| route::Route::leg(horizontal, &g, all, searched));
             (v.op, route)
         })
         .collect()
@@ -2838,9 +2845,11 @@ fn def_of(code: u32) -> Option<Def> {
 
 impl Heights {
     fn new(src: &Def, dst: &Def, all: bool) -> Self {
-        let (from, to) = (Side::new(src, true, all), Side::new(dst, false, all));
+        let searched = route::SearchedAreas::new(src, dst);
+        let (from, to) = (Side::new(src, true, all, searched), Side::new(dst, false, all, searched));
         let ends = if from.models.is_empty() || to.models.is_empty() { None } else { GeographicEnds::new(src, dst) };
-        let mut h = Heights { src: from, dst: to, ends, shared: false, links: Default::default(), common: Default::default(), all };
+        let mut h =
+            Heights { src: from, dst: to, ends, shared: false, links: Default::default(), common: Default::default(), all, searched };
         // Two geoid models on one CRS make a transformation between the vertical CRSs, which PROJ
         // runs in that CRS, unless it can go through both geographic 3D CRSs.
         let shared = h.src.models.iter().any(|(i, _)| h.dst.models.iter().any(|(j, _)| h.one_crs(*i, *j)));
@@ -2884,7 +2893,7 @@ impl Heights {
     fn link(&self, from: Node, to: Node) -> std::sync::Arc<route::Route> {
         let mut m = self.links.lock().unwrap_or_else(|e| e.into_inner());
         let (src, dst) = (self.def(from), self.def(to));
-        let route = || if self.all { route::Route::all(src, dst) } else { route::Route::new(src, dst) };
+        let route = || route::Route::leg(src, dst, self.all, self.searched);
         m.entry((from, to)).or_insert_with(|| std::sync::Arc::new(route())).clone()
     }
 
@@ -3403,7 +3412,7 @@ impl Transformer {
                 let datum = |c: u32| epsg::vertical(c).map(|v| v.datum).filter(|d| *d != 0);
                 let same = datum(a).is_some() && datum(a) == datum(b);
                 let ops = if same { Vec::new() } else { epsg::vertical_transformations(a, b) };
-                (with_vertical_routes(ops, &s.horizontal(), false), same, (!same).then_some((a, b)))
+                (with_vertical_routes(ops, &s.horizontal(), false, route::SearchedAreas::new(&s, &d)), same, (!same).then_some((a, b)))
             }
             _ => (Vec::new(), false, None),
         };
@@ -4333,7 +4342,14 @@ impl Transformer {
     /// The transformations PROJ lists between the vertical CRSs when every grid can be found.
     fn all_vertical_ops(&self) -> &[(std::sync::Arc<datum::Op>, Option<route::Route>)] {
         let Some((a, b)) = self.vertical_codes else { return &[] };
-        self.all_vertical_ops.get_or_init(|| with_vertical_routes(epsg::vertical_transformations_all(a, b), &self.src_horizontal, true))
+        self.all_vertical_ops.get_or_init(|| {
+            with_vertical_routes(
+                epsg::vertical_transformations_all(a, b),
+                &self.src_horizontal,
+                true,
+                route::SearchedAreas::new(&self.src, &self.dst),
+            )
+        })
     }
 
     fn transform_at(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
