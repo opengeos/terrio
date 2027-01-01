@@ -326,7 +326,7 @@ pub fn to_string(layers: &[Layer]) -> Result<String> {
     let mut arcs: Vec<Value> = Vec::new();
     let mut add = |cs: &[Coord], close: bool| -> Value {
         let mut pts: Vec<Value> = cs.iter().map(position).collect();
-        if close && cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) != cs.last().map(|c| (c.x, c.y)) {
+        if close && crate::vector::ring_needs_closing(cs) {
             pts.push(position(&cs[0]));
         }
         arcs.push(Value::Array(pts));

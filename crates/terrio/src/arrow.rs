@@ -39,10 +39,14 @@ use crate::crs::SpatialRef;
 use crate::drivers::vector::datetime;
 use crate::drivers::vector::geoparquet as gp;
 use crate::drivers::vector::profile::LayerProfile;
+use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
 use crate::vector::open_ring;
 use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
-use arrow_array::builder::{BinaryBuilder, StringBuilder};
+use arrow_array::builder::{
+    ArrayBuilder, BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
+    StringBuilder,
+};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, FixedSizeListArray, Float64Array, Int64Array, ListArray, RecordBatch, StructArray,
@@ -231,6 +235,79 @@ impl Native {
 // ---------------------------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------------------------
+
+/// The element type of an Arrow/Parquet list column matching GDAL 3.13.3 OGR list subtypes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListElement {
+    Bool,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Utf8,
+}
+
+/// The element type GDAL 3.13.3 gives the column of a list field; `None` when `t` is not a list.
+pub(crate) fn list_element(t: OgrType) -> Option<ListElement> {
+    Some(match (t.field_type, t.subtype) {
+        (OgrFieldType::IntegerList, OgrFieldSubType::Boolean) => ListElement::Bool,
+        (OgrFieldType::IntegerList, OgrFieldSubType::Int16) => ListElement::Int16,
+        (OgrFieldType::IntegerList, _) => ListElement::Int32,
+        (OgrFieldType::Integer64List, _) => ListElement::Int64,
+        (OgrFieldType::RealList, OgrFieldSubType::Float32) => ListElement::Float32,
+        (OgrFieldType::RealList, _) => ListElement::Float64,
+        (OgrFieldType::StringList, _) => ListElement::Utf8,
+        _ => return None,
+    })
+}
+
+impl ListElement {
+    /// The field of the elements, named `"element"` as the Parquet format requires and GDAL writes.
+    pub(crate) fn field(self) -> Arc<Field> {
+        let data_type = match self {
+            Self::Bool => DataType::Boolean,
+            Self::Int16 => DataType::Int16,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Utf8 => DataType::Utf8,
+        };
+        Arc::new(Field::new("element", data_type, true))
+    }
+
+    pub(crate) fn build<'a>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef> {
+        match self {
+            Self::Bool => self.build_as::<bool, BooleanBuilder>(values),
+            Self::Int16 => self.build_as::<i16, Int16Builder>(values),
+            Self::Int32 => self.build_as::<i32, Int32Builder>(values),
+            Self::Int64 => self.build_as::<i64, Int64Builder>(values),
+            Self::Float32 => self.build_as::<f32, Float32Builder>(values),
+            Self::Float64 => self.build_as::<f64, Float64Builder>(values),
+            Self::Utf8 => self.build_as::<String, StringBuilder>(values),
+        }
+    }
+
+    fn build_as<'a, T, B>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef>
+    where
+        T: serde::de::DeserializeOwned,
+        B: ArrayBuilder + Default + Extend<Option<T>>,
+    {
+        let mut lists = ListBuilder::new(B::default()).with_field(self.field());
+        for v in values {
+            let list = match v {
+                None => None,
+                Some(FieldValue::Text(s)) => {
+                    Some(serde_json::from_str::<Vec<Option<T>>>(s).map_err(|e| Error::InvalidData(format!("arrow list: {e}")))?)
+                }
+                Some(v) => return Err(Error::InvalidData(format!("arrow list: a list column cannot hold {v:?}"))),
+            };
+            lists.append_option(list);
+        }
+        Ok(Arc::new(lists.finish()))
+    }
+}
 
 /// How an attribute column is stored.
 #[derive(Debug, Clone, Copy)]

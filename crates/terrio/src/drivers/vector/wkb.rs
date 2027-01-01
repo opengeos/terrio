@@ -103,6 +103,14 @@ pub(crate) fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
     write_wkb_dims(out, geometry, z, m, false, None);
 }
 
+/// Appends a geometry as little-endian ISO WKB with curves linearized, Z preserved, and M stripped
+/// (matching GDAL/pyogrio's non-measured WKB export).
+pub(crate) fn write_iso_wkb_2d_or_z(out: &mut Vec<u8>, geometry: &Geometry) {
+    let linear = geometry.as_linear();
+    let z = crate::vector::geometry_has_z(linear.as_ref());
+    write_wkb_dims(out, linear.as_ref(), z, false, false, None);
+}
+
 /// Appends a geometry as little-endian PostGIS EWKB: base type codes 1..=12 with high-bit flags
 /// `0x8000_0000` (Z), `0x4000_0000` (M), and (on the outermost geometry header only when `srid`
 /// is `Some`) `0x2000_0000` followed by the 4-byte little-endian SRID.

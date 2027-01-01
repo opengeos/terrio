@@ -646,7 +646,7 @@ fn to_strings(layer: &Layer) -> Result<(String, String)> {
 }
 
 fn write_coords(s: &mut String, cs: &[Coord], close: bool) {
-    let first = cs.first().filter(|f| close && cs.len() > 1 && cs.last().map(|l| (l.x, l.y)) != Some((f.x, f.y)));
+    let first = cs.first().filter(|_| close && crate::vector::ring_needs_closing(cs));
     let _ = writeln!(s, "  {}", cs.len() + usize::from(first.is_some()));
     for c in cs.iter().chain(first) {
         let _ = writeln!(s, "{} {}", c.x, c.y);
