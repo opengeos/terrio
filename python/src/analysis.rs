@@ -92,7 +92,7 @@ fn contour(
 }
 
 /// Exact valid-data footprint of a Raster/path, optionally restricted by a mask.
-/// Validity uses finite samples and dataset nodata; alpha/external masks require an explicit mask.
+/// Validity uses finite samples and per-band nodata; alpha/external masks require an explicit mask.
 /// Attributes are explicit text fields; no source-path attribute is added automatically.
 #[pyfunction]
 #[pyo3(signature=(src, *, bands=None, intersection=false, mask=None, singlepart=false, attributes=None))]
@@ -105,15 +105,22 @@ fn footprint(
     singlepart: bool,
     attributes: Option<BTreeMap<String, String>>,
 ) -> PyResult<PyLayer> {
-    let input = input_raster(py, src)?;
+    let open_lazy = |value: &Bound<'_, PyAny>| -> PyResult<terrio::LazyRaster> {
+        match crate::ops::raster_path(value)? {
+            Some(path) => crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path).map(|r| r.into_lazy())),
+            None => crate::ops::input_lazy_raster(py, value),
+        }
+    };
+    let mut input = open_lazy(src)?;
+    let mut mask_lazy = mask.map(open_lazy).transpose()?;
     let options = area::FootprintOptions {
         bands: bands.unwrap_or_default(),
         intersection,
-        mask: mask.map(|value| input_raster(py, value).map(std::sync::Arc::unwrap_or_clone)).transpose()?,
+        mask: None,
         singlepart,
         attributes: attributes.unwrap_or_default().into_iter().collect(),
     };
-    let inner = py.detach_result(|| area::footprint(&input, &options)).py()?;
+    let inner = py.detach_result(|| area::footprint_lazy_with_mask(&mut input, mask_lazy.as_mut(), &options)).py()?;
     Ok(PyLayer::from(inner))
 }
 

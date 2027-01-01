@@ -343,6 +343,183 @@ fn footprint_singleparts_keep_holes_attributes_and_empty_schema() {
 }
 
 #[test]
+fn footprint_honors_per_band_and_exact_64bit_nodata() {
+    // Band 1 has no nodata (0.0 is valid); band 2 declares per-band nodata = -1.0 via VRT.
+    let dir = tempfile::tempdir().unwrap();
+    let b1_path = dir.path().join("b1.tif");
+    let b2_path = dir.path().join("b2.tif");
+    let b1 = raster(2, 2, 1, &[0.0, 1.0, 0.0, 0.0], Some(0.0));
+    let b2 = raster(2, 2, 1, &[-1.0, -1.0, 5.0, -1.0], Some(-1.0));
+    terrio::write_raster_dataset(&b1, b1_path.to_str().unwrap(), &Default::default()).unwrap();
+    terrio::write_raster_dataset(&b2, b2_path.to_str().unwrap(), &Default::default()).unwrap();
+    let vrt_xml = format!(
+        "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\">\
+         <GeoTransform>0, 1, 0, 2, 0, -1</GeoTransform>\
+         <VRTRasterBand dataType=\"Float64\" band=\"1\">\
+           <NoDataValue>0</NoDataValue>\
+           <SimpleSource><SourceFilename relativeToVRT=\"0\">{}</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+         </VRTRasterBand>\
+         <VRTRasterBand dataType=\"Float64\" band=\"2\">\
+           <NoDataValue>-1</NoDataValue>\
+           <SimpleSource><SourceFilename relativeToVRT=\"0\">{}</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+         </VRTRasterBand>\
+         </VRTDataset>",
+        b1_path.display(),
+        b2_path.display()
+    );
+    let vrt_path = dir.path().join("two_band.vrt");
+    std::fs::write(&vrt_path, vrt_xml).unwrap();
+    let ds = terrio::open_raster(vrt_path.to_str().unwrap()).unwrap();
+    assert_eq!(ds.band_nodata(1), Some(0.0));
+    assert_eq!(ds.band_nodata(2), Some(-1.0));
+
+    // Band 2 has only 1 valid pixel (value 5.0 at bottom-left); the three -1.0 pixels are nodata.
+    let b2_only = footprint(&ds, &FootprintOptions { bands: vec![2], ..Default::default() }).unwrap();
+    assert_eq!(area(&b2_only), 1.0);
+    // Union of band 1 (top-right valid) and band 2 (bottom-left valid) covers 2 pixels, not 4.
+    let union_all = footprint(&ds, &Default::default()).unwrap();
+    assert_eq!(area(&union_all), 2.0);
+    // Intersection of band 1 and band 2 is empty.
+    let inter = footprint(&ds, &FootprintOptions { intersection: true, ..Default::default() }).unwrap();
+    assert!(inter.is_empty());
+
+    // `footprint_lazy` on the VRT gives the exact same results.
+    let mut lazy_vrt = terrio::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        area(&terrio::ops::footprint::footprint_lazy(&mut lazy_vrt, &FootprintOptions { bands: vec![2], ..Default::default() }).unwrap()),
+        1.0
+    );
+    assert_eq!(area(&terrio::ops::footprint::footprint_lazy(&mut lazy_vrt, &Default::default()).unwrap()), 2.0);
+
+    // Explicit mask whose first band declares nodata = 255.0 excludes both 0 and 255.
+    let base = raster(3, 1, 1, &[10.0, 20.0, 30.0], None);
+    let mask_ds = raster(3, 1, 1, &[0.0, 255.0, 1.0], Some(255.0));
+    let masked = footprint(&base, &FootprintOptions { mask: Some(mask_ds.clone()), ..Default::default() }).unwrap();
+    assert_eq!(area(&masked), 1.0);
+    let base_path = dir.path().join("base.tif");
+    let mask_path = dir.path().join("mask.tif");
+    terrio::write_raster_dataset(&base, base_path.to_str().unwrap(), &Default::default()).unwrap();
+    terrio::write_raster_dataset(&mask_ds, mask_path.to_str().unwrap(), &Default::default()).unwrap();
+    let mut base_lazy = terrio::open_raster_lazy(base_path.to_str().unwrap()).unwrap();
+    let mut mask_lazy = terrio::open_raster_lazy(mask_path.to_str().unwrap()).unwrap();
+    let masked_lazy = terrio::ops::footprint::footprint_lazy_with_mask(&mut base_lazy, Some(&mut mask_lazy), &Default::default()).unwrap();
+    assert_eq!(area(&masked_lazy), 1.0);
+    // Passing both a lazy mask and FootprintOptions::mask is rejected.
+    assert!(
+        terrio::ops::footprint::footprint_lazy_with_mask(
+            &mut base_lazy,
+            Some(&mut mask_lazy),
+            &FootprintOptions { mask: Some(mask_ds), ..Default::default() }
+        )
+        .is_err()
+    );
+
+    // Exact 64-bit integer nodata: (2^53 + 1) rounds to 2^53 in f64, so 2^53 must stay valid.
+    let u64_nodata: u64 = (1 << 53) + 1;
+    let u64_valid: u64 = 1 << 53;
+    let mut tiff_bytes = std::io::Cursor::new(Vec::new());
+    {
+        use tiff::encoder::{TiffEncoder, colortype::Gray64};
+        use tiff::tags::Tag;
+        let mut enc = TiffEncoder::new(&mut tiff_bytes).unwrap();
+        let mut img = enc.new_image::<Gray64>(2, 1).unwrap();
+        img.encoder().write_tag(Tag::Unknown(42113), u64_nodata.to_string().as_str()).unwrap();
+        img.write_data(&[u64_nodata, u64_valid]).unwrap();
+    }
+    let u64_tif = dir.path().join("u64_exact.tif");
+    std::fs::write(&u64_tif, tiff_bytes.into_inner()).unwrap();
+    let u64_ds = terrio::open_raster(u64_tif.to_str().unwrap()).unwrap();
+    assert_eq!(u64_ds.band_integer_nodata(1), Some(i128::from(u64_nodata)));
+    assert_eq!(area(&footprint(&u64_ds, &Default::default()).unwrap()), 1.0);
+    let mut u64_lazy = terrio::open_raster_lazy(u64_tif.to_str().unwrap()).unwrap();
+    assert_eq!(area(&terrio::ops::footprint::footprint_lazy(&mut u64_lazy, &Default::default()).unwrap()), 1.0);
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn footprint_lazy_fetches_only_selected_band_tiles_from_remote_band_interleaved_cog() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let (cols, rows, bands) = (1024usize, 1024usize, 6usize);
+    let n = cols * rows;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut values = vec![0.0f64; n * bands];
+    // Band 1 is valid only in the upper-left 512x512 quadrant; bands 2..=6 hold incompressible noise.
+    for y in 0..rows {
+        for x in 0..cols {
+            let i = y * cols + x;
+            values[i] = if x < 512 && y < 512 { 42.0 } else { 0.0 };
+            for b in 1..bands {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                values[b * n + i] = ((seed % 250) + 1) as f64;
+            }
+        }
+    }
+    let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+    let ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+    let write_opts = terrio::RasterWriteOptions {
+        driver: Some(terrio::formats::RasterDriver::Cog),
+        tile_size: Some(256),
+        compression: Some("DEFLATE".into()),
+        creation_options: vec![("INTERLEAVE".into(), "BAND".into())],
+        ..Default::default()
+    };
+    let bytes = terrio::memory::write_raster_bytes(&ds, "band_cog.tif", &write_opts).unwrap();
+    let total_bytes = bytes.len() as u64;
+
+    let served = Arc::new(AtomicU64::new(0));
+    let served_bg = Arc::clone(&served);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/band_cog.tif", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut range = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                    && let Some((a, b)) = v.trim().split_once('-')
+                {
+                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                }
+            }
+            let (a, b) = range.unwrap_or((0, bytes.len() - 1));
+            let b = b.min(bytes.len() - 1);
+            let chunk_len = b - a + 1;
+            served_bg.fetch_add(chunk_len as u64, Ordering::Relaxed);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(&[head.into_bytes(), bytes[a..=b].to_vec()].concat());
+        }
+    });
+
+    let opts = FootprintOptions { bands: vec![1, 1], ..Default::default() };
+    let mut remote = terrio::open_raster_lazy(&url).unwrap();
+    let got = terrio::ops::footprint::footprint_lazy(&mut remote, &opts).unwrap();
+    let transferred = served.load(Ordering::Relaxed);
+    assert!(
+        transferred < total_bytes / 3,
+        "footprint_lazy transferred {transferred} of {total_bytes} bytes (expected < 1/3 by skipping bands 2..=6 and overviews)"
+    );
+    let expected = footprint(&ds, &opts).unwrap();
+    assert_eq!(area(&got), 512.0 * 512.0);
+    assert_eq!(area(&got), area(&expected));
+}
+
+#[test]
 fn sampling_output_crs_and_rounding_preserve_values_attributes_and_nulls() {
     let mut r = raster(3, 1, 1, &[1.125, -1.125, f64::MAX / 100.], None);
     r.raster.crs.epsg = Some(4326);
