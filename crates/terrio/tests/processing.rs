@@ -894,3 +894,134 @@ fn sample_lazy_fetches_only_touched_tiles_from_remote_cog() {
         assert_eq!(a.attributes, b.attributes);
     }
 }
+
+#[cfg(feature = "remote")]
+#[test]
+fn sample_lazy_coalesces_adjacent_cells_and_prefetches_remote_ranges() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use terrio::ops::sample::{SampleBand, SampleRaster, SampleSource, sample_lazy};
+
+    let (cols, rows) = (2048usize, 2048usize);
+    let mut data = vec![0.0f32; cols * rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let h = ((r as u64).wrapping_mul(19_349_663)) ^ ((c as u64).wrapping_mul(83_492_791));
+            data[r * cols + c] = if h.is_multiple_of(17) { -9999.0 } else { (h % 100_000) as f32 * 0.125 };
+        }
+    }
+    let cfg = RasterConfig {
+        cols,
+        rows,
+        bands: 1,
+        data_type: DataType::F32,
+        nodata: -9999.0,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        ..Default::default()
+    };
+    let mut ds = RasterDataset::new(Raster::from_data_native(cfg, terrio::raster::RasterData::F32(data)).unwrap(), true);
+    ds.raster.crs.epsg = Some(4326);
+
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut geoms = Vec::with_capacity(400);
+    for _ in 0..400 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let x = ((state >> 32) as usize % cols) as f64 + 0.5;
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let y = ((state >> 32) as usize % rows) as f64 + 0.5;
+        geoms.push(Some(G::point(x, y)));
+    }
+    let pts = layer(geoms);
+    let expected = sample(&pts, &[SampleInput { field_name: "v".into(), raster: &ds, band: 1 }]).unwrap();
+
+    let serve_bytes = |bytes: Vec<u8>| -> (String, Arc<AtomicU64>) {
+        let requests = Arc::new(AtomicU64::new(0));
+        let req_bg = Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/raster.tif", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut range = None;
+                let mut saw_request = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    saw_request = true;
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                        && let Some((a, b)) = v.trim().split_once('-')
+                    {
+                        if let Ok(sfx) = b.parse::<usize>()
+                            && a.is_empty()
+                        {
+                            range = Some((bytes.len().saturating_sub(sfx), bytes.len() - 1));
+                        } else if let Ok(start) = a.parse::<usize>() {
+                            let end = b.parse::<usize>().unwrap_or(bytes.len() - 1);
+                            range = Some((start, end));
+                        }
+                    }
+                }
+                if !saw_request {
+                    continue;
+                }
+                req_bg.fetch_add(1, Ordering::Relaxed);
+                let (a, b) = range.unwrap_or((0, bytes.len() - 1));
+                let b = b.min(bytes.len() - 1);
+                let chunk_len = b - a + 1;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(&[head.into_bytes(), bytes[a..=b].to_vec()].concat());
+            }
+        });
+        (url, requests)
+    };
+
+    // 1) Striped GeoTIFF (256 strips of 8 rows): 400 scattered points touch >180 strips.
+    let striped_opts = terrio::RasterWriteOptions {
+        driver: Some(terrio::formats::RasterDriver::GTiff),
+        compression: Some("DEFLATE".into()),
+        creation_options: vec![("BLOCKYSIZE".into(), "8".into())],
+        ..Default::default()
+    };
+    let (striped_url, striped_reqs) = serve_bytes(terrio::memory::write_raster_bytes(&ds, "striped.tif", &striped_opts).unwrap());
+    let mut striped_src = [SampleSource {
+        raster: SampleRaster::Open(terrio::open_raster_lazy(&striped_url).unwrap()),
+        bands: vec![SampleBand { field_name: "v".into(), band: 1 }],
+    }];
+    let got_striped = sample_lazy(&pts, &mut striped_src).unwrap();
+    let n_striped = striped_reqs.load(Ordering::Relaxed);
+    assert!(n_striped <= 16, "striped remote GeoTIFF made {n_striped} HTTP requests for 400 scattered points (expected <= 16)");
+    for (a, b) in got_striped.features.iter().zip(&expected.features) {
+        assert_eq!(a.attributes, b.attributes);
+    }
+
+    // 2) Tiled COG (64 base tiles of 256x256): 400 scattered points touch almost all 64 tiles.
+    let cog_opts = terrio::RasterWriteOptions {
+        driver: Some(terrio::formats::RasterDriver::Cog),
+        compression: Some("DEFLATE".into()),
+        creation_options: vec![("BLOCKSIZE".into(), "256".into()), ("OVERVIEWS".into(), "NONE".into())],
+        ..Default::default()
+    };
+    let (cog_url, cog_reqs) = serve_bytes(terrio::memory::write_raster_bytes(&ds, "tiled.tif", &cog_opts).unwrap());
+    let mut cog_src = [SampleSource {
+        raster: SampleRaster::Open(terrio::open_raster_lazy(&cog_url).unwrap()),
+        bands: vec![SampleBand { field_name: "v".into(), band: 1 }],
+    }];
+    let got_cog = sample_lazy(&pts, &mut cog_src).unwrap();
+    let n_cog = cog_reqs.load(Ordering::Relaxed);
+    assert!(n_cog <= 16, "tiled remote COG made {n_cog} HTTP requests for 400 scattered points (expected <= 16)");
+    for (a, b) in got_cog.features.iter().zip(&expected.features) {
+        assert_eq!(a.attributes, b.attributes);
+    }
+}

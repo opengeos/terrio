@@ -151,11 +151,15 @@ fn emit_projection_warning(layer_name: &str, field_name: &str, failures: usize) 
     }
 }
 
-/// Memory-bounded cell `(width, height)` for grouping point coordinates before windowed reads.
-fn sample_cell_shape(block_size: Option<(usize, usize)>, unique_bands: usize, value_size: usize, usable: Option<u64>) -> (usize, usize) {
+/// Maximum number of pixels per lazy sample window for `bytes_per_pixel` under `usable` memory.
+fn sample_max_window_pixels(bytes_per_pixel: usize, usable: Option<u64>) -> usize {
     let max_bytes = usable.map_or(SAMPLE_WINDOW_BYTES, |m| usize::try_from(m / 16).unwrap_or(usize::MAX).clamp(4096, SAMPLE_WINDOW_BYTES));
-    let bytes_per_pixel = unique_bands.max(1).saturating_mul(value_size.max(1)).max(1);
-    let max_pixels = (max_bytes / bytes_per_pixel).max(1);
+    (max_bytes / bytes_per_pixel.max(1)).max(1)
+}
+
+/// Memory-bounded cell `(width, height)` for grouping point coordinates before windowed reads.
+fn sample_cell_shape(block_size: Option<(usize, usize)>, bytes_per_pixel: usize, usable: Option<u64>) -> (usize, usize) {
+    let max_pixels = sample_max_window_pixels(bytes_per_pixel, usable);
     let (bw, bh) = block_size.map(|(w, h)| (w.max(1), h.max(1))).unwrap_or((DEFAULT_SAMPLE_BLOCK, DEFAULT_SAMPLE_BLOCK));
     if bw.saturating_mul(bh) <= max_pixels {
         return (bw, bh);
@@ -291,12 +295,77 @@ struct BandTypeGroup {
     slots: Vec<BandSlot>,
 }
 
+#[derive(Debug)]
 struct CellHits {
     min_col: usize,
     max_col: usize,
     min_row: usize,
     max_row: usize,
     points: Vec<(usize, usize, usize)>,
+}
+
+struct CellRun {
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+    hits: CellHits,
+}
+
+/// Coalesces horizontally contiguous touched cells `(cy, cx)..=(cy, cx_end)` and vertically
+/// contiguous runs sharing the same `(col_start, col_end)` cell span whenever their combined
+/// bounding window stays within `max_pixels`. Every cell covered by a merged run was already
+/// touched, so no untouched block is added to any window.
+fn coalesce_cells(cells: BTreeMap<(usize, usize), CellHits>, max_pixels: usize) -> Vec<CellHits> {
+    let mut row_runs: Vec<CellRun> = Vec::with_capacity(cells.len());
+    for ((cy, cx), cell) in cells {
+        if let Some(last) = row_runs.last_mut()
+            && last.row_end == cy
+            && last.col_end + 1 == cx
+        {
+            let min_col = last.hits.min_col.min(cell.min_col);
+            let max_col = last.hits.max_col.max(cell.max_col);
+            let min_row = last.hits.min_row.min(cell.min_row);
+            let max_row = last.hits.max_row.max(cell.max_row);
+            if (max_col - min_col + 1).saturating_mul(max_row - min_row + 1) <= max_pixels {
+                last.col_end = cx;
+                last.hits.min_col = min_col;
+                last.hits.max_col = max_col;
+                last.hits.min_row = min_row;
+                last.hits.max_row = max_row;
+                last.hits.points.extend(cell.points);
+                continue;
+            }
+        }
+        row_runs.push(CellRun { row_start: cy, row_end: cy, col_start: cx, col_end: cx, hits: cell });
+    }
+
+    row_runs.sort_by_key(|r| (r.col_start, r.col_end, r.row_start));
+    let mut merged: Vec<CellRun> = Vec::with_capacity(row_runs.len());
+    for run in row_runs {
+        if let Some(last) = merged.last_mut()
+            && last.col_start == run.col_start
+            && last.col_end == run.col_end
+            && last.row_end + 1 == run.row_start
+        {
+            let min_col = last.hits.min_col.min(run.hits.min_col);
+            let max_col = last.hits.max_col.max(run.hits.max_col);
+            let min_row = last.hits.min_row.min(run.hits.min_row);
+            let max_row = last.hits.max_row.max(run.hits.max_row);
+            if (max_col - min_col + 1).saturating_mul(max_row - min_row + 1) <= max_pixels {
+                last.row_end = run.row_end;
+                last.hits.min_col = min_col;
+                last.hits.max_col = max_col;
+                last.hits.min_row = min_row;
+                last.hits.max_row = max_row;
+                last.hits.points.extend(run.hits.points);
+                continue;
+            }
+        }
+        merged.push(run);
+    }
+    merged.sort_by_key(|r| (r.row_start, r.col_start));
+    merged.into_iter().map(|r| r.hits).collect()
 }
 
 /// [`sample_lazy`] with [`SampleOptions`] (output CRS reprojection and numeric rounding).
@@ -419,10 +488,14 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
             continue;
         }
 
+        // `LazyRaster::read_window` checks its output buffer against `lazy.data_type()` as well as
+        // the band group's native type, so size cells and coalesced windows against the larger of the two.
         let base_size = lazy.data_type().size_bytes();
         let max_group_bytes =
             type_groups.iter().map(|g| g.bands.len().saturating_mul(g.data_type.size_bytes().max(base_size))).max().unwrap_or(1);
-        let (cell_w, cell_h) = sample_cell_shape(lazy.block_size(), 1, max_group_bytes, crate::usable_memory());
+        let usable = crate::usable_memory();
+        let max_pixels = sample_max_window_pixels(max_group_bytes, usable);
+        let (cell_w, cell_h) = sample_cell_shape(lazy.block_size(), max_group_bytes, usable);
         let mut cells: BTreeMap<(usize, usize), CellHits> = BTreeMap::new();
         for (feat_idx, col, row) in hits {
             let key = (row / cell_h, col / cell_w);
@@ -438,20 +511,43 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
                 .or_insert_with(|| CellHits { min_col: col, max_col: col, min_row: row, max_row: row, points: vec![(feat_idx, col, row)] });
         }
 
+        let merged_cells = coalesce_cells(cells, max_pixels);
+        let (bw, bh) = lazy.block_size().map(|(w, h)| (w.max(1), h.max(1))).unwrap_or((cell_w, cell_h));
+        let max_group_bands = type_groups.iter().map(|g| g.bands.len()).max().unwrap_or(1).max(1);
+        let chunk_budget = (crate::cog::MAX_PREFETCH_CHUNKS / max_group_bands).max(1);
         let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
-        for cell in cells.into_values() {
-            let (wx, wy) = (cell.min_col, cell.min_row);
-            let (ww, wh) = (cell.max_col - wx + 1, cell.max_row - wy + 1);
-            let win = Window::new(wx, wy, ww, wh);
+
+        let mut start = 0usize;
+        while start < merged_cells.len() {
+            let mut batch_chunks = 0usize;
+            let mut end = start;
+            while end < merged_cells.len() {
+                let c = &merged_cells[end];
+                let rows_touched = c.max_row / bh - c.min_row / bh + 1;
+                let cols_touched = c.max_col / bw - c.min_col / bw + 1;
+                let win_chunks = rows_touched.saturating_mul(cols_touched).max(1);
+                if end > start && batch_chunks.saturating_add(win_chunks) > chunk_budget {
+                    break;
+                }
+                batch_chunks = batch_chunks.saturating_add(win_chunks);
+                end += 1;
+            }
+            let batch = &merged_cells[start..end];
+            let windows: Vec<Window> =
+                batch.iter().map(|c| Window::new(c.min_col, c.min_row, c.max_col - c.min_col + 1, c.max_row - c.min_row + 1)).collect();
             for (group, win_opts) in type_groups.iter().zip(&group_opts) {
-                let win_ds = lazy.read_window(win, win_opts)?;
-                for &(feat_idx, col, row) in &cell.points {
-                    for slot in &group.slots {
-                        out.features[feat_idx].attributes[slot.field_idx] =
-                            sample_dataset_pixel(&win_ds, slot.slot_in_group + 1, row - wy, col - wx);
+                lazy.prefetch_windows(&windows, win_opts)?;
+                for (cell, &win) in batch.iter().zip(&windows) {
+                    let win_ds = lazy.read_window(win, win_opts)?;
+                    for &(feat_idx, col, row) in &cell.points {
+                        for slot in &group.slots {
+                            out.features[feat_idx].attributes[slot.field_idx] =
+                                sample_dataset_pixel(&win_ds, slot.slot_in_group + 1, row - win.y, col - win.x);
+                        }
                     }
                 }
             }
+            start = end;
         }
     }
 
@@ -540,22 +636,57 @@ mod tests {
 
     #[test]
     fn sample_cell_shape_bounds_wide_and_multiband_windows_under_memory_limits() {
-        // 512x512 tiled COG with 2 Float32 bands (2 MiB <= 16 MiB) keeps native tile dimensions.
-        assert_eq!(sample_cell_shape(Some((512, 512)), 2, 4, None), (512, 512));
+        // 512x512 tiled COG with 2 Float32 bands (8 B/px, 2 MiB <= 16 MiB) keeps native tile dimensions.
+        assert_eq!(sample_cell_shape(Some((512, 512)), 2 * 4, None), (512, 512));
 
         // 4,096 x 1,024 striped F64 GeoTIFF (32 MiB block) under 24 MiB usable memory (1.5 MiB window budget)
         // shrinks cell height to 48 rows (4,096 * 48 * 8 = 1.5 MiB).
-        let (w, h) = sample_cell_shape(Some((4_096, 1_024)), 1, 8, Some(24 << 20));
+        let (w, h) = sample_cell_shape(Some((4_096, 1_024)), 8, Some(24 << 20));
         assert_eq!((w, h), (4_096, 48));
         assert!(w * h * 8 <= (24 << 20) / 16);
 
         // Ultra-wide 1,000,000 x 1,024 striped F64 GeoTIFF shrinks both width and height.
-        let (uw, uh) = sample_cell_shape(Some((1_000_000, 1_024)), 1, 8, Some(24 << 20));
+        let (uw, uh) = sample_cell_shape(Some((1_000_000, 1_024)), 8, Some(24 << 20));
         assert!(uw <= 512 && uh <= 512);
         assert!(uw * uh * 8 <= (24 << 20) / 16);
 
         // Extreme 1,000-band F64 raster under minimal budget falls back cleanly to 1x1 pixel reads.
-        assert_eq!(sample_cell_shape(Some((512, 512)), 1_000, 8, Some(4096)), (1, 1));
+        assert_eq!(sample_cell_shape(Some((512, 512)), 1_000 * 8, Some(4096)), (1, 1));
+    }
+
+    #[test]
+    fn coalesce_cells_merges_adjacent_touched_runs_within_budget_without_spanning_gaps() {
+        let hit = |idx: usize, col: usize, row: usize| CellHits {
+            min_col: col,
+            max_col: col,
+            min_row: row,
+            max_row: row,
+            points: vec![(idx, col, row)],
+        };
+        let mut cells = BTreeMap::new();
+        // 2x2 block of touched cells at rows 0..=1, cols 0..=1, plus a separate touched cell (0, 3) with gap at (0, 2).
+        cells.insert((0, 0), hit(0, 10, 5));
+        cells.insert((0, 1), hit(1, 260, 20));
+        cells.insert((0, 3), hit(2, 800, 15));
+        cells.insert((1, 0), hit(3, 12, 270));
+        cells.insert((1, 1), hit(4, 280, 300));
+
+        let merged = coalesce_cells(cells, 512 * 512);
+        assert_eq!(merged.len(), 2, "2x2 block merges into one window while (0, 3) stays separate across untouched (0, 2)");
+        assert_eq!((merged[0].min_col, merged[0].max_col, merged[0].min_row, merged[0].max_row), (10, 280, 5, 300));
+        assert_eq!(merged[0].points.len(), 4);
+        assert_eq!((merged[1].min_col, merged[1].max_col, merged[1].min_row, merged[1].max_row), (800, 800, 15, 15));
+
+        // Tight pixel budget splits consecutive striped rows once the combined bounding box would exceed `max_pixels`.
+        let mut strips = BTreeMap::new();
+        strips.insert((0, 0), hit(0, 0, 0));
+        strips.insert((1, 0), hit(1, 99, 9));
+        strips.insert((2, 0), hit(2, 50, 19));
+        // Strips 0+1 span 100 x 10 = 1,000 pixels (<= 1,200); adding strip 2 would span 100 x 20 = 2,000 (> 1,200).
+        let split = coalesce_cells(strips, 1_200);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].min_row, split[0].max_row, split[0].points.len()), (0, 9, 2));
+        assert_eq!((split[1].min_row, split[1].max_row, split[1].points.len()), (19, 19, 1));
     }
 
     #[test]
