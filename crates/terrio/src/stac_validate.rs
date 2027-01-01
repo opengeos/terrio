@@ -210,13 +210,15 @@ fn validate_from(document: &Value, location: &str, asked: &str, options: &StacVa
     } else {
         None
     };
+    let mut schemas = run.schemas.used;
+    schemas.retain(|url| !run.mask || builtin(url).is_some());
     Ok(StacValidation {
         valid: run.errors.is_empty(),
         kind,
         count: parts.len(),
         errors: run.errors,
         warnings: run.warnings,
-        schemas: run.schemas.used,
+        schemas,
         links_checked,
     })
 }
@@ -777,6 +779,11 @@ mod tests {
         let report = validate_stac_document(&catalog, "", &DOWNLOAD).unwrap();
         assert!(report.errors.len() == 1 && report.errors[0].message.contains("x:field"), "{report:?}");
         assert_eq!(asked(), ["/ext.json", "/part.json"]);
+        assert!(report.schemas.contains(&format!("{url}/ext.json")), "{report:?}");
+        // The URL is the document's, which no part of a masked report shows.
+        let masked = validate_stac_document(&catalog, "", &StacValidationOptions { mask_values: true, ..DOWNLOAD }).unwrap();
+        assert_eq!((masked.valid, masked.errors.len(), masked.schemas.len()), (false, 1, 1), "{masked:?}");
+        assert!(!format!("{masked:?}").contains(&url), "{masked:?}");
     }
 
     /// Answers as the host of documents and schemas. `/catalog/TAG/PORT-PORT.json` declares `/TAG/ext.json`
