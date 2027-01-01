@@ -7,6 +7,9 @@ use crate::{
     Result, Window, WindowOptions,
 };
 
+/// Target byte budget per streamed strip when memory is unconstrained.
+const FOOTPRINT_STRIP_BYTES: usize = 64 << 20;
+
 /// Options for [`footprint`] and [`footprint_lazy`]. Validity uses declared per-band nodata and
 /// finite values; an optional explicit mask can further restrict it. Implicit alpha bands and
 /// external mask files are not interpreted as masks.
@@ -40,10 +43,11 @@ fn selected_bands(ds: &RasterDataset, requested: &[usize]) -> Result<Vec<usize>>
     if requested.is_empty() {
         return Ok((1..=ds.raster.bands).collect());
     }
+    let mut seen = std::collections::HashSet::with_capacity(requested.len().min(ds.raster.bands));
     let mut unique = Vec::with_capacity(requested.len().min(ds.raster.bands));
     for &band in requested {
         super::sample::check_band(ds, band)?;
-        if !unique.contains(&band) {
+        if seen.insert(band) {
             unique.push(band);
         }
     }
@@ -61,6 +65,11 @@ fn check_mask_header(ds: &RasterDataset, mask: &RasterDataset) -> Result<()> {
 }
 
 #[inline]
+fn is_valid_int64(v_i128: i128, v_f64: f64, nodata: Option<f64>, int_nodata: Option<i128>, data_type: DataType, nonzero: bool) -> bool {
+    (!nonzero || v_i128 != 0) && int_nodata.map_or_else(|| crate::histogram::is_valid(v_f64, nodata, data_type), |nd| v_i128 != nd)
+}
+
+#[inline]
 fn is_valid_sample(
     data: &RasterData,
     idx: usize,
@@ -72,13 +81,11 @@ fn is_valid_sample(
     match data {
         RasterData::I64(values) => {
             let v = values[idx];
-            (!require_nonzero || v != 0)
-                && int_nodata.map_or_else(|| crate::histogram::is_valid(v as f64, nodata, data_type), |nd| i128::from(v) != nd)
+            is_valid_int64(i128::from(v), v as f64, nodata, int_nodata, data_type, require_nonzero)
         }
         RasterData::U64(values) => {
             let v = values[idx];
-            (!require_nonzero || v != 0)
-                && int_nodata.map_or_else(|| crate::histogram::is_valid(v as f64, nodata, data_type), |nd| i128::from(v) != nd)
+            is_valid_int64(i128::from(v), v as f64, nodata, int_nodata, data_type, require_nonzero)
         }
         _ => {
             let v = data.get_f64(idx);
@@ -147,6 +154,23 @@ fn finish_footprint(header: &RasterDataset, valid: Vec<u8>, options: &FootprintO
     Ok(if options.singlepart { super::geometry::singleparts(&out) } else { out })
 }
 
+/// Strip height for [`footprint_lazy_with_mask`], dropping block alignment when a single row of
+/// blocks would exceed either [`super::strips::bounded_alignment`] or a quarter of usable memory
+/// (capped at `4 * FOOTPRINT_STRIP_BYTES`) so wide rasters with tall tiles stay within memory
+/// limits.
+fn footprint_strip_rows(cols: usize, bands: usize, value_size: usize, block_h: Option<usize>, usable: Option<u64>) -> usize {
+    let budget =
+        usable.map_or(FOOTPRINT_STRIP_BYTES, |m| usize::try_from(m / 16).unwrap_or(usize::MAX).clamp(1 << 20, FOOTPRINT_STRIP_BYTES));
+    let max_aligned = usable
+        .map_or(FOOTPRINT_STRIP_BYTES * 4, |m| usize::try_from(m / 4).unwrap_or(usize::MAX).max(1 << 20))
+        .min(FOOTPRINT_STRIP_BYTES * 4);
+    let row_bytes = cols.saturating_mul(bands.max(1)).saturating_mul(value_size.max(1)).max(1);
+    let aligned =
+        super::strips::bounded_alignment(cols, bands, value_size, block_h).filter(|&h| h.saturating_mul(row_bytes) <= max_aligned);
+    let bh = aligned.unwrap_or(1).max(1);
+    (budget / row_bytes / bh).max(1) * bh
+}
+
 /// A single multipolygon containing every valid pixel, including holes and disconnected areas.
 /// Pixels connect through their sides (4-connectedness); regions touching only at a corner
 /// remain separate polygon members, as in GDAL's default footprint.
@@ -195,16 +219,26 @@ pub fn footprint_lazy(src: &mut LazyRaster, options: &FootprintOptions) -> Resul
 
 /// [`footprint_lazy`] with an optional [`LazyRaster`] mask read strip by strip alongside `src`.
 /// Supplying both `mask` and [`FootprintOptions::mask`] is rejected as an invalid argument.
-pub fn footprint_lazy_with_mask(src: &mut LazyRaster, mut mask: Option<&mut LazyRaster>, options: &FootprintOptions) -> Result<Layer> {
+pub fn footprint_lazy_with_mask(src: &mut LazyRaster, mask: Option<&mut LazyRaster>, options: &FootprintOptions) -> Result<Layer> {
+    footprint_lazy_in_strips(src, mask, options, None)
+}
+
+fn footprint_lazy_in_strips(
+    src: &mut LazyRaster,
+    mut mask: Option<&mut LazyRaster>,
+    options: &FootprintOptions,
+    strip_override: Option<usize>,
+) -> Result<Layer> {
     if mask.is_some() && options.mask.is_some() {
         return Err(Error::InvalidArgument("specify at most one footprint mask".into()));
     }
-    validate_attributes(&options.attributes)?;
-    if mask.is_none()
+    if strip_override.is_none()
+        && mask.is_none()
         && let Some(ds) = src.shared_dataset()
     {
         return footprint(&ds, options);
     }
+    validate_attributes(&options.attributes)?;
     let header = src.header();
     super::sample::check_raster(&header)?;
     let bands = selected_bands(&header, &options.bands)?;
@@ -233,12 +267,11 @@ pub fn footprint_lazy_with_mask(src: &mut LazyRaster, mut mask: Option<&mut Lazy
     let (cols, rows) = (header.raster.cols, header.raster.rows);
     let n = crate::dataset::fallible::len(&[rows, cols], "a footprint mask")?;
     let mut valid = crate::dataset::fallible::filled(n, u8::from(options.intersection), "a footprint mask")?;
-    if cols == 0 || rows == 0 {
-        return finish_footprint(&header, valid, options);
-    }
 
     let block_h = src.block_size().map(|(_, bh)| bh.max(1));
-    let strip_h = super::strips::strip_rows(cols, bands.len(), src.data_type().size_bytes(), block_h).max(1);
+    let strip_h = strip_override
+        .unwrap_or_else(|| footprint_strip_rows(cols, bands.len(), src.data_type().size_bytes(), block_h, crate::usable_memory()))
+        .max(1);
     let strip_bands: Vec<usize> = (1..=bands.len()).collect();
     let win_opts = WindowOptions { bands: bands.clone(), overview: None };
     let mask_win_opts = WindowOptions { bands: vec![1], overview: None };
@@ -265,4 +298,120 @@ pub fn footprint_lazy_with_mask(src: &mut LazyRaster, mut mask: Option<&mut Lazy
     }
 
     finish_footprint(&header, valid, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Raster;
+
+    fn assert_features_eq(actual: &Layer, expected: &Layer) {
+        assert_eq!(actual.features.len(), expected.features.len());
+        for (a, b) in actual.features.iter().zip(&expected.features) {
+            assert_eq!(a.fid, b.fid);
+            assert_eq!(a.geometry, b.geometry);
+            assert_eq!(a.attributes, b.attributes);
+        }
+    }
+
+    #[test]
+    fn strip_rows_drops_block_alignment_when_block_row_exceeds_memory_budget() {
+        // 65,536-wide single-band U64 raster with 1,024-row blocks: one block row is 512 MiB.
+        // Under a 256 MiB usable-memory limit (16 MiB strip budget, 64 MiB max aligned block row),
+        // alignment must drop to 32 rows (16 MiB) rather than requesting a 512 MiB window.
+        let rows_limited = footprint_strip_rows(65_536, 1, 8, Some(1_024), Some(256 << 20));
+        assert_eq!(rows_limited, 32);
+        assert!(rows_limited * 65_536 * 8 <= 16 << 20);
+
+        // Even without an explicit usable-memory cap, a 512 MiB block row drops alignment to stay <= 64 MiB.
+        let rows_unbounded = footprint_strip_rows(65_536, 1, 8, Some(1_024), None);
+        assert_eq!(rows_unbounded, 128);
+
+        // Moderate 60-band Float32 COG (1,440 px wide, 512-row tiles = 168.75 MiB <= 256 MiB) keeps block alignment.
+        let rows_cog = footprint_strip_rows(1_440, 60, 4, Some(512), None);
+        assert_eq!(rows_cog, 512);
+    }
+
+    #[test]
+    fn multi_strip_lazy_execution_matches_whole_footprint_with_in_memory_and_lazy_masks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig { cols: 3, rows: 4, bands: 2, data_type: DataType::F64, nodata: -1.0, ..Default::default() };
+        let values = vec![
+            // Band 1 (4 rows x 3 cols)
+            1.0, -1.0, 2.0, // row 0
+            3.0, 4.0, -1.0, // row 1
+            -1.0, 5.0, 6.0, // row 2
+            7.0, 8.0, 9.0, // row 3
+            // Band 2 (4 rows x 3 cols)
+            1.0, 2.0, -1.0, // row 0
+            -1.0, 4.0, 5.0, // row 1
+            6.0, 7.0, -1.0, // row 2
+            8.0, -1.0, 9.0, // row 3
+        ];
+        let ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+        let src_path = dir.path().join("multi.tif");
+        crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &Default::default()).unwrap();
+
+        let mask_cfg = RasterConfig { cols: 3, rows: 4, bands: 1, data_type: DataType::U8, nodata: 255.0, ..Default::default() };
+        let mask_ds = RasterDataset::new(
+            Raster::from_data(mask_cfg, vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 255.0, 1.0, 1.0, 1.0, 0.0]).unwrap(),
+            true,
+        );
+        let mask_path = dir.path().join("mask.tif");
+        crate::write_raster_dataset(&mask_ds, mask_path.to_str().unwrap(), &Default::default()).unwrap();
+
+        // Force 1-row strips (`row_offset > 0` across 4 strips) for intersection + in-memory FootprintOptions::mask.
+        let opts_mem_mask = FootprintOptions { intersection: true, mask: Some(mask_ds.clone()), ..Default::default() };
+        let expected = footprint(&ds, &opts_mem_mask).unwrap();
+        let mut lazy_src = crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap();
+        let got_mem_mask = footprint_lazy_in_strips(&mut lazy_src, None, &opts_mem_mask, Some(1)).unwrap();
+        assert_features_eq(&got_mem_mask, &expected);
+
+        // Also test 1-row strips with a LazyRaster mask (both window-backed and memory-backed).
+        let opts_no_mem_mask = FootprintOptions { intersection: true, ..Default::default() };
+        let mut lazy_mask = crate::open_raster_lazy(mask_path.to_str().unwrap()).unwrap();
+        let got_lazy_mask = footprint_lazy_in_strips(&mut lazy_src, Some(&mut lazy_mask), &opts_no_mem_mask, Some(1)).unwrap();
+        assert_features_eq(&got_lazy_mask, &expected);
+
+        let mut mem_backed_src = LazyRaster::from(ds);
+        let mut mem_backed_mask = LazyRaster::from(mask_ds);
+        let got_mem_lazy = footprint_lazy_in_strips(&mut mem_backed_src, Some(&mut mem_backed_mask), &opts_no_mem_mask, Some(1)).unwrap();
+        assert_features_eq(&got_mem_lazy, &expected);
+    }
+
+    #[test]
+    fn tall_block_wide_raster_streams_under_memory_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4_096, 1_024);
+        let mut values = vec![0.0; cols * rows];
+        for r in 300..800 {
+            for c in 100..200 {
+                values[r * cols + c] = 1.0;
+            }
+        }
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::F64, nodata: 0.0, ..Default::default() };
+        let ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+        let expected = footprint(&ds, &FootprintOptions::default()).unwrap();
+
+        let path = dir.path().join("wide_tall_blocks.tif");
+        let write_opts = crate::RasterWriteOptions {
+            creation_options: [("TILED", "YES"), ("BLOCKXSIZE", "256"), ("BLOCKYSIZE", "1024"), ("COMPRESS", "DEFLATE")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write_opts).unwrap();
+        drop(ds);
+
+        let path_str = path.to_str().unwrap();
+        // One 1,024-row block row of 4,096 F64 pixels is 32 MiB (> 24 MiB limit and > 16 MiB UNCHECKED).
+        crate::dataset::fallible::with_usable_memory(Some(24 << 20), || {
+            assert!(matches!(crate::open_raster(path_str), Err(Error::ResourceLimit(_))));
+            let mut lazy = crate::open_raster_lazy(path_str).unwrap();
+            assert_eq!(lazy.block_size(), Some((256, 1_024)));
+            let streamed = footprint_lazy(&mut lazy, &FootprintOptions::default()).unwrap();
+            assert_features_eq(&streamed, &expected);
+        });
+    }
 }

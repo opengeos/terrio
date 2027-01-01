@@ -5828,6 +5828,21 @@ test("footprint exposes mask, band combination and explicit attributes", () => {
   const selected=geo(terrio.footprint(source,{mask,bands:[1]}));
   const points=selected.features[0].geometry.coordinates[0][0].map(p=>p.join(","));
   assert.deepEqual(new Set(points),new Set(["0,1","1,1","1,2","0,2"]));
+
+  // Per-band nodata on band 2 via VRT is honored independently of band 1's nodata.
+  const b1=terrio.rasterFromArray(new Float64Array([0,1,0,0]),2,2,[0,1,0,2,0,-1],"EPSG:4326",0);
+  const b2=terrio.rasterFromArray(new Float64Array([-1,-1,5,-1]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-1);
+  const vrtXml='<VRTDataset rasterXSize="2" rasterYSize="2"><GeoTransform>0,1,0,2,0,-1</GeoTransform>'
+    +'<VRTRasterBand dataType="Float64" band="1"><NoDataValue>0</NoDataValue><SimpleSource><SourceFilename>b1.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>'
+    +'<VRTRasterBand dataType="Float64" band="2"><NoDataValue>-1</NoDataValue><SimpleSource><SourceFilename>b2.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>'
+    +'</VRTDataset>';
+  const vrt=terrio.openVrt(vrtXml,{"b1.tif":b1.toBytes("b1.tif"),"b2.tif":b2.toBytes("b2.tif")});
+  const onlyB2=geo(terrio.footprint(vrt,{bands:[2]}));
+  assert.equal(onlyB2.features.length,1);
+  const b2Pts=onlyB2.features[0].geometry.coordinates[0][0].map(p=>p.join(","));
+  assert.deepEqual(new Set(b2Pts),new Set(["0,0","1,0","1,1","0,1"]));
+  assert.equal(geo(terrio.footprint(vrt,{intersection:true})).features.length,0);
+  vrt.free();b1.free();b2.free();
 });
 
 test("geometry checks, repairs, buffer and grouped dissolve use the shared engines", () => {
