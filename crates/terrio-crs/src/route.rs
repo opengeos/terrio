@@ -650,7 +650,7 @@ impl Route {
     pub fn apply_back(ran: &AppliedOps, p: Point, beside: LegHeights) -> Option<Point> {
         let back = || ran.iter().rev().map(|(op, reverse)| (op.as_ref(), !reverse));
         let q = if beside.model || ran.len() == 1 {
-            back().try_fold(p, |q, (op, reverse)| datum::run_op(op, q, reverse, beside.three_d || op.geocentric))?
+            back().try_fold(p, |q, (op, reverse)| datum::run_op(op, q, reverse, beside.three_d || (beside.model && op.geocentric)))?
         } else {
             run_chain(back(), p, beside.three_d)?
         };

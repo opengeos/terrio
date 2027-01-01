@@ -818,7 +818,8 @@ impl Op {
     }
 
     /// The flags of the area it has in common with `within`, as PROJ names the area of a chain:
-    /// by the one the other holds, or not at all. From ED50 + NN54 height, ED50 to WGS 84 (23),
+    /// by the one the other holds, else, when they only overlap, not at all, and PROJ takes an area
+    /// without a name for unknown. From ED50 + NN54 height, ED50 to WGS 84 (23),
     /// whose own area is offshore, is not offshore beside the geoid model of onshore Norway.
     fn area_flags_within(&self, within: Option<&[f64; 4]>) -> AreaFlags {
         match within {
