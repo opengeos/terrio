@@ -8,7 +8,7 @@
 use terrio::crs::SpatialRef;
 use terrio::pointcloud::{self, ConvertOptions, PlyEncoding, PointFilter, PointFormat, PointReadOptions, PointWriteOptions, ReturnKind};
 
-/// Which points to read.
+// Which points to read.
 #[derive(clap::Args)]
 pub struct PointArgs {
     /// Keep the points in these bounds, in the input's CRS.
@@ -52,7 +52,7 @@ impl PointArgs {
     }
 }
 
-/// How to write point clouds.
+// How to write point clouds.
 #[derive(clap::Args)]
 pub struct PointWriteArgs {
     /// The output point data record format (0 to 10). By default, the input's (6 to 8 for COPC).

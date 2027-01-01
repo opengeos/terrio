@@ -11,9 +11,9 @@ use super::edit::parse_nodata;
 use super::rasterout::{OutputArgs, parse_bbox};
 use terrio::ops::create::{CreateOptions, create_raster_file};
 
-/// Create a raster: its size, bands, data type, CRS, extent, nodata and metadata, every band
-/// filled with a burn value (else the nodata value, else 0), from scratch or like a template
-/// (like gdal raster create and gdal_create).
+// Create a raster: its size, bands, data type, CRS, extent, nodata and metadata, every band
+// filled with a burn value (else the nodata value, else 0), from scratch or like a template
+// (like gdal raster create and gdal_create).
 #[derive(clap::Args)]
 pub struct Args {
     /// The output raster.

@@ -8,7 +8,7 @@ use terrio::formats::RasterDriver;
 use terrio::hyperspectral::{self, OpenOptions, Sensor, SpectralCube, WavelengthMethod};
 use terrio::{Error, RasterWriteOptions, Result};
 
-/// Shared options for opening a hyperspectral scene.
+// Shared options for opening a hyperspectral scene.
 #[derive(clap::Args)]
 pub struct OpenArgs {
     /// Explicit sensor override (emit, pace, neon, prisma, tanager, aviris, enmap, desis, wyvern).
@@ -66,7 +66,7 @@ impl OpenArgs {
     }
 }
 
-/// Arguments for `terrio hsinfo`.
+// Arguments for `terrio hsinfo`.
 #[derive(clap::Args)]
 pub struct InfoArgs {
     /// Hyperspectral file path or remote URL.
@@ -78,7 +78,7 @@ pub struct InfoArgs {
     json: bool,
 }
 
-/// Arguments for `terrio hsextract`.
+// Arguments for `terrio hsextract`.
 #[derive(clap::Args)]
 pub struct ExtractArgs {
     /// Hyperspectral file path or remote URL.
@@ -111,7 +111,7 @@ pub struct ExtractArgs {
     csv: bool,
 }
 
-/// Arguments for `terrio hsexport`.
+// Arguments for `terrio hsexport`.
 #[derive(clap::Args)]
 pub struct ExportArgs {
     /// Hyperspectral file path or remote URL.

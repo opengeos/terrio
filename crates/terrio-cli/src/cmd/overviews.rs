@@ -13,14 +13,14 @@ use terrio::ops::overview::{
     DeleteOptions, OverviewOptions, RefreshOptions, add_overviews, delete_overviews, like_bounds, refresh_overviews,
 };
 
-/// Build overviews of a GeoTIFF in place, or in its `.ovr` sidecar (like gdaladdo and `gdal raster
-/// overview add`); with `--clean`, delete them (`gdal raster overview delete`); with `--refresh`,
-/// recompute them from the full-resolution image (`gdal raster overview refresh`).
-///
-/// The file is updated through a copy renamed over it: an error leaves it as it was. Only local,
-/// writable little-endian GeoTIFFs are updated; with `--external`, only the `.ovr` sidecar is
-/// written (and, for a `.msk` sidecar mask, the mask's overviews in its `.msk.ovr`), so the
-/// GeoTIFF may be read-only (gdaladdo's `-ro`).
+// Build overviews of a GeoTIFF in place, or in its `.ovr` sidecar (like gdaladdo and `gdal raster
+// overview add`); with `--clean`, delete them (`gdal raster overview delete`); with `--refresh`,
+// recompute them from the full-resolution image (`gdal raster overview refresh`).
+//
+// The file is updated through a copy renamed over it: an error leaves it as it was. Only local,
+// writable little-endian GeoTIFFs are updated; with `--external`, only the `.ovr` sidecar is
+// written (and, for a `.msk` sidecar mask, the mask's overviews in its `.msk.ovr`), so the
+// GeoTIFF may be read-only (gdaladdo's `-ro`).
 #[derive(clap::Args)]
 pub struct Args {
     /// The GeoTIFF.

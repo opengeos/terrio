@@ -29,8 +29,11 @@ struct Cli {
     command: Command,
 }
 
+// `defer` leaves the arguments of a subcommand undefined until it is used: defining those of all the
+// subcommands took most of the time of a short command. Clap then takes the doc comment of a struct
+// of arguments for the description of the subcommand, so those structs have a plain comment.
 #[derive(Subcommand)]
-#[command(next_display_order = None)]
+#[command(defer = true, next_display_order = None)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
     /// Summarize a raster, vector dataset or point cloud.
@@ -772,6 +775,41 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(super::STACK_SIZE)
             .spawn(|| <super::Cli as clap::CommandFactory>::command().debug_assert())
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_subcommand_is_defined_when_it_is_used_and_keeps_its_description() {
+        std::thread::Builder::new()
+            .stack_size(super::STACK_SIZE)
+            .spawn(|| {
+                use super::cmd;
+                use clap::{Args, CommandFactory};
+                let group = clap::Command::new;
+                for command in [
+                    super::Cli::command(),
+                    cmd::filter::Args::augment_args(group("filter")),
+                    cmd::lineref::Args::augment_args(group("lineref")),
+                    cmd::stac::Args::augment_args(group("stac")),
+                    cmd::vpc::Args::augment_args(group("vpc")),
+                    cmd::vsi::Args::augment_args(group("vsi")),
+                ] {
+                    let mut built = command.clone();
+                    built.build();
+                    assert!(command.has_subcommands());
+                    for sub in command.get_subcommands() {
+                        let path = format!("{} {}", command.get_name(), sub.get_name());
+                        let defined = sub.get_arguments().count() + sub.get_subcommands().count();
+                        assert_eq!(defined, 0, "`{path}`: set `defer = true` on the enum of its subcommand");
+                        let about =
+                            |c: &clap::Command| (c.get_about().map(ToString::to_string), c.get_long_about().map(ToString::to_string));
+                        let used = built.find_subcommand(sub.get_name()).unwrap();
+                        assert_eq!(about(used), about(sub), "`{path}`: give the struct of its arguments a `//` comment, not `///`");
+                    }
+                }
+            })
             .unwrap()
             .join()
             .unwrap();
