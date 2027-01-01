@@ -699,6 +699,13 @@ fn outputs_are_written_through_symbolic_links() {
         assert!(d.join("x.ndjson").is_symlink());
         assert_eq!(read(d.join("real/x.ndjson")).lines().count(), 2);
     }
+    // But not two items to one file.
+    std::fs::create_dir(d.join("items")).unwrap();
+    std::os::unix::fs::symlink("b.json", d.join("items/a.json")).unwrap();
+    for overwrite in [&[][..], &["--overwrite"]] {
+        refused(d, "raster", &[&["tiles/*.tif", "-o", "items/"], overwrite].concat(), "the same file as that of another item");
+        assert!(!d.join("items/b.json").exists());
+    }
 }
 
 /// With a limit on the size of files, as a full disk has.

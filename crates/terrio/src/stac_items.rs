@@ -5,7 +5,9 @@
 //! folder ([`write_stac_items`]): a GeoJSON ItemCollection, newline-delimited JSON, STAC GeoParquet
 //! or an item per file. [`crate::stac_item`] describes each.
 
-use crate::stac_item::{ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, link_from, write_whole};
+use crate::stac_item::{
+    ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, is_encoded, link_from, write_whole,
+};
 use crate::vfs::Location;
 use crate::vsi::redact_diagnostic_location;
 use crate::{Error, Result};
@@ -205,6 +207,16 @@ pub fn write_stac_items(
         let shown = if is_folder { crate::vfs::shown_local_path(&existing.to_string_lossy()).to_string() } else { shown };
         return Err(Error::InvalidArgument(format!("'{shown}' already exists: overwrite (--overwrite) to replace it")));
     }
+    if outputs.iter().any(|p| p.is_symlink()) {
+        let mut targets = HashSet::new();
+        for output in &outputs {
+            if !targets.insert(crate::relative_link::resolve_output(&link_target(output))?) {
+                let output = output.to_string_lossy();
+                let shown = crate::vfs::shown_local_path(&output);
+                return Err(Error::InvalidArgument(format!("'{shown}' is the same file as that of another item, by a symbolic link")));
+            }
+        }
+    }
     for input in inputs {
         // The file itself, also of a name for a part of it (`/vsisubfile/`, `/vsizip/`, a subdataset).
         if let Location::Local(input) = Location::parse(&asset_location(input)).backing()
@@ -244,6 +256,17 @@ pub fn write_stac_items(
     };
     write_whole(&path, &bytes, overwrite)?;
     Ok(made)
+}
+
+/// The file that the symbolic link `path` leads to, which need not exist, or `path` itself.
+fn link_target(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&path) else { break };
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    path
 }
 
 /// The error of an item that was created, but whose file was not.
@@ -303,10 +326,7 @@ fn published(base: &str, location: &str) -> Result<String> {
     // `/vsicurl/` is followed by a URL.
     let location = location.trim_start_matches("/vsicurl/");
     let is_url = location.contains("://");
-    let starts = |text: &str, schemes: &[&str]| schemes.iter().any(|s| text.get(..s.len()).is_some_and(|t| t.eq_ignore_ascii_case(s)));
-    // Names are encoded in the URLs of web servers and files, and those of local files and the keys of
-    // object stores are not.
-    let encoded = starts(location, &["http://", "https://", "file://"]);
+    let encoded = is_encoded(location);
     let path = if encoded { location.split(['?', '#']).next().unwrap_or(location) } else { location };
     let separators: &[char] = if is_url || !cfg!(windows) { &['/'] } else { &['/', '\\'] };
     let mut parts = path.rsplit(separators);
@@ -319,7 +339,7 @@ fn published(base: &str, location: &str) -> Result<String> {
     if name.is_empty() {
         return Err(Error::InvalidArgument("a base URL needs a dataset with a file name: give the asset's href".into()));
     }
-    let web = starts(base, &["http://", "https://"]);
+    let web = ["http://", "https://"].iter().any(|s| base.get(..s.len()).is_some_and(|b| b.eq_ignore_ascii_case(s)));
     if encoded && !web {
         name = crate::vsi::listing::percent_decoded(&name);
     }
@@ -410,6 +430,17 @@ mod tests {
         }
         assert!(published("https://a.com", "").is_err());
         assert!(published("https://a.com", "ept.json").is_err());
+    }
+
+    #[test]
+    fn files_are_named_by_the_whole_key_of_an_object() {
+        let names = |inputs: &[&str]| -> Vec<String> {
+            let inputs: Vec<String> = inputs.iter().map(|i| i.to_string()).collect();
+            let files = item_files(&inputs, Path::new(""), &Default::default()).unwrap();
+            files.iter().map(|f| f.to_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(names(&["s3://b/x/a#1.tif", "s3://b/x/a#2.tif", "/vsis3/b/a#3.tif"]), ["a#1.json", "a#2.json", "a#3.json"]);
+        assert_eq!(names(&["https://a.com/a.tif?sig=x.y#1", "/vsicurl/https://a.com/b.tif?sig=x.y"]), ["a.json", "b.json"]);
     }
 
     #[cfg(feature = "pointcloud")]

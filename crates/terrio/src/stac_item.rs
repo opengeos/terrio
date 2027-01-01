@@ -235,8 +235,9 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
 }
 
 /// Writes a file whole or not at all, so that a failure leaves the one it replaces as it was. Without
-/// `overwrite`, one that was created since the caller looked is not replaced either. What is not a
-/// regular file, such as `/dev/stdout`, is written in place.
+/// `overwrite`, one that was created since the caller looked is not replaced either, except within a
+/// moment on file systems without hard links. What is not a regular file, such as `/dev/stdout`, is
+/// written in place.
 pub(crate) fn write_whole(path: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     use std::io::ErrorKind::{AlreadyExists, NotFound};
     let found = std::fs::metadata(path);
@@ -255,7 +256,8 @@ pub(crate) fn write_whole(path: &std::path::Path, bytes: &[u8], overwrite: bool)
             "'{}' was created while the datasets were read: overwrite (--overwrite) to replace it",
             crate::vfs::shown_local_path(&path.to_string_lossy())
         ))),
-        // Some file systems have no hard links, which are what does not replace a file.
+        // Some file systems have no hard links, which are what does not replace a file. On those, one
+        // created between this look and the renaming is replaced.
         Err(Error::Io(_)) if !overwrite && !path.exists() => write(true),
         result => result,
     }
@@ -478,10 +480,17 @@ fn forward_slashes(location: String) -> String {
     if cfg!(windows) && !location.contains("://") && !location.starts_with(r"\\?\") { location.replace('\\', "/") } else { location }
 }
 
+/// Whether `location` is a URL of a web server or file, whose names are encoded and end at a `?` or `#`.
+/// The names of local files and the keys of object stores are neither.
+pub(crate) fn is_encoded(location: &str) -> bool {
+    ["http://", "https://", "file://"].iter().any(|s| location.get(..s.len()).is_some_and(|l| l.eq_ignore_ascii_case(s)))
+}
+
 /// A location's file name without its last extension, or the folder's name of an EPT dataset.
 pub(crate) fn file_stem(location: &str) -> String {
     let location = location.strip_prefix(r"\\?\").unwrap_or(location);
-    let path = if location.contains("://") { location.split(['?', '#']).next().unwrap_or(location) } else { location };
+    let location = location.trim_start_matches("/vsicurl/");
+    let path = if is_encoded(location) { location.split(['?', '#']).next().unwrap_or(location) } else { location };
     if let Some(folder) = path.strip_suffix("ept.json").and_then(|p| p.strip_suffix(['/', '\\'])).filter(|p| !p.is_empty()) {
         return folder.rsplit(['/', '\\']).next().unwrap_or(folder).to_string();
     }

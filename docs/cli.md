@@ -548,8 +548,8 @@ COPC file. On a 24-core computer, 24 tiles of 81 MB took 30 seconds with `-j 4` 
 `-j 24`, which used 1.3 GB in all. The memory above leaves room for denser files.
 
 - Lower `--jobs` to leave cores for other programs, or for files on a hard disk or a slow network drive,
-  which are read faster a few at a time. `--threads N` limits the cores of the whole command instead,
-  and with them the default jobs.
+  which are read faster a few at a time. `--threads N` limits the cores that they share, and the
+  default jobs that follow the cores, but not the datasets read at once otherwise: each can use one more.
 - A remote LAS or LAZ file that is not COPC is first downloaded to the temporary folder: allow disk space
   for one per job.
 - Rasters in formats that are not read in pieces, such as PNG, take the memory of all their pixels.
