@@ -220,11 +220,8 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
     };
     let output_path = crate::relative_link::resolve_output(&output_path)?;
     let mut options = options.clone();
-    // The file itself, also of a name for a part of it (`/vsisubfile/`, `/vsizip/`, a subdataset).
-    if let Location::Local(input) = Location::parse(&asset_location(path)).backing()
-        && crate::ops::same_file(input, &output_path)
-    {
-        return Err(Error::InvalidArgument(format!("'{shown}': the output would overwrite the input")));
+    if Outputs::new(std::slice::from_ref(&output_path))?.overwrite(path) {
+        return Err(Error::InvalidArgument(format!("'{shown}': {OVERWRITES}")));
     }
     link_from(output_path.parent().unwrap_or(std::path::Path::new("")), path, &mut options);
     let item = create(path, &options)?;
@@ -232,6 +229,56 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
     text.push(b'\n');
     write_whole(&output_path, &text, true)?;
     Ok(item)
+}
+
+pub(crate) const OVERWRITES: &str = "the output would overwrite the input or a file in it";
+
+/// The files to write, to compare with the datasets, of which there can be as many.
+pub(crate) struct Outputs {
+    /// Where each is, or will be, with symbolic links followed.
+    targets: Vec<std::path::PathBuf>,
+    /// The sizes of those that exist, which only files of the same size can be.
+    existing: Vec<(std::path::PathBuf, u64)>,
+}
+
+impl Outputs {
+    pub(crate) fn new(outputs: &[std::path::PathBuf]) -> Result<Self> {
+        let targets = outputs.iter().map(|p| crate::relative_link::resolve_output(&link_target(p))).collect::<Result<Vec<_>>>()?;
+        let existing = targets.iter().filter_map(|p| Some((p.clone(), std::fs::metadata(p).ok()?.len()))).collect();
+        Ok(Self { targets, existing })
+    }
+
+    /// The index of an output that is the same file as one before it.
+    pub(crate) fn repeated(&self) -> Option<usize> {
+        let mut seen = std::collections::HashSet::new();
+        self.targets.iter().position(|target| !seen.insert(target))
+    }
+
+    /// Whether writing them would replace the dataset at `path`, also where that names a part of it
+    /// (`/vsisubfile/`, `/vsizip/`, a subdataset), or a file in its folder, such as the metadata of a
+    /// Zarr store.
+    pub(crate) fn overwrite(&self, path: &str) -> bool {
+        let location = Location::parse(&asset_location(path));
+        let Location::Local(input) = location.backing() else { return false };
+        [Some(input.as_path()), crate::ops::subdataset_file(input)].into_iter().flatten().any(|input| match std::fs::metadata(input) {
+            Ok(m) if m.is_dir() => {
+                std::fs::canonicalize(input).is_ok_and(|folder| self.targets.iter().any(|target| target.starts_with(&folder)))
+            }
+            Ok(m) => self.existing.iter().any(|(output, size)| *size == m.len() && crate::ops::same_literal_file(input, output)),
+            Err(_) => false,
+        })
+    }
+}
+
+/// The file that the symbolic link `path` leads to, which need not exist, or `path` itself.
+fn link_target(path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = path.to_path_buf();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&path) else { break };
+        path = path.parent().unwrap_or(std::path::Path::new("")).join(target);
+    }
+    path
 }
 
 /// Writes a file whole or not at all, so that a failure leaves the one it replaces as it was. Without

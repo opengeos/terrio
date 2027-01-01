@@ -6,7 +6,8 @@
 //! or an item per file. [`crate::stac_item`] describes each.
 
 use crate::stac_item::{
-    ItemStatistics, StacItemOptions, asset_location, check, create_stac_raster, file_stem, is_encoded, link_from, write_whole,
+    ItemStatistics, OVERWRITES, Outputs, StacItemOptions, asset_location, check, create_stac_raster, file_stem, is_encoded, link_from,
+    write_whole,
 };
 use crate::vfs::Location;
 use crate::vsi::redact_diagnostic_location;
@@ -191,6 +192,8 @@ pub fn write_stac_items(
     };
     let path = crate::relative_link::resolve_output(&path)?;
     let is_folder = format == StacItemsFormat::Folder;
+    // The relative links of the items start from the folder itself, not from a symbolic link to it.
+    let path = if is_folder { std::fs::canonicalize(&path).unwrap_or(path) } else { path };
     let folder = if is_folder { path.as_path() } else { path.parent().unwrap_or(Path::new("")) };
     // What would fail after the datasets are read, which can take hours, fails before.
     if is_folder && path.exists() && !path.is_dir() {
@@ -207,23 +210,14 @@ pub fn write_stac_items(
         let shown = if is_folder { crate::vfs::shown_local_path(&existing.to_string_lossy()).to_string() } else { shown };
         return Err(Error::InvalidArgument(format!("'{shown}' already exists: overwrite (--overwrite) to replace it")));
     }
-    if outputs.iter().any(|p| p.is_symlink()) {
-        let mut targets = HashSet::new();
-        for output in &outputs {
-            if !targets.insert(crate::relative_link::resolve_output(&link_target(output))?) {
-                let output = output.to_string_lossy();
-                let shown = crate::vfs::shown_local_path(&output);
-                return Err(Error::InvalidArgument(format!("'{shown}' is the same file as that of another item, by a symbolic link")));
-            }
-        }
+    let files = Outputs::new(&outputs)?;
+    if let Some(i) = files.repeated() {
+        let output = outputs[i].to_string_lossy();
+        let shown = crate::vfs::shown_local_path(&output);
+        return Err(Error::InvalidArgument(format!("'{shown}' is the same file as that of another item, by a symbolic link")));
     }
-    for input in inputs {
-        // The file itself, also of a name for a part of it (`/vsisubfile/`, `/vsizip/`, a subdataset).
-        if let Location::Local(input) = Location::parse(&asset_location(input)).backing()
-            && outputs.iter().any(|p| p.exists() && crate::ops::same_file(input, p))
-        {
-            return Err(Error::InvalidArgument(format!("'{shown}': the output would overwrite the input")));
-        }
+    if inputs.iter().any(|input| files.overwrite(input)) {
+        return Err(Error::InvalidArgument(format!("'{shown}': {OVERWRITES}")));
     }
     // The folders to create, from the innermost.
     let missing: Vec<&Path> = folder.ancestors().take_while(|p| is_folder && !p.as_os_str().is_empty() && !p.exists()).collect();
@@ -256,17 +250,6 @@ pub fn write_stac_items(
     };
     write_whole(&path, &bytes, overwrite)?;
     Ok(made)
-}
-
-/// The file that the symbolic link `path` leads to, which need not exist, or `path` itself.
-fn link_target(path: &Path) -> PathBuf {
-    let mut path = path.to_path_buf();
-    // As many as Linux follows.
-    for _ in 0..40 {
-        let Ok(target) = std::fs::read_link(&path) else { break };
-        path = path.parent().unwrap_or(Path::new("")).join(target);
-    }
-    path
 }
 
 /// The error of an item that was created, but whose file was not.

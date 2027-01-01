@@ -511,6 +511,8 @@ terrio stac raster 'dems/*.tif' -o dems.parquet --asset-base-url https://example
 - A dataset that cannot be described does not keep the others from being written: it is listed at the end,
   and the exit status is 1. Nothing is written when all fail. A folder that is written again keeps the item
   that such a dataset had there.
+- An output in a dataset that is a folder, such as a Zarr store, is refused, as it could replace the
+  store's own files.
 - A wildcard or list makes a collection even when it names one dataset. Without `-o`, the ItemCollection,
   or with `--format ndjson` its lines, are printed.
 - A GeoParquet column has one type. Where the units of `proj:projjson` are names (`"degree"`) and objects,

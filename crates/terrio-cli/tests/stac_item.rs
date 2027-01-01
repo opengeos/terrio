@@ -699,6 +699,12 @@ fn outputs_are_written_through_symbolic_links() {
         assert!(d.join("x.ndjson").is_symlink());
         assert_eq!(read(d.join("real/x.ndjson")).lines().count(), 2);
     }
+    // The links of items in a folder start from where it is.
+    std::fs::create_dir(d.join("real/deep")).unwrap();
+    std::os::unix::fs::symlink("real/deep", d.join("lnk")).unwrap();
+    ok(d, &["stac", "raster", "tiles/a.tif", WHEN[0], WHEN[1], "-o", "lnk/"]);
+    let item: Value = serde_json::from_str(&read(d.join("real/deep/a.json"))).unwrap();
+    assert_eq!(item["assets"]["data"]["href"], "./../../tiles/a.tif");
     // But not two items to one file.
     std::fs::create_dir(d.join("items")).unwrap();
     std::os::unix::fs::symlink("b.json", d.join("items/a.json")).unwrap();
@@ -782,6 +788,21 @@ fn outputs_that_cannot_hold_the_items_are_refused_before_reading() {
     let args = ["/vsisubfile/0,tiles/a.tif", "tiles/b.tif", WHEN[0], WHEN[1], "-o", "tiles/a.tif", "-f", "ndjson", "--overwrite"];
     refused(d, "raster", &args, "overwrite the input");
     assert_eq!(std::fs::read(d.join("tiles/a.tif")).unwrap(), before);
+    // Nor is a file in an input that is a folder, such as the metadata of a Zarr store.
+    std::fs::create_dir(d.join("zarr.zarr")).unwrap();
+    std::fs::write(d.join("zarr.zarr/zarr.json"), "metadata").unwrap();
+    for args in [
+        &["zarr.zarr", "-o", "zarr.zarr/"][..],
+        &["ZARR:\"zarr.zarr\":/a", "-o", "zarr.zarr/zarr.json"],
+        &["tiles/a.tif", "zarr.zarr", "-o", "zarr.zarr/new.ndjson"],
+    ] {
+        refused(d, "raster", &[args, &["--overwrite", WHEN[0], WHEN[1]]].concat(), "overwrite the input");
+    }
+    let (store, file) = (d.join("zarr.zarr"), d.join("zarr.zarr/zarr.json"));
+    let error = terrio::stac_item::write_stac_raster(store.to_str().unwrap(), file.to_str().unwrap(), &Default::default());
+    assert!(error.unwrap_err().to_string().contains("overwrite the input"));
+    assert_eq!(read(file), "metadata");
+    assert!(!d.join("zarr.zarr/new.ndjson").exists());
     #[cfg(unix)]
     {
         let printed = ok(d, &["stac", "raster", "tiles/*.tif", WHEN[0], WHEN[1], "-f", "ndjson", "-o", "/dev/stdout"]);

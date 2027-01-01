@@ -240,3 +240,19 @@ def test_items_of_a_list(raster, tmp_path):
         terrio.create_stac_raster(paths, format="ndjson", datetime="2024-06-01")
     with pytest.raises(ValueError, match="are for paths"):
         terrio.create_stac_raster(raster, format="ndjson", id="a", datetime="2024-06-01")
+
+
+def test_items_do_not_replace_the_files_of_a_store(raster, tmp_path):
+    store = tmp_path / "zarr.zarr"
+    terrio.write_raster(raster, str(store), driver="Zarr", options={"format": "ZARR_V3"})
+    before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
+    assert store / "zarr.json" in before
+    for src in (store, [store]):
+        for dst in (store, store / "zarr.json"):
+            with pytest.raises(ValueError, match="overwrite the input"):
+                terrio.create_stac_raster(src, dst, datetime="2024-01-01")
+    assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
+    item = terrio.create_stac_raster(
+        store, tmp_path / "items", format="folder", datetime="2024-01-01"
+    )
+    assert item["assets"]["data"]["href"] == "./../zarr.zarr"

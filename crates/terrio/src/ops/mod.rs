@@ -286,7 +286,7 @@ impl Resampling {
 }
 
 /// The file that a subdataset is in, by its name, when it names one.
-fn subdataset_file(path: &std::path::Path) -> Option<&std::path::Path> {
+pub(crate) fn subdataset_file(path: &std::path::Path) -> Option<&std::path::Path> {
     let (_, file, _) = vrt::subdataset_parts(path.to_str()?).ok()??;
     Some(std::path::Path::new(file))
 }
