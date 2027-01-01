@@ -662,6 +662,9 @@ fn tool_list() -> Vec<Value> {
             if name == "preview" {
                 description.push_str("\n\nOver MCP, omit `-o` to receive the PNG image directly; `--display` is for terminals only.");
             }
+            if name == "stac" {
+                description.push_str("\n\nOver MCP, `--check-links` and `--download-schemas` of `validate` are refused, and its errors do not quote the document.");
+            }
             // The help offers `@FILE` input lists, which tool calls refuse (`expand_file_lists`).
             if offers_file_lists(&mut c) {
                 description.push_str("\n\nOver MCP, `@FILE` lists are refused: pass each input as an item of `args`.");

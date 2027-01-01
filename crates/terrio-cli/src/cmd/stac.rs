@@ -3,7 +3,8 @@
 //     rio_stac/scripts/cli.py
 // No code is translated from these sources.
 
-//! `terrio stac`: the STAC Item of a raster, as `rio stac` creates it, and of a point cloud.
+//! `terrio stac`: the STAC Item of a raster, as `rio stac` creates it, and of a point cloud, and the
+//! validation of STAC documents (`stac_validate.rs`).
 
 use serde_json::Value;
 use terrio::stac_item::{
@@ -34,12 +35,21 @@ enum Command {
     /// a small overview or from blocks spread over the raster, `--stats none` reads only the header.
     /// Prints the item, or writes it with `-o`.
     Raster(RasterArgs),
+    /// Validate STAC items, collections and catalogs.
+    ///
+    /// Validates each document, and each member of a list such as API search results, against the
+    /// JSON Schemas of its STAC version and of the extensions it declares; `--check-links` also
+    /// checks that its assets exist. Schemas that are not part of terrio are downloaded only with
+    /// `--download-schemas`; without it a document that declares one is not valid. The exit status is
+    /// 1 when a document is not valid. Needs a build of terrio with the `stac-validate` feature.
+    Validate(super::stac_validate::Args),
 }
 
 pub fn run(a: Args) -> Result<()> {
     match a.command {
         Command::PointCloud(a) => run_pointcloud(a),
         Command::Raster(a) => run_raster(a),
+        Command::Validate(a) => super::stac_validate::run(a),
     }
 }
 

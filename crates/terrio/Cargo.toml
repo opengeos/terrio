@@ -36,6 +36,8 @@ spade = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
 shlex.workspace = true
+# STAC validation. Its regular expressions have the look-aheads of the extensions' schemas.
+jsonschema = { version = "0.65", default-features = false, optional = true }
 # Parses numbers exactly. `json-order` keeps JSON object keys (properties, fields) in file order.
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 zip.workspace = true
@@ -141,6 +143,9 @@ hecras = ["netcdf-hdf5", "dep:ras-commander-fast-hdf"]
 hyperspectral = ["netcdf-hdf5"]
 ## XLSX and XLSM workbooks as vector layers (pure Rust).
 xlsx = []
+## Validation of STAC documents against JSON Schemas (the `stac_validate` module), which are built in
+## with a schema validator. Off by default for the size they add to a program.
+stac-validate = ["dep:jsonschema"]
 ## OpenStreetMap PBF and XML.
 osm = ["dep:memmap2"]
 ## LZMA-compressed GeoTIFFs.

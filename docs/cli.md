@@ -147,7 +147,8 @@ file. A list must be a regular file of at most 64 MiB. As in GDAL, every input b
 is read as a list: name a file whose name begins with `@` as `./@name.tif`. The [MCP tools](#mcp)
 refuse `@FILE`, since errors naming listed paths would let a client read a text file back line by
 line; MCP clients pass the inputs as arguments instead. They also refuse the GML `--oo XSD=`
-option, which reads a further file or URL. Lists mix with paths given directly:
+option, which reads a further file or URL, and the `--check-links` and `--download-schemas` of
+[`stac validate`](#stac-validate), whose errors do not quote the document there. Lists mix with paths given directly:
 
 ```sh
 terrio mosaic @filelist.txt naip.vrt
@@ -481,7 +482,8 @@ mask-report difference.
 ## stac
 
 `terrio stac` creates the [STAC](https://stacspec.org) 1.1 Items of [rasters](#stac-raster) and
-[point clouds](#stac-pointcloud), one at a time.
+[point clouds](#stac-pointcloud), one at a time, and [validates](#stac-validate) items, collections and
+catalogs.
 
 ### stac pointcloud
 
@@ -581,6 +583,56 @@ A footprint that crosses the antimeridian is a MultiPolygon cut there, and one a
 it. A raster without a CRS or geotransform (one with only ground control points included) gets a null
 geometry and a warning, where `rio stac` gives the whole world. `--a-srs` gives a missing CRS; a missing
 geotransform must first be set in the file. Histograms are not written.
+
+### stac validate
+
+```sh
+terrio stac validate item.json
+terrio stac validate items/*.json --check-links
+terrio stac validate "https://example.com/stac/search?collections=dem&limit=100" --json
+```
+
+The published binaries and Python wheels do not include this command: it needs a build with the
+`stac-validate` feature, which is off by default for its size.
+
+```sh
+cargo install terrio-cli --features stac-validate
+```
+
+Other builds list the command, and it fails with "built without the `stac-validate` feature".
+
+`stac validate` checks [STAC](https://stacspec.org) items, collections and catalogs, and lists of them
+(a FeatureCollection of items, such as search results, or the collections of an API), against the JSON
+Schemas of their STAC version and of each extension in their `stac_extensions`. Each error says where it
+is, as `features[3].properties.datetime`. The exit status is 1 when a document is not valid or cannot
+be read.
+
+- The schemas of STAC 1.0.0 and 1.1.0 and of the extensions that `stac raster` and `stac pointcloud`
+  write (projection, raster, EO, pointcloud and classification 2.0.0) are part of terrio, so their items
+  are validated offline. Nothing is requested for others: a document that declares one is reported as not
+  valid, with an error that names the schema that was not checked, given for each member of a list that
+  declares it.
+- `--download-schemas` downloads those schemas, and the ones they refer to, from the URLs that the document
+  and its schemas name, so a document can then have terrio send requests to the servers it names. One
+  that cannot be downloaded is an error. Headers set for every request (`GDAL_HTTP_HEADERS`) are sent
+  only to the origin (scheme, host and port) of a remote document that you name, not to other origins of
+  schemas; those set for a URL prefix are sent there. Schemas are never read from local files.
+  `--check-links` does not turn this on, nor does this turn on `--check-links`.
+- Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
+- Newline-delimited JSON is validated as a list of its items.
+- `--check-links` also checks that each asset and link exists, local or remote; of a remote
+  file, one byte is read.
+  Links that are templates or need a request other than `GET`, such as a `POST` search, are passed over;
+  those that name no file, such as `mailto:`, give a warning.
+  A remote document's assets that would be read with your credentials are left unchecked, with a warning,
+  unless `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
+- `--json` prints an array with, for each input, `input`, `valid`, `type`, `count`, `errors`, `warnings`,
+  `schemas` and `links_checked`, or for one that cannot be read or is not STAC, `input`, `valid` (false)
+  and `error`.
+- Of search results in pages, only the page given is validated; `--check-links` checks that its
+  `next` page exists.
+- URLs are shown with the search parameters `bbox`, `collections`, `datetime`, `ids` and `limit`; the
+  values of any others, which could be credentials, are shown as `<redacted>`.
 
 ## validate-cog
 
@@ -5069,7 +5121,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.67"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.68"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

@@ -317,6 +317,12 @@ an open `PointCloudReader`. The options' `projection`, `raster`, `eo`, `pointclo
 extensions, which are off by default. See [`terrio stac raster`](cli.md#stac-raster) and
 [`terrio stac pointcloud`](cli.md#stac-pointcloud).
 
+With the `stac-validate` feature (off by default), `terrio::stac_validate::validate_stac(path, &options)`
+checks a STAC document against its JSON Schemas, and `validate_stac_document` one in memory, as
+[`terrio stac validate`](cli.md#stac-validate) does. Schemas that are not part of terrio are downloaded only with the option `download_schemas`, and
+`mask_values` leaves the document's values out of the report. It is
+not in the npm package.
+
 ### Floating-point windows
 
 `LazyRaster::read_window_f32` and `read_window_f64` read a window as `f32` or `f64` values, band
@@ -853,6 +859,7 @@ features:
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |
 | `ndarray` | off | Raster pixels as `ndarray` arrays, without copying them: views, owned transfers and the masks of lazy reads, with the crate re-exported as `terrio::ndarray`; floating-point windows as owned arrays, bands first or last. See [ndarray](#ndarray). |
+| `stac-validate` | off | Validation of STAC documents against JSON Schemas (`terrio::stac_validate`), which are built in with the `jsonschema` crate. `terrio-cli` has the same feature, for [`terrio stac validate`](cli.md#stac-validate). |
 | `cad` | on | DWG and DXF, read and written, through acadrust. See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf). |
 | `libzstd` | off | Zstandard through the zstd C library, natively, at levels above 4 (the default `zrip` writes them at level 4); GeoParquet `COMPRESSION=ZSTD`, written in every build, then goes through the C library too. |
 | `ring-fallback` | off | HTTPS with `ring` (needs a C compiler) on x86-64 and AArch64 CPUs without the features `rustls-graviola` needs; without it, HTTPS on such a CPU fails naming them. See [the architecture notes](architecture.md). Implies `remote`. |

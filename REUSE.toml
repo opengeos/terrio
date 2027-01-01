@@ -267,3 +267,23 @@ path = "crates/terrio-crs/tests/data/*_benchmark.json"
 precedence = "override"
 SPDX-FileCopyrightText = "Michael Sumner"
 SPDX-License-Identifier = "LicenseRef-rust-proj-capability"
+
+# The JSON Schemas of STAC and its extensions, GeoJSON and PROJJSON, as published at the URLs their
+# paths name. Those of STAC carry no copyright line.
+[[annotations]]
+path = ["crates/terrio/data/stac/schemas.stacspec.org/**", "crates/terrio/data/stac/stac-extensions.github.io/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "STAC contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "crates/terrio/data/stac/geojson.org/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2018 Tim Schaub"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "crates/terrio/data/stac/proj.org/**"
+precedence = "override"
+SPDX-FileCopyrightText = "PROJ contributors"
+SPDX-License-Identifier = "MIT"

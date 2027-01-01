@@ -1,11 +1,25 @@
 """STAC items of rasters and point clouds."""
 
+import http.server
 import json
+import threading
 
 import numpy as np
 import pytest
 
 import terrio
+
+
+def _has_validation():
+    """Return whether terrio was built with the `stac-validate` feature."""
+    try:
+        terrio.validate_stac({"type": "FeatureCollection", "features": []})
+    except terrio.UnsupportedError:
+        return False
+    return True
+
+
+HAS_VALIDATION = _has_validation()
 
 
 @pytest.fixture
@@ -83,6 +97,74 @@ def test_a_datetime_can_stand_for_an_interval(raster, tmp_path):
         terrio.create_stac_raster(tmp_path / "a.tif", start_datetime="2024-01-01")
 
 
+@pytest.mark.skipif(HAS_VALIDATION, reason="built with the stac-validate feature")
+def test_validation_needs_its_feature():
+    with pytest.raises(terrio.UnsupportedError, match="built without the `stac-validate` feature"):
+        terrio.validate_stac("a.json")
+
+
+@pytest.mark.skipif(not HAS_VALIDATION, reason="built without the stac-validate feature")
+def test_schemas_are_downloaded_only_on_request():
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            body = b'{"required": ["x:field"]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/schema.json"
+        catalog = {
+            "type": "Catalog",
+            "stac_version": "1.1.0",
+            "id": "c",
+            "description": "d",
+            "links": [],
+            "stac_extensions": [url],
+        }
+        report = terrio.validate_stac(catalog)
+        assert not report["valid"] and asked == []
+        assert [e["schema"] for e in report["errors"]] == [url]
+        assert "download_schemas" in report["errors"][0]["message"]
+        report = terrio.validate_stac(catalog, download_schemas=True)
+        assert asked and "x:field" in report["errors"][0]["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(not HAS_VALIDATION, reason="built without the stac-validate feature")
+def test_items_are_validated(raster, tmp_path):
+    raster.write(str(tmp_path / "a.tif"))
+    out = tmp_path / "a.json"
+    item = terrio.create_stac_raster(
+        tmp_path / "a.tif", out, datetime="2024-06-01", with_proj=True, with_raster=True
+    )
+    for src in (item, out, str(out)):
+        report = terrio.validate_stac(src)
+        assert report["valid"], report["errors"]
+        assert report["type"] == "Item"
+        assert report["links_checked"] is None
+    assert terrio.validate_stac(out, check_links=True)["links_checked"] == 1
+    del item["properties"]["datetime"]
+    report = terrio.validate_stac(item)
+    assert not report["valid"]
+    assert ("properties", '"datetime" is required') in [
+        (e["path"], e["message"]) for e in report["errors"]
+    ]
+    with pytest.raises(terrio.TerrioError, match="is not an item, collection or catalog"):
+        terrio.validate_stac({"type": "Topology"})
+
+
 def test_item_of_a_point_cloud(tmp_path):
     path = tmp_path / "a.las"
     axis = np.arange(10, dtype="float64")
@@ -106,5 +188,7 @@ def test_item_of_a_point_cloud(tmp_path):
     )
     classes = classified["properties"]["classification:classes"]
     assert sum(c["count"] for c in classes) == item["properties"]["pc:count"]
+    if HAS_VALIDATION:
+        assert terrio.validate_stac(classified)["valid"]
     plain = terrio.create_stac_pointcloud(path, datetime="2024-06-01")
     assert list(plain["properties"]) == ["datetime"]
