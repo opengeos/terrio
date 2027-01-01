@@ -850,7 +850,7 @@ fn class_table(
         declarations.push_str("\n  ,T_Seq INTEGER NULL");
     }
     // The position of the next column: after `T_Id`, `T_basket` and, in a hierarchy, `T_Type` and, in a structure, `T_Seq`.
-    let mut width = 2 + usize::from(typed) + usize::from(uuid) + usize::from(structure);
+    let mut width = 2 + usize::from(typed) + usize::from(oid_here) + usize::from(structure);
     let key = names::key_table(&table)?;
     // The columns of the associations embedded in the table follow the attributes of the class they are embedded in.
     let mut foreign_keys = Vec::new();
@@ -937,6 +937,15 @@ fn class_table(
         // `ili2gpkg` writes no column for it, but the table of its enumeration.
         if attribute.transient {
             continue;
+        }
+        // `ili2gpkg` writes the column of an attribute of an abstract class with no table as the extension of the class that has
+        // the table, or of an abstract one between, defines it (type, `NOT NULL`, place and name of the attribute).
+        if attribute.extended
+            && !group.merged.contains(&owner_at)
+            && std::iter::successors(plan.parents[owner_at], |&c| plan.parents[c])
+                .any(|c| group.abstracts.contains(&c) && classes[c].attributes.iter().any(|a| a.name == attribute.name))
+        {
+            return Err(unsupported(format_args!("an attribute that extends one of an abstract class with no table ({path})")));
         }
         // An attribute typed by a structure is a column of the structure's table, not of this one.
         if structures::holds_structure(catalog, at, otopic, attribute) {
@@ -1055,14 +1064,19 @@ fn class_table(
         }
     }
     // The column that an extension narrows is the one of the attribute it extends, in the tables that have no class between.
-    for (i, owner_at, name) in extensions {
+    // `ili2gpkg` writes nothing for one whose column is in the table that this one refers to.
+    for (i, owner_at, name) in extensions.into_iter().rev() {
         let base = std::iter::successors(plan.parents[owner_at], |&c| plan.parents[c]).find_map(|c| declared.get(&(c, name.clone())));
+        let Some(base) = base.cloned() else {
+            columns.remove(i);
+            continue;
+        };
         let own: Vec<String> = shared
             .iter()
             .filter(|&&j| plan.descends(j, owner_at) && nearest(j, &name) == Some(owner_at))
             .map(|&j| tables[j].clone())
             .collect();
-        columns[i].name = base.cloned().unwrap_or(name);
+        columns[i].name = base;
         columns[i].tables = if own.is_empty() { vec![tables[owner_at].clone()] } else { own };
     }
     let (fkey, index) = (
@@ -1247,6 +1261,35 @@ mod tests {
     fn import(topic: &str) -> Result<(Vec<u8>, InterlisImport)> {
         let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = {topic} END T; END M.");
         import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])
+    }
+
+    #[test]
+    fn ili2db_places_the_extension_of_an_attribute_by_the_table_of_its_base() {
+        // Compared with `ili2gpkg` 5.3.1: the column of `X` is in `t_c0`, and the table of `CX`, which refers to it, says nothing
+        // of the domain that `CX` narrows it to.
+        let domains = "DOMAIN K = (a, b); DOMAIN K2 EXTENDS K = (a (a1, a2)); CLASS R = r : TEXT*5; END R;";
+        let bytes = import(&format!(
+            "{domains} CLASS C0 (ABSTRACT) = x : TEXT*3; X : K; END C0; CLASS C1 (ABSTRACT) EXTENDS C0 = b : TEXT*5; END C1; \
+             CLASS CX EXTENDS C1 = X (EXTENDED) : K2; END CX; CLASS CY EXTENDS C0 = y : TEXT*5; END CY; \
+             ASSOCIATION g = r -- {{0..*}} R; tt -- {{0..*}} C0; END g;"
+        ))
+        .unwrap()
+        .0;
+        let text = |s: &str| Value::Text(s.into());
+        let found: Vec<_> = rows(&bytes, "T_ILI2DB_COLUMN_PROP").into_iter().filter(|r| r[3] == text("ch.ehi.ili2db.enumDomain")).collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0][..3], [text("t_c0"), text("t_cy"), text("x1")]);
+        assert_eq!(found[0][4], text("M.T.K"));
+        // With no table for the abstract class, `ili2gpkg` writes the column as the extension defines it: not written yet.
+        for (base, extension) in [("TEXT*10", "MANDATORY TEXT*5"), ("K", "K2"), ("0 .. 99", "MANDATORY 0 .. 9")] {
+            let e = import(&format!(
+                "{domains} CLASS C0 (ABSTRACT) = x : {base}; END C0; CLASS CX EXTENDS C0 = x (EXTENDED) : {extension}; END CX;"
+            ))
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(e.contains("not supported yet") && e.contains("CX.x"), "{e}");
+        }
     }
 
     #[test]
