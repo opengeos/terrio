@@ -2633,6 +2633,8 @@ struct Side {
     /// Horizontal routes between the CRS and each of `defs` (from the CRS for the source side,
     /// to it for the target side).
     routes: Vec<Option<route::Route>>,
+    /// The routes the geoid models are ranked by, where not those they are reached by.
+    ranked: Vec<Option<route::Route>>,
 }
 
 /// How heights are transformed: through ellipsoidal heights, from the source CRS (or one of its
@@ -2677,8 +2679,9 @@ enum Node {
 impl Side {
     /// With `all`, the models and routes as if every grid were available (for the grids a point
     /// needs).
-    fn new(def: &Def, source: bool, all: bool, searched: route::SearchedAreas) -> Self {
-        let mut s = Side { defs: vec![def.clone()], models: Vec::new(), routes: vec![None] };
+    /// `other`: the CRS on the other side.
+    fn new(def: &Def, other: &Def, source: bool, all: bool, searched: route::SearchedAreas) -> Self {
+        let mut s = Side { defs: vec![def.clone()], models: Vec::new(), routes: vec![None], ranked: vec![None] };
         let Some(v) = def.vertical() else { return s };
         let horizontal = def.horizontal();
         let listed: Vec<(Option<u32>, Vec<std::sync::Arc<datum::Op>>)>;
@@ -2700,6 +2703,7 @@ impl Side {
         // registers for ETRS89 is not published (Malin Head height's OSGM02): PROJ takes it from
         // and to ETRS89 itself, not on the way from another CRS.
         const ETRS89_3D: Option<u32> = Some(4937);
+        const ETRS89_DATUM: Option<u32> = Some(6258);
         let national = |ops: &Vec<std::sync::Arc<datum::Op>>| {
             !ops.is_empty()
                 && found.iter().any(|(g, o)| {
@@ -2718,12 +2722,23 @@ impl Side {
             }
             let Some(gd) = g.and_then(def_of) else { continue };
             let (from, to) = if source { (&horizontal, &gd) } else { (&gd, &horizontal) };
-            let r = route::Route::leg(from, to, all, searched);
+            let (mut r, mut ranked) = (route::Route::leg(from, to, all, searched), None);
+            if other.vertical().is_none() && other.datum_code() == ETRS89_DATUM && gd.datum_code().is_some_and(epsg::is_named_etrs89) {
+                // PROJ still ranks the national models before the others, with the grids of more
+                // accurate transformations to ETRS89 (MGI to ETRS89 (8)) superseded beside them.
+                ranked = Some(std::mem::replace(&mut r, route::Route::leg(from, to, all, searched).not_through_etrs89()));
+            }
+            s.ranked.push(ranked);
             s.defs.push(gd);
             s.routes.push(Some(r));
             s.models.push((s.defs.len() - 1, ops.clone()));
         }
         s
+    }
+
+    /// The route the `i`th CRS's geoid models are ranked by.
+    fn ranked_route(&self, i: usize) -> Option<&route::Route> {
+        self.ranked[i].as_ref().or(self.routes[i].as_ref())
     }
 }
 
@@ -2846,7 +2861,7 @@ fn def_of(code: u32) -> Option<Def> {
 impl Heights {
     fn new(src: &Def, dst: &Def, all: bool) -> Self {
         let searched = route::SearchedAreas::new(src, dst);
-        let (from, to) = (Side::new(src, true, all, searched), Side::new(dst, false, all, searched));
+        let (from, to) = (Side::new(src, dst, true, all, searched), Side::new(dst, src, false, all, searched));
         let ends = if from.models.is_empty() || to.models.is_empty() { None } else { GeographicEnds::new(src, dst) };
         let mut h =
             Heights { src: from, dst: to, ends, shared: false, links: Default::default(), common: Default::default(), all, searched };
@@ -2871,6 +2886,12 @@ impl Heights {
                 .flatten()
                 .reduce(|a, b| route::intersection(&a, &b).unwrap_or([0.0; 4]))
         })
+    }
+
+    /// Whether a point goes to a geoid model's CRS and back to the one it came from: with heights of
+    /// one side alone, between CRSs on one geographic CRS.
+    fn returns(&self) -> bool {
+        (self.src.models.is_empty() || self.dst.models.is_empty()) && self.one_crs(0, 0)
     }
 
     /// Whether the source's `i`th CRS and the target's `j`th are one.
@@ -3008,8 +3029,7 @@ impl<'a> ModelRanking<'a> {
         let within = self.area([source, Some(model)]);
         let mut names: Vec<_> = self.path(i, *j, source.is_some()).1.windows(2).filter_map(|w| self.named(w[0], w[1], within)).collect();
         names.extend(model_named(ops, p));
-        names
-            .extend(h.dst.routes[*j].as_ref().and_then(|r| r.named_at(&h.dst.defs[*j], p.lon.to_degrees(), p.lat.to_degrees(), p, within)));
+        names.extend(h.dst.ranked_route(*j).and_then(|r| r.named_at(&h.dst.defs[*j], p.lon.to_degrees(), p.lat.to_degrees(), p, within)));
         names
     }
 
@@ -3019,7 +3039,7 @@ impl<'a> ModelRanking<'a> {
     fn source_models(&self) -> Vec<&'a Model> {
         let (h, p) = (self.heights, self.p);
         let accuracy = |(i, ops): &Model| {
-            let to = h.src.routes[*i].as_ref().map_or(0.0, |r| known(r.accuracy_at(&h.src.defs[0], self.x, self.y, p)));
+            let to = h.src.ranked_route(*i).map_or(0.0, |r| known(r.accuracy_at(&h.src.defs[0], self.x, self.y, p)));
             let on = if h.dst.models.is_empty() {
                 self.path(*i, 0, false).0
             } else {
@@ -3031,7 +3051,7 @@ impl<'a> ModelRanking<'a> {
         ranked(&h.src.models, h, accuracy, |model @ (i, ops)| {
             let src_within = self.area([Some(model), None]);
             let mut names: Vec<_> =
-                h.src.routes[*i].iter().filter_map(|r| r.named_at(&h.src.defs[0], self.x, self.y, p, src_within)).collect();
+                h.src.ranked_route(*i).iter().filter_map(|r| r.named_at(&h.src.defs[0], self.x, self.y, p, src_within)).collect();
             names.extend(model_named(ops, p));
             match self.target_models(*i, Some(model)).first() {
                 Some(m) => names.extend(self.target_ops(*i, m, Some(model))),
@@ -3066,7 +3086,7 @@ impl<'a> ModelRanking<'a> {
     fn target_accuracy(&self, i: usize, (j, ops): &Model, modelled: bool) -> f64 {
         let (h, p) = (self.heights, self.p);
         let to = |r: &route::Route| known(r.accuracy_at(&h.dst.defs[*j], p.lon.to_degrees(), p.lat.to_degrees(), p));
-        self.path(i, *j, modelled).0 + model_accuracy(ops, p) + h.dst.routes[*j].as_ref().map_or(0.0, to)
+        self.path(i, *j, modelled).0 + model_accuracy(ops, p) + h.dst.ranked_route(*j).map_or(0.0, to)
     }
 
     /// The area the geoid models of a point have in common.
@@ -3077,6 +3097,27 @@ impl<'a> ModelRanking<'a> {
             (Some(a), Some(b)) => route::intersection(&a, &b),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Whether PROJ prefers a registered transformation from the source CRS to the target, with
+    /// heights kept, to a geoid model it reaches from the source CRS by its ballpark alone: of
+    /// operations of unknown accuracy, the one of the smaller area (from S-JTSK/05 (Ferro) +
+    /// DHHN2016 height to ETRS89, the one of Czechia), but for those it gives priority (from
+    /// AGD66 + AVWS height, GDA2020 to WGS 84 (2)). Also where no geoid model holds the point.
+    fn kept_before(&self, model @ (i, ops): &Model) -> bool {
+        let (h, p) = (self.heights, self.p);
+        let ends = (Node::Src(0), Node::Dst(0));
+        let Some(leg) = h.src.ranked_route(*i).filter(|_| h.dst.models.is_empty()) else { return false };
+        if known(leg.accuracy_at(&h.src.defs[0], self.x, self.y, p)).is_finite() || !self.link(ends.0, ends.1).is_finite() {
+            return false;
+        }
+        let Some(shift) = self.named(ends.0, ends.1, None) else { return false };
+        let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
+        let Some(held) = datum::pick_in(ops, |op, _| op.contains(lon, lat)).filter(|op| is_geoid_model(op)) else { return true };
+        let within = self.area([Some(model), None]);
+        let on = self.path(*i, 0, false).1;
+        let priority = on.windows(2).filter_map(|w| self.named(w[0], w[1], within)).any(|o| o.priority);
+        !priority && route::pseudo_area(&shift.area) < route::pseudo_area(&held.bounds)
     }
 }
 
@@ -3103,6 +3144,7 @@ fn model_named(ops: &[std::sync::Arc<datum::Op>], p: datum::Point) -> Option<rou
         name: op.name.clone(),
         area: op.bounds,
         unknown_area: op.unknown_area,
+        priority: op.priority,
     })
 }
 
@@ -4291,6 +4333,9 @@ impl Transformer {
         let (mut start, mut source) = ((0, p0), None);
         let ranking = ModelRanking::new(h, x, y, p0);
         for model @ (i, ops) in ranking.source_models() {
+            if ranking.kept_before(model) {
+                break;
+            }
             let beside = route::LegHeights { three_d: false, model: true, within: ranking.area([Some(model), None]) };
             let (route, q) = match &h.src.routes[*i] {
                 Some(r) => match route_grids(r, &self.src, x, y, p0, beside) {
@@ -4326,11 +4371,15 @@ impl Transformer {
             let Some((op, q)) = needed_model(ops, q, false) else { continue };
             names.extend(middle);
             names.extend(op.grids());
-            if let Some(r) = &h.dst.routes[*j] {
+            // Back by the transformations it came through, whose grids are listed.
+            if let Some(r) = h.dst.routes[*j].as_ref().filter(|_| !h.returns()) {
                 let beside = route::LegHeights { three_d: false, model: true, within };
                 let (route, _) = route_grids(r, &h.dst.defs[*j], q.lon.to_degrees(), q.lat.to_degrees(), q, beside).ok_or_else(fail)?;
                 names.extend(route);
             }
+            return Ok(grid_uses(names));
+        }
+        if source.is_some_and(|(i, _)| *i != 0) && h.returns() {
             return Ok(grid_uses(names));
         }
         if let Some((middle, _)) = walk(&ranking.path(i, 0, false).1, ranking.area([source, None])) {
@@ -4467,19 +4516,27 @@ impl Transformer {
         };
         // To ellipsoidal heights, on the source CRS or a geoid model's CRS.
         let (mut start, mut geoid, mut source) = (None, false, None);
+        // The operations run to the geoid model's CRS, when the point comes back from it.
+        let mut out: Option<route::AppliedOps> = None;
         let ranking = ModelRanking::new(h, x, y, p0);
         for model @ (i, ops) in ranking.source_models() {
-            let q = match &h.src.routes[*i] {
-                Some(r) => {
-                    let beside = route::LegHeights { three_d: false, model: true, within: ranking.area([Some(model), None]) };
-                    r.apply_beside(&self.src, x, y, p0, beside)
-                }
-                None => Some(p0),
-            };
-            if let Some(q) = q
-                && let Some((r, applied)) = run_model(ops, q, true)
-            {
+            if ranking.kept_before(model) {
+                break;
+            }
+            let mut ran = route::AppliedOps::new();
+            let found = route::attempt(|| {
+                let q = match &h.src.routes[*i] {
+                    Some(r) => {
+                        let beside = route::LegHeights { three_d: false, model: true, within: ranking.area([Some(model), None]) };
+                        r.apply_beside_listing(&self.src, x, y, p0, beside, &mut ran)?
+                    }
+                    None => p0,
+                };
+                run_model(ops, q, true)
+            });
+            if let Some((r, applied)) = found {
                 start = Some((*i, r));
+                out = h.src.routes[*i].as_ref().filter(|r| h.returns() && r.lists_operations()).map(|_| ran);
                 geoid = applied;
                 source = applied.then_some(model);
                 break;
@@ -4502,29 +4559,41 @@ impl Transformer {
         let (i, p) = start.unwrap_or((0, p0));
         let ranking = ModelRanking::new(h, x, y, p);
         // From an ellipsoidal CRS to another.
-        let walk = |nodes: &[Node], within: Option<[f64; 4]>| {
+        let walk = |nodes: &[Node], within: Option<[f64; 4]>, ran: &mut route::AppliedOps| {
             let beside = route::LegHeights { three_d: true, model: false, within };
-            let mut ran = route::AppliedOps::new();
+            if let Some(out) = &out {
+                return route::Route::apply_back(out, p, beside);
+            }
             let q = nodes.windows(2).try_fold(p, |q, w| {
                 let (sx, sy) = if w[0] == Node::Src(0) { (x, y) } else { (q.lon.to_degrees(), q.lat.to_degrees()) };
-                h.link(w[0], w[1]).apply_beside_listing(h.def(w[0]), sx, sy, q, beside, &mut ran)
+                h.link(w[0], w[1]).apply_beside_listing(h.def(w[0]), sx, sy, q, beside, ran)
             })?;
             // Only a path of two routes or more can hold a transformation and its inverse.
             let listed = nodes.len() > 2 && nodes.windows(2).all(|w| h.link(w[0], w[1]).lists_operations());
-            Some(listed.then(|| route::run_without_inverses(&ran, p)).flatten().unwrap_or(q))
+            Some(listed.then(|| route::run_without_inverses(ran, p)).flatten().unwrap_or(q))
         };
         // From ellipsoidal heights to the target.
         for model @ (j, ops) in ranking.target_models(i, source) {
             let within = ranking.area([source, Some(model)]);
-            let Some(q) = walk(&ranking.path(i, *j, source.is_some()).1, within) else { continue };
-            let Some((r, applied)) = run_model(ops, q, false) else { continue };
+            let mut ran = route::AppliedOps::new();
+            let nodes = ranking.path(i, *j, source.is_some()).1;
+            let found = route::attempt(|| {
+                let q = walk(&nodes, within, &mut ran)?;
+                run_model(ops, q, false).map(|r| (q, r))
+            });
+            let Some((q, (r, applied))) = found else { continue };
             if !applied {
                 self.check_vertical_policy(true)?;
             }
             let r = match &h.dst.routes[*j] {
                 Some(route) => {
                     let beside = route::LegHeights { three_d: false, model: true, within };
-                    route.apply_beside(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, beside).ok_or_else(fail)?
+                    if h.returns() && nodes.windows(2).all(|w| h.link(w[0], w[1]).lists_operations()) {
+                        route::Route::apply_back(&ran, r, beside)
+                    } else {
+                        route.apply_beside(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, beside)
+                    }
+                    .ok_or_else(fail)?
                 }
                 None => r,
             };
@@ -4545,7 +4614,7 @@ impl Transformer {
             self.check_vertical_policy(!h.dst.models.is_empty())?;
             route::note(None, false, route::OpKind::Vertical);
         }
-        let q = walk(&ranking.path(i, 0, false).1, ranking.area([source, None])).ok_or_else(fail)?;
+        let q = walk(&ranking.path(i, 0, false).1, ranking.area([source, None]), &mut route::AppliedOps::new()).ok_or_else(fail)?;
         let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         record_horizontal();
         if missing_src_geoid {

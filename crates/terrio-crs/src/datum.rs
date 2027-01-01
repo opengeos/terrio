@@ -786,22 +786,47 @@ pub(crate) fn wgs84_leg_boundary(op: &Op) -> usize {
     }
 }
 
-/// Whether `op` ranks before `best` for a point both hold, as PROJ's
-/// `pj_get_suggested_operation` compares them.
-fn better(op: &Op, best: &Op, area: impl Fn(&Op) -> f64) -> bool {
-    better_in(op, op.accuracy, best, best.accuracy, area)
-}
-
-/// [`better`] with the accuracies given apart: those of the operations as PROJ chains them with
+/// Whether `op` ranks before `best` for a point both hold, as PROJ's `pj_get_suggested_operation`
+/// compares them, with the accuracies given apart: those of the operations as PROJ chains them with
 /// others (a vertical transformation and the horizontal one to its interpolation CRS).
 pub(crate) fn better_by(op: &Op, accuracy: f64, best: &Op, best_accuracy: f64) -> bool {
-    better_in(op, accuracy, best, best_accuracy, Op::pseudo_area)
+    better_in((op, op.area_flags()), accuracy, (best, best.area_flags()), best_accuracy, Op::pseudo_area)
 }
 
-fn better_in(op: &Op, accuracy: f64, best: &Op, best_accuracy: f64, area: impl Fn(&Op) -> f64) -> bool {
+fn better_in(
+    (op, flags): (&Op, AreaFlags),
+    accuracy: f64,
+    (best, best_flags): (&Op, AreaFlags),
+    best_accuracy: f64,
+    area: impl Fn(&Op) -> f64,
+) -> bool {
     ((accuracy >= 0.0 && accuracy < best_accuracy)
-        || (accuracy == best_accuracy && area(op) < area(best) && !(op.unknown_area && !best.unknown_area) && !best.priority))
-        && !op.offshore
+        || (accuracy == best_accuracy && area(op) < area(best) && !(flags.unknown && !best_flags.unknown) && !best.priority))
+        && !flags.offshore
+}
+
+/// What PROJ reads in the name of an operation's area.
+#[derive(Clone, Copy)]
+struct AreaFlags {
+    offshore: bool,
+    unknown: bool,
+}
+
+impl Op {
+    fn area_flags(&self) -> AreaFlags {
+        AreaFlags { offshore: self.offshore, unknown: self.unknown_area }
+    }
+
+    /// The flags of the area it has in common with `within`, as PROJ names the area of a chain:
+    /// by the one the other holds, or not at all. From ED50 + NN54 height, ED50 to WGS 84 (23),
+    /// whose own area is offshore, is not offshore beside the geoid model of onshore Norway.
+    fn area_flags_within(&self, within: Option<&[f64; 4]>) -> AreaFlags {
+        match within {
+            Some(w) if super::route::contains(&self.bounds, w) => AreaFlags { offshore: false, unknown: false },
+            Some(w) if !super::route::contains(w, &self.bounds) => AreaFlags { offshore: false, unknown: true },
+            _ => self.area_flags(),
+        }
+    }
 }
 
 /// Picks the transformation for a point as PROJ does: among those whose area holds it (as told
@@ -832,7 +857,10 @@ pub(crate) fn pick_index_within<T: AsRef<Op>>(
         if excluded.contains(&i) || !contains(op, i) {
             continue;
         }
-        if best.is_none_or(|b| better(op, ops[b].as_ref(), area)) {
+        if best.is_none_or(|b| {
+            let b = ops[b].as_ref();
+            better_in((op, op.area_flags_within(within)), op.accuracy, (b, b.area_flags_within(within)), b.accuracy, area)
+        }) {
             best = Some(i);
         }
     }

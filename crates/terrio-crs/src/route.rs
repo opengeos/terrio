@@ -74,6 +74,20 @@ pub(crate) fn recording_forwarded<T>(f: impl FnOnce() -> T) -> (T, Vec<Used>) {
     (out, used)
 }
 
+/// Runs a candidate: the operations it records are kept when it gives a result alone.
+pub(crate) fn attempt<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    let recorded = USED.with(|used| used.borrow().as_ref().map_or(0, Vec::len));
+    let out = f();
+    if out.is_none() {
+        USED.with(|used| {
+            if let Some(used) = used.borrow_mut().as_mut() {
+                used.truncate(recorded);
+            }
+        });
+    }
+    out
+}
+
 /// The name of PROJ's geographic ballpark as recorded, before `operation_at` names it from the
 /// CRSs it links.
 pub(crate) const GEOGRAPHIC_BALLPARK: &str = "Ballpark geographic offset";
@@ -215,6 +229,8 @@ pub(crate) struct PickedOp {
     pub name: String,
     pub area: [f64; 4],
     pub unknown_area: bool,
+    /// Whether PROJ prefers it to others as accurate of smaller areas ([`Op::priority`]).
+    pub priority: bool,
 }
 
 /// Runs operations between 3D CRSs without the steps followed by their own inverse, which PROJ
@@ -407,12 +423,6 @@ pub(crate) fn pseudo_area(a: &[f64; 4]) -> f64 {
     (e - w) * (n.to_radians().sin() - s.to_radians().sin())
 }
 
-/// The area the transformations between two CRSs must intersect: the smaller of their areas of
-/// use, as PROJ's `SourceTargetCRSExtentUse::SMALLEST`.
-fn area_of_interest(src: &Def, dst: &Def) -> Option<[f64; 4]> {
-    smaller(extent(src), extent(dst))
-}
-
 /// A CRS's area as PROJ takes it for its search: none for a WKT 2 `BOUNDCRS` to another CRS,
 /// which PROJ neither looks up by name nor gives an area beyond its base CRS's own `USAGE`
 /// (`getExtent`), and terrio reads no `USAGE`: the area of a code terrio identifies it as is not
@@ -422,27 +432,47 @@ fn extent(d: &Def) -> Option<[f64; 4]> {
 }
 
 /// The areas of the two CRSs PROJ searches operations between: of a CRS with heights, the part its
-/// vertical CRS's area has in common with its horizontal one's.
+/// vertical CRS's area has in common with its horizontal one's. PROJ looks up, filters and sorts
+/// by them every transformation of the search, also those between other CRSs on the way, such as a
+/// geoid model's (`extent1` and `extent2` of its search context).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SearchedAreas([Option<[f64; 4]>; 2]);
+pub(crate) struct SearchedAreas {
+    /// The areas transformations are filtered and sorted by ([`extent`]).
+    areas: [Option<[f64; 4]>; 2],
+    /// The areas the registered transformations are looked up by, which a CRS PROJ gives no
+    /// [`extent`] has too.
+    lookup: [Option<[f64; 4]>; 2],
+}
 
 impl SearchedAreas {
     pub fn new(src: &Def, dst: &Def) -> Self {
-        let area = |d: &Def| {
+        let with_heights = |d: &Def, area: Option<[f64; 4]>| {
             let vertical = d.vertical().and_then(|v| v.code).and_then(catalog::epsg_area);
-            match (extent(d), vertical) {
+            match (area, vertical) {
                 // Areas apart leave the horizontal one.
                 (Some(a), Some(b)) => intersection(&a, &b).or(Some(a)),
                 (a, _) => a,
             }
         };
-        Self([area(src), area(dst)])
+        Self { areas: [src, dst].map(|d| with_heights(d, extent(d))), lookup: [src, dst].map(|d| with_heights(d, d.area())) }
     }
 
-    /// Whether `op` is in both areas, as PROJ asks its database for the transformations between
-    /// two CRSs: also for those between other CRSs on the way, such as a geoid model's.
+    /// The area the transformations must intersect: the smaller of the two, as PROJ's
+    /// `SourceTargetCRSExtentUse::SMALLEST`.
+    fn of_interest(&self) -> Option<[f64; 4]> {
+        smaller(self.areas[0], self.areas[1])
+    }
+
+    /// Whether PROJ considers a transformation: its area must intersect both CRSs' (as PROJ
+    /// queries its database), one of which is the area of interest.
     fn reach(&self, op: &Op) -> bool {
-        self.0.iter().flatten().all(|a| intersects(&op.bounds, a))
+        op.ballpark || self.areas.iter().flatten().all(|a| intersects(&op.bounds, a))
+    }
+
+    /// The areas PROJ queries its database's transformations for: those it knows, but the whole
+    /// world.
+    fn looked_up(&self) -> Vec<[f64; 4]> {
+        self.lookup.into_iter().flatten().filter(|e| *e != [-180.0, -90.0, 180.0, 90.0]).collect()
     }
 }
 
@@ -466,14 +496,8 @@ fn nested(def: &Def, kind: Kind) -> Kind {
     }
 }
 
-/// Whether PROJ considers a transformation between two CRSs: its area must intersect both CRSs'
-/// areas (as PROJ queries its database) and the area of interest.
-fn relevant(op: &Op, src: &Def, dst: &Def, aoi: Option<&[f64; 4]>) -> bool {
-    op.ballpark || [extent(src).as_ref(), extent(dst).as_ref(), aoi].into_iter().flatten().all(|a| intersects(&op.bounds, a))
-}
-
 /// What a route between two CRSs is searched in (#1058 step 7c): the CRSs, PROJ's area of
-/// interest between them ([`area_of_interest`]), and whether every grid counts as present, as in
+/// interest between them ([`SearchedAreas::of_interest`]), and whether every grid counts as present, as in
 /// PROJ's candidate list, which keeps the transformations whose grids are missing
 /// ([`Route::all`]), or only the grids found ([`Route::new`]).
 struct OperationContext<'a> {
@@ -491,12 +515,19 @@ struct OperationContext<'a> {
     ballpark_heights: bool,
     /// The areas of the CRSs of the whole search, which this may be a leg of (see [`Route::leg`]).
     searched: SearchedAreas,
+    /// Whether this is a leg of a longer search.
+    leg: bool,
 }
 
 impl<'a> OperationContext<'a> {
     fn new(src: &'a Def, dst: &'a Def, all: bool) -> Self {
+        Self::within(src, dst, all, SearchedAreas::new(src, dst))
+    }
+
+    /// The context of a leg of a search between CRSs of the areas `searched`.
+    fn within(src: &'a Def, dst: &'a Def, all: bool, searched: SearchedAreas) -> Self {
         let framed = [src, dst].iter().any(|d| d.unresolved().is_some_and(|u| u.ballpark));
-        Self { src, dst, aoi: area_of_interest(src, dst), all, framed, ballpark_heights: false, searched: SearchedAreas::new(src, dst) }
+        Self { src, dst, aoi: searched.of_interest(), all, framed, ballpark_heights: false, searched, leg: false }
     }
 
     /// A transformation as PROJ frames it between the CRSs: of unknown accuracy, when framed by a
@@ -509,9 +540,19 @@ impl<'a> OperationContext<'a> {
         self.aoi.as_ref()
     }
 
-    /// Whether PROJ considers a transformation between the CRSs ([`relevant`]).
+    /// Whether PROJ considers a transformation between the CRSs ([`SearchedAreas::reach`]).
     fn keep(&self, op: &Op) -> bool {
-        relevant(op, self.src, self.dst, self.aoi())
+        self.searched.reach(op)
+    }
+
+    /// Which of `ops`, registered between the two CRSs, PROJ considers: those that [reach both
+    /// areas](SearchedAreas::reach) or, as its database then returns them all, when none does,
+    /// those of the area of interest (from ED50 + EGM96 height to WGS 84 + NAVD88 height, those of
+    /// Europe).
+    fn considered(&self, ops: &[Arc<Op>]) -> impl Fn(&Op) -> bool + Copy {
+        let (searched, aoi) = (self.searched, self.aoi);
+        let near = ops.iter().any(|o| !o.ballpark && searched.reach(o));
+        move |op: &Op| if near { searched.reach(op) } else { op.ballpark || aoi.is_none_or(|a| intersects(&op.bounds, &a)) }
     }
 
     /// Whether `op` is usable under this context's grid-availability policy.
@@ -528,6 +569,17 @@ impl<'a> OperationContext<'a> {
     /// whose grids are missing when every grid counts, and whether they run in reverse.
     fn pair(&self, a: u32, b: u32) -> Option<(Vec<Arc<Op>>, bool)> {
         epsg::pair_in(a, b, self.all)
+    }
+
+    /// Whether `ops`, of [`Self::pair`], are the chains GDAL lists with no grid installed, as the
+    /// grids of every transformation registered between the two CRSs are missing: PROJ then also
+    /// goes through other datums by the grids it finds (from ED50 to ETRS89-ESP [REGENTE], by
+    /// that of ED50 to ETRS89 (12)).
+    fn chained_without_grids(&self, a: u32, b: u32, ops: &[Arc<Op>]) -> bool {
+        let chained = |op: &Op| op.concatenated && !epsg::registry().ops.iter().any(|r| r.op.name == op.name);
+        !self.all
+            && ops.iter().all(|o| o.ballpark || (!o.needs_grids() && chained(o)))
+            && epsg::pair_in(a, b, true).is_some_and(|(every, _)| every.iter().any(|o| !o.ballpark && o.needs_grids() && !o.concatenated))
     }
 }
 
@@ -549,11 +601,43 @@ impl Route {
     }
 
     /// The route from `src` to `dst`, or with `all` as if every grid were available, as a leg of a
-    /// search between CRSs of the areas `searched`. A transformation out of them does not keep PROJ
-    /// from going through other datums: from ED50 + Ibiza height, the one of Catalonia to
-    /// ETRS89-ESP [REGENTE], the CRS of Ibiza's geoid model.
+    /// search between CRSs of the areas `searched`, which decide what it goes through and in which
+    /// order. A transformation outside them does not keep PROJ from going through other datums:
+    /// from ED50 + Ibiza height, the one of Catalonia to ETRS89-ESP [REGENTE], the CRS of Ibiza's
+    /// geoid model.
     pub fn leg(src: &Def, dst: &Def, all: bool, searched: SearchedAreas) -> Self {
-        Self::build(&OperationContext { searched, ..OperationContext::new(src, dst, all) })
+        Self::build(&OperationContext { leg: true, ..OperationContext::within(src, dst, all, searched) })
+    }
+
+    /// Leaves out the chains through ETRS89, unless there is no other, to or from a national
+    /// realization of it PROJ takes for the same datum ([`epsg::is_named_etrs89`]): beside ETRS89
+    /// (3D) at the other end, it finds them inconsistent
+    /// (`useCompatibleTransformationsForSameSourceTarget`), and goes from ED50 + Ibiza height to
+    /// ETRS89 through WGS 84.
+    pub fn not_through_etrs89(mut self) -> Self {
+        if let Kind::Chains { chains, .. } = &mut self.kind {
+            let other = |c: &Chain| !c.legs.iter().any(|l| l.op.name.starts_with("ETRS89 to ETRS89-"));
+            if chains.iter().any(other) {
+                chains.retain(other);
+            }
+        }
+        self
+    }
+
+    /// Runs the operations a point went through to a geoid model's CRS the other way round, back to
+    /// the CRS it came from: PROJ pairs each transformation with its own inverse there.
+    pub fn apply_back(ran: &AppliedOps, p: Point, beside: LegHeights) -> Option<Point> {
+        let back = || ran.iter().rev().map(|(op, reverse)| (op.as_ref(), !reverse));
+        let q = if beside.model || ran.len() == 1 {
+            back().try_fold(p, |q, (op, reverse)| datum::run_op(op, q, reverse, beside.three_d || op.geocentric))?
+        } else {
+            run_chain(back(), p, beside.three_d)?
+        };
+        match ran.is_empty() {
+            true => note(None, false, OpKind::Datum),
+            false => back().for_each(|(op, reverse)| note(Some(op), reverse, OpKind::Datum)),
+        }
+        Some(q)
     }
 
     /// The route assuming all grids are available.
@@ -570,7 +654,6 @@ impl Route {
 
     fn build(ctx: &OperationContext) -> Self {
         let (src, dst, aoi) = (ctx.src, ctx.dst, ctx.aoi());
-        let keep = |op: &Op| ctx.keep(op);
         // Unless both CRSs are 3D (geographic 3D or geocentric), PROJ makes a concatenation
         // through a transformation its database registers between geocentric CRSs only where no
         // transformation of the area links the datums directly (PROJ filters the direct ones by
@@ -586,6 +669,7 @@ impl Route {
         // and UTM).
         let concatenated = !src.is_geographic() || !dst.is_geographic();
         let list = |ops: &[Arc<Op>], reverse: bool| -> Kind {
+            let keep = ctx.considered(ops);
             let direct = ops.iter().any(|op| !op.concatenated && !op.ballpark && keep(op));
             Kind::List(
                 legs(ops, reverse)
@@ -631,8 +715,9 @@ impl Route {
                     // between Arctic CRSs, outside the offshore area of their only one, or with
                     // the grids missing).
                     // The CRSs' areas are those of the whole search, heights included.
-                    Some((mut ops, reverse)) if ops.iter().any(|o| !o.ballpark && keep(o) && ctx.searched.reach(o)) => {
-                        ops.retain(|o| o.ballpark || ctx.searched.reach(o));
+                    Some((ops, reverse))
+                        if ops.iter().any(|o| !o.ballpark && ctx.considered(&ops)(o)) && !ctx.chained_without_grids(a, b, &ops) =>
+                    {
                         let mut kind = list(&ops, reverse);
                         // GDAL's order is for the two geographic CRSs: between CRSs of another
                         // area of interest, PROJ sorts the transformations for theirs.
@@ -675,7 +760,7 @@ impl Route {
             hub_boxes: OnceLock::new(),
             dst_ops: dst_ops.into_owned(),
             src_ops: src_ops.into_owned(),
-            hub_areas: [extent(src), extent(dst), ctx.aoi],
+            hub_areas: [ctx.searched.areas[0], ctx.searched.areas[1], ctx.aoi],
         }
     }
 
@@ -862,7 +947,7 @@ impl Route {
             Kind::List(list) => step_names(op, list.get(i)?.reverse).join(" + "),
             _ => op.name.clone(),
         };
-        Some(PickedOp { name, area: op.bounds, unknown_area: op.unknown_area })
+        Some(PickedOp { name, area: op.bounds, unknown_area: op.unknown_area, priority: op.priority || datum::is_priority(&op.name) })
     }
 
     /// Apply a route and report the operation that actually succeeded, including retries.
@@ -1233,7 +1318,7 @@ fn chains(a: u32, b: u32, ctx: &OperationContext) -> Kind {
     let (Some(ga), Some(gb)) = (reg.geodetic.get(&a), reg.geodetic.get(&b)) else {
         return Kind::Chains { chains: Vec::new(), ballpark: Some(ballpark_op(src, dst)) };
     };
-    let extents = crs_extents(src, dst);
+    let extents = ctx.searched.looked_up();
     // PROJ looks for the transformations to a projected CRS from it, and runs them in reverse:
     // those it finds are the chains from `b` to `a` (it sorts them once reversed).
     let reverse = !dst.is_geographic();
@@ -1244,7 +1329,7 @@ fn chains(a: u32, b: u32, ctx: &OperationContext) -> Kind {
         && !src.is_dynamic()
         && !dst.is_dynamic()
         && found.iter().all(|f| f.legs.iter().any(|&(i, _)| reg.ops[i].time_dependent));
-    let small = too_small(reg, &found, src.area(), dst.area());
+    let small = too_small(reg, &found, ctx.searched.lookup);
     if found.is_empty() || ensemble_only || time_only || small {
         // After chains over too small an area, those of other names only.
         let known: Vec<String> = if small { found.iter().map(|f| found_name(reg, f)).collect() } else { Vec::new() };
@@ -1258,12 +1343,6 @@ fn chains(a: u32, b: u32, ctx: &OperationContext) -> Kind {
         found = found.into_iter().map(Found::reversed).collect();
     }
     finish(ranked(reg, found, ctx), ctx)
-}
-
-/// The areas of two CRSs PROJ queries its database's transformations for: those it knows, but
-/// the whole world.
-fn crs_extents(src: &Def, dst: &Def) -> Vec<[f64; 4]> {
-    [src.area(), dst.area()].into_iter().flatten().filter(|e| *e != [-180.0, -90.0, 180.0, 90.0]).collect()
 }
 
 /// The transformations PROJ lists between two CRSs when it does not resolve one of them to its
@@ -1441,7 +1520,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
     let all_with = |names: &HashSet<&str>| direct.iter().all(|l| step_names(&l.op, false).iter().any(|n| names.contains(n.as_str())));
     let (ensemble, time_dependent) = flagged_names();
     let areas: Vec<Option<[f64; 4]>> = direct.iter().map(|l| Some(l.op.chain_bounds)).collect();
-    let search = too_small_areas(&areas, src.area(), dst.area())
+    let search = too_small_areas(&areas, ctx.searched.lookup)
         || all_with(ensemble)
         || (!src.is_dynamic() && !dst.is_dynamic() && all_with(time_dependent));
     if !search {
@@ -1454,7 +1533,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
         }
         return kind;
     }
-    let extents = crs_extents(src, dst);
+    let extents = ctx.searched.looked_up();
     let reverse = !dst.is_geographic();
     let (ga, gb) = if reverse { (gb, ga) } else { (ga, gb) };
     let mut found = datum_chains(reg, ga, gb, &extents, all);
@@ -1615,12 +1694,18 @@ fn within_etrs89(reg: &epsg::Registry, f: &Found, worst: f64) -> bool {
 /// grid holds the area of interest (even one it then drops itself).
 fn finish(mut out: Vec<(SortKey, Chain)>, ctx: &OperationContext) -> Kind {
     let aoi = ctx.aoi();
+    if ctx.leg {
+        // PROJ sorts the whole chains, which all need the grid of a geoid model.
+        out.iter_mut().for_each(|(key, _)| (key.grids, key.unknown_without_grids) = (true, false));
+    }
     out.sort_by(|x, y| x.0.cmp(&y.0));
     // PROJ drops its ballpark when a chain that needs no grid holds the area of interest, even
     // one it then drops itself, but not beside the ballpark vertical transformation (see
-    // `Route::build`).
-    let ballpark =
-        ctx.ballpark_heights || !aoi.is_some_and(|a| out.iter().any(|(_, c)| !c.rank.needs_grids() && contains(&c.rank.bounds, a)));
+    // `Route::build`), nor for a leg of a search, whose whole chains alone it filters so: there,
+    // it makes none beside a chain of perfect accuracy (`hasPerfectAccuracyResult`).
+    let ballpark = ctx.ballpark_heights
+        || (ctx.leg && !out.iter().any(|(_, c)| c.rank.accuracy == 0.0))
+        || !aoi.is_some_and(|a| out.iter().any(|(_, c)| !c.rank.needs_grids() && contains(&c.rank.bounds, a)));
     let chains = remove_uninteresting(out.into_iter().map(|(_, c)| c).collect());
     Kind::Chains { chains, ballpark: ballpark.then(|| ballpark_op(ctx.src, ctx.dst)) }
 }
@@ -1684,7 +1769,7 @@ fn found_name(reg: &epsg::Registry, f: &Found) -> String {
 
 /// Whether every chain covers at most half the CRSs' common area, as PROJ's
 /// `hasTooSmallAreas` measures it (for fewer than 10 chains).
-fn too_small(reg: &epsg::Registry, found: &[Found], e1: Option<[f64; 4]>, e2: Option<[f64; 4]>) -> bool {
+fn too_small(reg: &epsg::Registry, found: &[Found], [e1, e2]: [Option<[f64; 4]>; 2]) -> bool {
     let areas: Vec<Option<[f64; 4]>> = found
         .iter()
         .map(|f| {
@@ -1692,13 +1777,13 @@ fn too_small(reg: &epsg::Registry, found: &[Found], e1: Option<[f64; 4]>, e2: Op
             intersection(&reg.ops[i1].op.chain_bounds, &reg.ops[i2].op.chain_bounds)
         })
         .collect();
-    too_small_areas(&areas, e1, e2)
+    too_small_areas(&areas, [e1, e2])
 }
 
 /// Whether every one of fewer than 10 transformations, of these areas (`None` for an empty
 /// intersection), covers at most half the CRSs' common area, as PROJ's `hasTooSmallAreas`
 /// measures it.
-fn too_small_areas(areas: &[Option<[f64; 4]>], e1: Option<[f64; 4]>, e2: Option<[f64; 4]>) -> bool {
+fn too_small_areas(areas: &[Option<[f64; 4]>], [e1, e2]: [Option<[f64; 4]>; 2]) -> bool {
     if areas.is_empty() || areas.len() >= 10 {
         return false;
     }
@@ -2223,6 +2308,21 @@ mod tests {
         // An unrecorded operation must stay a no-op after the caught panic.
         note(None, false, OpKind::Datum);
         USED.with(|used| assert!(used.borrow().is_none()));
+    }
+
+    #[test]
+    fn a_failed_attempt_leaves_no_operation() {
+        let (_, used) = recording(|| {
+            note(None, false, OpKind::Datum);
+            let noting = |found: Option<()>| {
+                note(None, false, OpKind::Vertical);
+                found
+            };
+            assert!(attempt(|| noting(None)).is_none());
+            assert!(attempt(|| noting(Some(()))).is_some());
+        });
+        let names: Vec<&str> = used.iter().map(|u| u.name.as_ref()).collect();
+        assert_eq!(names, [GEOGRAPHIC_BALLPARK, VERTICAL_BALLPARK]);
     }
 
     #[test]
