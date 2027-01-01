@@ -93,7 +93,7 @@ mod flatgeobuf {
     fn fixture(indexed: bool, records: &[Vec<u8>]) -> Vec<u8> {
         let mut out = header(indexed, records.len() as u64);
         if indexed && !records.is_empty() {
-            let mut nodes: Vec<_> = (0..records.len())
+            let nodes: Vec<_> = (0..records.len())
                 .map(|i| {
                     let mut node = NodeItem::bounds(i as f64, 0.0, i as f64 + 1.0, 1.0);
                     node.offset = i as u64;
@@ -101,7 +101,7 @@ mod flatgeobuf {
                 })
                 .collect();
             let extent = calc_extent(&nodes);
-            let (tree, order) = sorted_index(&mut nodes, &extent, |index| records[index].len() as u64).unwrap();
+            let (tree, order) = sorted_index(nodes, &extent, |index| records[index].len() as u64).unwrap();
             tree.stream_write(&mut out).unwrap();
             for index in order {
                 out.extend_from_slice(&records[index as usize]);
