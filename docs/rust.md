@@ -319,7 +319,8 @@ extensions, which are off by default. See [`terrio stac raster`](cli.md#stac-ras
 
 With the `stac-validate` feature (off by default), `terrio::stac_validate::validate_stac(path, &options)`
 checks a STAC document against its JSON Schemas, and `validate_stac_document` one in memory, as
-[`terrio stac validate`](cli.md#stac-validate) does. Schemas that are not part of terrio are downloaded only with the option `download_schemas`. It is
+[`terrio stac validate`](cli.md#stac-validate) does. Schemas that are not part of terrio are downloaded only with the option `download_schemas`, and
+`mask_values` leaves the document's values out of the report. It is
 not in the npm package.
 
 ### Floating-point windows

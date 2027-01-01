@@ -6,7 +6,14 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_terrio")).current_dir(dir).args(args).output().unwrap()
+    run_as(dir, args, &[])
+}
+
+/// Runs terrio with these variables alone of those that say who called it.
+fn run_as(dir: &Path, args: &[&str], caller: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_terrio"));
+    command.current_dir(dir).args(args).env_remove("TERRIO_MCP_TOOL").env_remove("TERRIO_UI_TOOL");
+    command.envs(caller.iter().map(|name| (name, "1"))).output().unwrap()
 }
 
 /// The report of one document, whose exit status has to agree with it.
@@ -224,4 +231,61 @@ fn several_inputs_and_wildcards() {
     std::fs::write(d.join("plain.json"), "{\"type\": \"Topology\"}").unwrap();
     let out = run(d, &["stac", "validate", "plain.json"]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("is not an item, collection or catalog"));
+}
+
+#[test]
+fn mcp_calls_read_only_the_document_and_do_not_quote_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // A server that counts its connections.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let good = item(d);
+    std::fs::write(d.join("good.json"), good.to_string()).unwrap();
+    let bad = edited(&good, |v| {
+        v["id"] = json!("SECRET");
+        v["properties"]["datetime"] = json!("SECRET");
+        v["properties"]["proj:SECRET"] = json!("SECRET");
+        v["properties"]["proj:shape"] = json!(["SECRET"]);
+        v["links"] = json!([{ "rel": "self", "href": "SECRET.json" }]);
+        let more = ["file:///SECRET.json".to_string(), "SECRET".into(), format!("{url}/SECRET.json")];
+        let builtin = "https://stac-extensions.github.io/raster/v2.0.0/schema.json#/SECRET".to_string();
+        v["stac_extensions"].as_array_mut().unwrap().extend(more.into_iter().chain([builtin]).map(Value::from));
+    });
+    std::fs::write(d.join("bad.json"), bad.to_string()).unwrap();
+    std::fs::write(d.join("list.txt"), "SECRET.json\n").unwrap();
+    std::fs::write(d.join("other.json"), "{\"type\": \"SECRET\"}").unwrap();
+    std::fs::write(d.join("text.json"), "SECRET").unwrap();
+
+    let mcp = &["TERRIO_MCP_TOOL"][..];
+    let shown = |out: &Output| String::from_utf8_lossy(&[&out.stdout[..], &out.stderr].concat()).into_owned();
+    let out = run_as(d, &["stac", "validate", "good.json"], mcp);
+    assert!(out.status.success() && shown(&out).contains("good.json is valid STAC (Item)"), "{out:?}");
+    for option in ["--check-links", "--download-schemas"] {
+        let out = run_as(d, &["stac", "validate", "good.json", option], mcp);
+        assert!(!out.status.success() && shown(&out).contains(&format!("{option} is not accepted in MCP tool calls")), "{out:?}");
+    }
+    let out = run_as(d, &["stac", "validate", "@list.txt"], mcp);
+    assert!(!out.status.success() && shown(&out).contains("not read in MCP tool calls") && !shown(&out).contains("SECRET"), "{out:?}");
+    for form in [&[][..], &["--json"]] {
+        let out = run_as(d, &[&["stac", "validate", "bad.json", "other.json", "text.json"], form].concat(), mcp);
+        let text = shown(&out);
+        assert!(text.contains("exited with status 1") && !text.contains("SECRET"), "{text}");
+        // What is wrong, and where, is still said.
+        for expected in ["properties.datetime", "proj:shape", "links[0].href", "is not an absolute URL", "was not checked"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+    assert!(server.accept().is_err(), "a schema was requested");
+
+    // Neither the command line nor the browser UI is restricted.
+    for caller in [&[][..], &["TERRIO_MCP_TOOL", "TERRIO_UI_TOOL"]] {
+        let out = run_as(d, &["stac", "validate", "bad.json"], caller);
+        assert!(shown(&out).contains("\"SECRET\"") && shown(&out).contains("'proj:SECRET'"), "{out:?}");
+        let out = run_as(d, &["stac", "validate", "good.json", "--check-links", "--download-schemas"], caller);
+        assert!(out.status.success() && shown(&out).contains("1 links exist"), "{out:?}");
+        std::fs::write(d.join("good.txt"), "good.json\n").unwrap();
+        assert!(run_as(d, &["stac", "validate", "@good.txt"], caller).status.success());
+    }
 }

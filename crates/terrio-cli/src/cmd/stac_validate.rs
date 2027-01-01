@@ -34,7 +34,15 @@ pub fn run(_: Args) -> Result<()> {
 
 #[cfg(feature = "stac-validate")]
 pub fn run(a: Args) -> Result<()> {
-    let options = StacValidationOptions { check_links: a.check_links, download_schemas: a.download_schemas };
+    // An MCP tool call is not to fetch URLs or probe files that a document names, as for the open options
+    // that `check_mcp_open_option` refuses, nor to read arbitrary files through the errors, as for lists.
+    let restricted = super::is_mcp_restricted();
+    for (given, flag) in [(a.check_links, "--check-links"), (a.download_schemas, "--download-schemas")] {
+        if given && restricted {
+            return Err(Error::InvalidArgument(format!("{flag} is not accepted in MCP tool calls")));
+        }
+    }
+    let options = StacValidationOptions { check_links: a.check_links, download_schemas: a.download_schemas, mask_values: restricted };
     let inputs = super::expand_file_lists(&a.inputs)?;
     let mut reports = Vec::new();
     let mut valid = 0;

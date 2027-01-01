@@ -147,7 +147,8 @@ file. A list must be a regular file of at most 64 MiB. As in GDAL, every input b
 is read as a list: name a file whose name begins with `@` as `./@name.tif`. The [MCP tools](#mcp)
 refuse `@FILE`, since errors naming listed paths would let a client read a text file back line by
 line; MCP clients pass the inputs as arguments instead. They also refuse the GML `--oo XSD=`
-option, which reads a further file or URL. Lists mix with paths given directly:
+option, which reads a further file or URL, and the `--check-links` and `--download-schemas` of
+[`stac validate`](#stac-validate), whose errors do not quote the document there. Lists mix with paths given directly:
 
 ```sh
 terrio mosaic @filelist.txt naip.vrt

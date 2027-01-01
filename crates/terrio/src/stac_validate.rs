@@ -84,6 +84,10 @@ pub struct StacValidationOptions {
     /// host of the location that the caller gives. Without it no schema is requested, and a document that
     /// declares such a schema is not valid: an error names the schema that was not checked.
     pub download_schemas: bool,
+    /// Leaves what the document holds out of the report: values, ids, the names of properties that are
+    /// not allowed and the URLs of schemas that are not part of terrio. Paths are kept, which hold the
+    /// names of what they lead to. For callers that are not to read the document through its errors.
+    pub mask_values: bool,
 }
 
 /// Something wrong with a document, or not checked.
@@ -182,6 +186,7 @@ fn validate_from(document: &Value, location: &str, asked: &str, options: &StacVa
         }
     };
     let mut run = Run {
+        mask: options.mask_values,
         schemas: Schemas::new(location, asked, options.download_schemas),
         unusable: HashSet::new(),
         errors: Vec::new(),
@@ -241,6 +246,8 @@ pub fn shown_location(location: &str) -> String {
 }
 
 struct Run {
+    /// [`StacValidationOptions::mask_values`].
+    mask: bool,
     schemas: Schemas,
     /// The schemas reported as unusable, which every member of a list can declare.
     unusable: HashSet<String>,
@@ -252,9 +259,11 @@ impl Run {
     /// Validates an item, collection or catalog, `at` this path of the document, which in a list has to
     /// be of the type `member`.
     fn document(&mut self, part: &Value, at: &str, member: Option<&str>) {
-        let id = part["id"].as_str().map(str::to_string);
+        let mask = self.mask;
+        let id = part["id"].as_str().filter(|_| !mask).map(str::to_string);
         let mut fail = |path: &str, message: String, schema: Option<&str>| {
-            self.errors.push(StacIssue { id: id.clone(), path: join(at, path), message, schema: schema.map(shown_schema) });
+            let schema = schema.filter(|url| !mask || builtin(url).is_some()).map(shown_schema);
+            self.errors.push(StacIssue { id: id.clone(), path: join(at, path), message, schema });
         };
         if let Some(member) = member.filter(|m| part["type"] != *m) {
             return fail("type", format!("is not \"{member}\", which this list is of"), None);
@@ -282,7 +291,7 @@ impl Run {
                 Ok(validator) => {
                     let mut found = Vec::new();
                     for e in validator.iter_errors(part) {
-                        explain(&e, part, &mut found);
+                        explain(&e, part, mask, &mut found);
                     }
                     for (path, message) in found {
                         fail(&path, message, Some(&url));
@@ -290,7 +299,12 @@ impl Run {
                 }
                 Err(e) if self.unusable.insert(url.clone()) => {
                     let declared = if declared.is_empty() { "stac_version" } else { &declared };
-                    fail(declared, format!("its schema could not be used: {e}"), Some(&url));
+                    let message = if mask {
+                        "its schema is not part of terrio or could not be used, so it was not checked".to_string()
+                    } else {
+                        format!("its schema could not be used: {e}")
+                    };
+                    fail(declared, message, Some(&url));
                 }
                 Err(_) => {}
             }
@@ -319,7 +333,7 @@ impl Run {
                 let href = crate::stac::resolve_href(location, href);
                 match crate::stac::signed_asset(href, part, location) {
                     Ok(href) => wanted.push((href, issue(path, ""))),
-                    Err(e) => self.warnings.push(issue(path, &format!("was not checked: {e}"))),
+                    Err(e) => self.warnings.push(issue(path, &format!("was not checked: {}", redact_url(&e.to_string())))),
                 }
             }
             for (i, link) in part["links"].as_array().into_iter().flatten().enumerate() {
@@ -387,7 +401,7 @@ fn look(document: &str, href: &str) -> Look {
         return Look::Unchecked("it names a file of another host".into());
     }
     if let Err(e) = crate::stac::check_asset_access(document, href) {
-        return Look::Unchecked(e.to_string());
+        return Look::Unchecked(redact_url(&e.to_string()).into_owned());
     }
     let exists = crate::stac::with_asset_read(document, href, || match &at {
         Location::Local(path) => match std::fs::metadata(file_uri_path(href).as_ref().unwrap_or(path)) {
@@ -593,8 +607,8 @@ fn quoted(text: &str) -> String {
 }
 
 /// Adds the path and message of an error. Of alternatives that all fail, the errors are those of the
-/// alternative that the document comes closest to.
-fn explain(e: &ValidationError<'_>, document: &Value, out: &mut Vec<(String, String)>) {
+/// alternative that the document comes closest to. With `mask`, messages do not quote the document.
+fn explain(e: &ValidationError<'_>, document: &Value, mask: bool, out: &mut Vec<(String, String)>) {
     let mut add = |message: String| {
         let entry = (dotted(document, e.instance_path().as_str()), message);
         if !out.contains(&entry) {
@@ -619,13 +633,22 @@ fn explain(e: &ValidationError<'_>, document: &Value, out: &mut Vec<(String, Str
                 return add(format!("needs one of the properties {}", names.join(", ")));
             }
             match context.iter().filter(|branch| !branch.is_empty()).min_by_key(|branch| distance(branch, here)) {
-                Some(branch) => branch.iter().for_each(|e| explain(e, document, out)),
+                Some(branch) => branch.iter().for_each(|e| explain(e, document, mask, out)),
                 None => add("matches none of the alternatives allowed here".into()),
             }
         }
         ValidationErrorKind::OneOfMultipleValid { .. } => add("matches several alternatives, of which only one is allowed".into()),
         ValidationErrorKind::Not { .. } | ValidationErrorKind::FalseSchema => add("is not allowed here".into()),
         ValidationErrorKind::Required { property } => add(format!("{property} is required")),
+        ValidationErrorKind::Format { format } if mask && (format == "iri" || format == "uri") => add("is not an absolute URL".into()),
+        // Their messages name the properties.
+        ValidationErrorKind::AdditionalProperties { .. }
+        | ValidationErrorKind::UnevaluatedProperties { .. }
+        | ValidationErrorKind::PropertyNames { .. }
+            if mask =>
+        {
+            add("has properties that are not allowed".into())
+        }
         ValidationErrorKind::Format { format } if format == "iri" || format == "uri" => {
             // The query of a relative URL could hold a credential by any name, which only an absolute
             // one is known to be redacted of.
@@ -634,7 +657,7 @@ fn explain(e: &ValidationError<'_>, document: &Value, out: &mut Vec<(String, Str
             add(format!("{} is not an absolute URL", quoted(&Value::from(shown).to_string())))
         }
         // The message quotes the value, which for an object or array is long.
-        _ if e.instance().is_object() || e.instance().is_array() => add(quoted(&e.masked().to_string())),
+        _ if mask || e.instance().is_object() || e.instance().is_array() => add(quoted(&e.masked().to_string())),
         _ => add(quoted(&e.to_string())),
     }
 }
@@ -658,7 +681,7 @@ mod tests {
     use super::{StacValidationOptions, builtin, file_uri_path, shown_location, validate_stac_document};
 
     #[cfg(remote)]
-    const DOWNLOAD: StacValidationOptions = StacValidationOptions { check_links: false, download_schemas: true };
+    const DOWNLOAD: StacValidationOptions = StacValidationOptions { check_links: false, download_schemas: true, mask_values: false };
 
     /// A server that gives each request, in lower case, its `answer`, and the requests it was sent.
     #[cfg(remote)]
