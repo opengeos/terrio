@@ -4667,7 +4667,9 @@ impl Transformer {
         }
         let q = walk(&ranking.path(i, 0, false).1, ranking.area([source, None]), &mut route::AppliedOps::new()).ok_or_else(|| {
             match h.searched.no_ballpark() {
-                true => Error::NoOperation("ALLOW_BALLPARK=NO: only a ballpark applies to this point".into()),
+                true => Error::NoOperation(
+                    "ALLOW_BALLPARK=NO: no transformation but a ballpark applies to this point (a grid may be missing)".into(),
+                ),
                 false => fail(),
             }
         })?;
