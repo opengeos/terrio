@@ -575,3 +575,170 @@ fn sampling_rounding_respects_precision_limits_and_zero_decimal_places() {
         assert_eq!(out.features[0].attributes[1], V::Float(expected));
     }
 }
+
+#[test]
+fn sample_honors_exact_64bit_integer_nodata() {
+    use terrio::ops::sample::{SampleBand, SampleRaster, SampleSource, sample_lazy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let u64_nodata: u64 = (1 << 53) + 1;
+    let u64_valid: u64 = 1 << 53;
+    let mut tiff_bytes = std::io::Cursor::new(Vec::new());
+    {
+        use tiff::encoder::{TiffEncoder, colortype::Gray64};
+        use tiff::tags::Tag;
+        let mut enc = TiffEncoder::new(&mut tiff_bytes).unwrap();
+        let mut img = enc.new_image::<Gray64>(2, 1).unwrap();
+        img.encoder().write_tag(Tag::Unknown(42113), u64_nodata.to_string().as_str()).unwrap();
+        img.write_data(&[u64_nodata, u64_valid]).unwrap();
+    }
+    let u64_tif = dir.path().join("u64_sample.tif");
+    std::fs::write(&u64_tif, tiff_bytes.into_inner()).unwrap();
+    std::fs::write(dir.path().join("u64_sample.tfw"), "1.0\n0.0\n0.0\n-1.0\n0.5\n0.5\n").unwrap();
+
+    let u64_ds = terrio::open_raster(u64_tif.to_str().unwrap()).unwrap();
+    assert_eq!(u64_ds.band_integer_nodata(1), Some(i128::from(u64_nodata)));
+
+    let mut pts = layer(vec![Some(G::point(0.5, 0.5)), Some(G::point(1.5, 0.5))]);
+    pts.set_crs_epsg(None);
+    let out = sample(&pts, &[SampleInput { field_name: "val".into(), raster: &u64_ds, band: 1 }]).unwrap();
+    assert_eq!(out.features[0].attributes[1], V::Null, "exact 2^53 + 1 nodata pixel must yield Null");
+    assert_eq!(
+        out.features[1].attributes[1],
+        V::Float(u64_valid as f64),
+        "distinct 2^53 neighbor rounding to the same f64 must remain valid"
+    );
+
+    let mut lazy_sources = [SampleSource {
+        raster: SampleRaster::Path(u64_tif.to_str().unwrap().to_string()),
+        bands: vec![SampleBand { field_name: "val".into(), band: 1 }],
+    }];
+    let lazy_out = sample_lazy(&pts, &mut lazy_sources).unwrap();
+    assert_eq!(lazy_out.features[0].attributes[1], V::Null);
+    assert_eq!(lazy_out.features[1].attributes[1], V::Float(u64_valid as f64));
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn sample_lazy_fetches_only_touched_tiles_from_remote_cog() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use terrio::ops::sample::{SampleBand, SampleRaster, SampleSource, sample_lazy_with_options};
+
+    // 2048 x 2048 6-band Float32 COG (256 x 256 tiles = 64 base tiles + overviews).
+    let (cols, rows, bands) = (2048usize, 2048usize, 6usize);
+    let plane = cols * rows;
+    let mut data = vec![0.0f64; plane * bands];
+    for b in 0..bands {
+        for r in 0..rows {
+            for c in 0..cols {
+                // High-entropy pseudo-random values so DEFLATE tiles stay realistic in byte size.
+                let hash = ((b + 1) * 73_856_093) ^ (r * 19_349_663) ^ (c * 83_492_791);
+                data[b * plane + r * cols + c] = (hash % 10_000) as f64 * 0.25 + (b as f64) * 1_000.0;
+            }
+        }
+    }
+    let cfg = RasterConfig {
+        cols,
+        rows,
+        bands,
+        data_type: DataType::F32,
+        nodata: -9999.0,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        ..Default::default()
+    };
+    let mut ds = RasterDataset::new(Raster::from_data(cfg, data).unwrap(), true);
+    ds.raster.crs.epsg = Some(4326);
+
+    let write_opts = terrio::RasterWriteOptions {
+        driver: Some(terrio::formats::RasterDriver::Cog),
+        compression: Some("DEFLATE".into()),
+        creation_options: vec![("BLOCKSIZE".into(), "256".into()), ("OVERVIEWS".into(), "AUTO".into())],
+        ..Default::default()
+    };
+    let bytes = terrio::memory::write_raster_bytes(&ds, "era5_like_cog.tif", &write_opts).unwrap();
+    let total_bytes = bytes.len() as u64;
+
+    let served = Arc::new(AtomicU64::new(0));
+    let served_bg = Arc::clone(&served);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/era5_like_cog.tif", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut range = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                    && let Some((a, b)) = v.trim().split_once('-')
+                {
+                    if let Ok(sfx) = b.parse::<usize>()
+                        && a.is_empty()
+                    {
+                        range = Some((bytes.len().saturating_sub(sfx), bytes.len() - 1));
+                    } else if let Ok(start) = a.parse::<usize>() {
+                        let end = b.parse::<usize>().unwrap_or(bytes.len() - 1);
+                        range = Some((start, end));
+                    }
+                }
+            }
+            let (a, b) = range.unwrap_or((0, bytes.len() - 1));
+            let b = b.min(bytes.len() - 1);
+            let chunk_len = b - a + 1;
+            served_bg.fetch_add(chunk_len as u64, Ordering::Relaxed);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(&[head.into_bytes(), bytes[a..=b].to_vec()].concat());
+        }
+    });
+
+    // 4 points touching only 2 of the 64 base tiles (plus 1 out-of-bounds point), requesting bands [5, 2, 5].
+    let pts = layer(vec![
+        Some(G::point(12.5, 2040.5)),
+        Some(G::point(40.5, 2000.5)),
+        Some(G::point(1900.5, 100.5)),
+        Some(G::point(-50.0, -50.0)),
+    ]);
+    let eager_inputs = [
+        SampleInput { field_name: "cog_b5".into(), raster: &ds, band: 5 },
+        SampleInput { field_name: "cog_b2".into(), raster: &ds, band: 2 },
+        SampleInput { field_name: "cog_b5_dup".into(), raster: &ds, band: 5 },
+    ];
+    let opts = SampleOptions { decimal_places: Some(2), ..Default::default() };
+    let expected = sample_with_options(&pts, &eager_inputs, &opts).unwrap();
+
+    let mut sources = [SampleSource {
+        raster: SampleRaster::Open(terrio::open_raster_lazy(&url).unwrap()),
+        bands: vec![
+            SampleBand { field_name: "cog_b5".into(), band: 5 },
+            SampleBand { field_name: "cog_b2".into(), band: 2 },
+            SampleBand { field_name: "cog_b5_dup".into(), band: 5 },
+        ],
+    }];
+    let got = sample_lazy_with_options(&pts, &mut sources, &opts).unwrap();
+    let transferred = served.load(Ordering::Relaxed);
+    assert!(
+        transferred < total_bytes / 10,
+        "sample_lazy transferred {transferred} of {total_bytes} bytes (expected < 10% for 2 of 64 tiles)"
+    );
+    let got_fields: Vec<_> = got.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
+    let expected_fields: Vec<_> = expected.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
+    assert_eq!(got_fields, expected_fields);
+    for (a, b) in got.features.iter().zip(&expected.features) {
+        assert_eq!(a.fid, b.fid);
+        assert_eq!(a.geometry, b.geometry);
+        assert_eq!(a.attributes, b.attributes);
+    }
+}

@@ -1,8 +1,17 @@
 //! Sample one or more real-valued raster bands at vector points, reprojecting their coordinates
 //! for each raster. Sampling is nearest-neighbour (the pixel containing the point).
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::crs::{SpatialRef, Transformer};
-use crate::{Error, FieldDef, FieldType, FieldValue, Geometry, Layer, RasterDataset, Result};
+use crate::raster::RasterData;
+use crate::{Error, FieldDef, FieldType, FieldValue, Geometry, Layer, LazyRaster, RasterDataset, Result, Window, WindowOptions};
+
+/// Target window byte ceiling for block-grouped lazy point sampling.
+const SAMPLE_WINDOW_BYTES: usize = 16 << 20;
+
+/// Fallback block edge in pixels when a [`LazyRaster`] does not report native block dimensions.
+const DEFAULT_SAMPLE_BLOCK: usize = 64;
 
 /// One raster band and the name of its output field in [`sample`].
 pub struct SampleInput<'a> {
@@ -14,7 +23,42 @@ pub struct SampleInput<'a> {
     pub band: usize,
 }
 
-/// Output controls for [`sample_with_options`]. Defaults retain input geometry and full precision.
+/// One band to sample from a [`SampleSource`] and its output field name.
+#[derive(Debug, Clone)]
+pub struct SampleBand {
+    /// Output field name. Collisions with existing or earlier sample fields get `_2`, `_3`, etc.
+    pub field_name: String,
+    /// Band, numbered from 1.
+    pub band: usize,
+}
+
+/// Raster backing a [`SampleSource`] in [`sample_lazy`] and [`sample_lazy_with_options`].
+#[derive(Debug)]
+pub enum SampleRaster {
+    /// An open [`LazyRaster`] (local or remote COG/GeoTIFF, VRT, Zarr, or `LazyRaster::from(ds)`).
+    Open(LazyRaster),
+    /// A path or URL opened lazily while that source is sampled and closed immediately after,
+    /// keeping open file descriptors bounded across long `@FILE` or wildcard lists.
+    Path(String),
+}
+
+impl From<LazyRaster> for SampleRaster {
+    fn from(raster: LazyRaster) -> Self {
+        Self::Open(raster)
+    }
+}
+
+/// One raster source and the bands to sample from it in a single block-grouped pass.
+#[derive(Debug)]
+pub struct SampleSource {
+    /// Raster to sample.
+    pub raster: SampleRaster,
+    /// Bands to sample from `raster`, in output field order.
+    pub bands: Vec<SampleBand>,
+}
+
+/// Output controls for [`sample_with_options`] and [`sample_lazy_with_options`]. Defaults retain
+/// input geometry and full precision.
 #[derive(Debug, Clone, Default)]
 pub struct SampleOptions {
     /// Reproject output geometries into this CRS after sampling. The input CRS must be known.
@@ -22,6 +66,92 @@ pub struct SampleOptions {
     /// Round only newly sampled values to 0–15 decimal places. Ties round away from zero.
     /// Numeric fields remain floats; trailing zero display depends on the output format.
     pub decimal_places: Option<u8>,
+}
+
+fn validate_point_geometries(points: &Layer) -> Result<()> {
+    for f in &points.features {
+        match &f.geometry {
+            Some(Geometry::Point(c)) if c.x.is_finite() && c.y.is_finite() => {}
+            None => {}
+            Some(Geometry::Point(_)) => return Err(Error::InvalidArgument(format!("feature {} has non-finite XY coordinates", f.fid))),
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "feature {} is not a point; split multipart points with singlepart first",
+                    f.fid
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_point_transformer(src: &SpatialRef, dst: &SpatialRef) -> Result<Option<Transformer>> {
+    match (src.is_unknown(), dst.is_unknown()) {
+        (true, true) => Ok(None),
+        (true, false) | (false, true) => Err(Error::Crs("points and raster must both declare a CRS, or both have no CRS".into())),
+        _ if src.same_as(dst) => Ok(None),
+        _ => Ok(Some(Transformer::new(src, dst)?)),
+    }
+}
+
+#[inline]
+fn sample_pixel_with_nodata(
+    data: &RasterData,
+    data_type: crate::DataType,
+    nodata: Option<f64>,
+    int_nodata: Option<i128>,
+    idx: usize,
+) -> FieldValue {
+    match data {
+        RasterData::I64(values) => {
+            let raw = values[idx];
+            let valid = int_nodata.map_or_else(|| crate::histogram::is_valid(raw as f64, nodata, data_type), |nd| i128::from(raw) != nd);
+            if valid { FieldValue::Float(raw as f64) } else { FieldValue::Null }
+        }
+        RasterData::U64(values) => {
+            let raw = values[idx];
+            let valid = int_nodata.map_or_else(|| crate::histogram::is_valid(raw as f64, nodata, data_type), |nd| i128::from(raw) != nd);
+            if valid { FieldValue::Float(raw as f64) } else { FieldValue::Null }
+        }
+        _ => {
+            let v = data.get_f64(idx);
+            if v.is_finite() && crate::histogram::is_valid(v, nodata, data_type) { FieldValue::Float(v) } else { FieldValue::Null }
+        }
+    }
+}
+
+#[inline]
+fn sample_dataset_pixel(ds: &RasterDataset, band: usize, row: usize, col: usize) -> FieldValue {
+    let idx = (band - 1) * ds.raster.rows * ds.raster.cols + row * ds.raster.cols + col;
+    sample_pixel_with_nodata(&ds.raster.data, ds.raster.data_type, ds.band_nodata(band), ds.band_integer_nodata(band), idx)
+}
+
+fn emit_projection_warning(layer_name: &str, field_name: &str, failures: usize) {
+    if failures > 0 {
+        let point_label = if failures == 1 { "point" } else { "points" };
+        crate::warnings::warn(format!(
+            "sample field '{field_name}' in layer '{layer_name}': could not transform {failures} {point_label} into the raster CRS; samples set to null"
+        ));
+    }
+}
+
+/// Memory-bounded cell `(width, height)` for grouping point coordinates before windowed reads.
+fn sample_cell_shape(block_size: Option<(usize, usize)>, unique_bands: usize, value_size: usize, usable: Option<u64>) -> (usize, usize) {
+    let max_bytes = usable.map_or(SAMPLE_WINDOW_BYTES, |m| usize::try_from(m / 16).unwrap_or(usize::MAX).clamp(4096, SAMPLE_WINDOW_BYTES));
+    let bytes_per_pixel = unique_bands.max(1).saturating_mul(value_size.max(1)).max(1);
+    let max_pixels = (max_bytes / bytes_per_pixel).max(1);
+    let (bw, bh) = block_size.map(|(w, h)| (w.max(1), h.max(1))).unwrap_or((DEFAULT_SAMPLE_BLOCK, DEFAULT_SAMPLE_BLOCK));
+    if bw.saturating_mul(bh) <= max_pixels {
+        return (bw, bh);
+    }
+    let h = (max_pixels / bw).max(1).min(bh);
+    if bw.saturating_mul(h) <= max_pixels {
+        return (bw, h);
+    }
+    let side = (max_pixels as f64).sqrt().floor() as usize;
+    let w = side.clamp(1, bw);
+    let h = (max_pixels / w).clamp(1, bh);
+    (w, h)
 }
 
 /// Adds a Float field per input raster band, retaining the points' geometry (including Z/M),
@@ -58,19 +188,7 @@ pub fn sample_with_options(points: &Layer, inputs: &[SampleInput<'_>], options: 
     if inputs.is_empty() {
         return Err(Error::InvalidArgument("sampling needs at least one raster band".into()));
     }
-    for f in &points.features {
-        match &f.geometry {
-            Some(Geometry::Point(c)) if c.x.is_finite() && c.y.is_finite() => {}
-            None => {}
-            Some(Geometry::Point(_)) => return Err(Error::InvalidArgument(format!("feature {} has non-finite XY coordinates", f.fid))),
-            _ => {
-                return Err(Error::InvalidArgument(format!(
-                    "feature {} is not a point; split multipart points with singlepart first",
-                    f.fid
-                )));
-            }
-        }
-    }
+    validate_point_geometries(points)?;
     let src = SpatialRef::from_layer(points);
     let mut out = points.clone();
     for input in inputs {
@@ -81,14 +199,7 @@ pub fn sample_with_options(points: &Layer, inputs: &[SampleInput<'_>], options: 
             return Err(Error::InvalidArgument("sample field names cannot be empty".into()));
         }
         let dst = ds.crs();
-        let ct = match (src.is_unknown(), dst.is_unknown()) {
-            (true, true) => None,
-            (true, false) | (false, true) => {
-                return Err(Error::Crs("points and raster must both declare a CRS, or both have no CRS".into()));
-            }
-            _ if src.same_as(&dst) => None,
-            _ => Some(Transformer::new(&src, &dst)?),
-        };
+        let ct = build_point_transformer(&src, &dst)?;
         let gt = ds.geo_transform();
         let det = gt[1] * gt[5] - gt[2] * gt[4];
         let name = super::geometry::unique_field(&out, &input.field_name);
@@ -114,15 +225,7 @@ pub fn sample_with_options(points: &Layer, inputs: &[SampleInput<'_>], options: 
                     let col = ((gt[5] * dx - gt[2] * dy) / det).floor();
                     let row = ((gt[1] * dy - gt[4] * dx) / det).floor();
                     if col >= 0.0 && row >= 0.0 && col < ds.raster.cols as f64 && row < ds.raster.rows as f64 {
-                        let v = ds
-                            .raster
-                            .data
-                            .get_f64((input.band - 1) * ds.raster.rows * ds.raster.cols + row as usize * ds.raster.cols + col as usize);
-                        if v.is_finite() && crate::histogram::is_valid(v, ds.band_nodata(input.band), ds.raster.data_type) {
-                            FieldValue::Float(v)
-                        } else {
-                            FieldValue::Null
-                        }
+                        sample_dataset_pixel(ds, input.band, row as usize, col as usize)
                     } else {
                         FieldValue::Null
                     }
@@ -132,14 +235,190 @@ pub fn sample_with_options(points: &Layer, inputs: &[SampleInput<'_>], options: 
             f.attributes.resize(index, FieldValue::Null);
             f.attributes.push(value);
         }
-        if projection_failures > 0 {
-            let point_label = if projection_failures == 1 { "point" } else { "points" };
-            crate::warnings::warn(format!(
-                "sample field '{name}' in layer '{}': could not transform {projection_failures} {point_label} into the raster CRS; samples set to null",
-                points.name
-            ));
+        emit_projection_warning(&points.name, &name, projection_failures);
+    }
+    finish_output(out, points.schema.len(), options.dst_srs.as_ref(), options.decimal_places)
+}
+
+/// [`sample`] over [`SampleSource`]s backed by [`LazyRaster`]s or paths, reading only the touched
+/// blocks of the requested bands in row-major block order rather than loading whole rasters into
+/// memory.
+///
+/// ```no_run
+/// use terrio::ops::sample::{sample_lazy, SampleBand, SampleRaster, SampleSource};
+/// let points = terrio::open_vector("sites.gpkg", &Default::default())?;
+/// let mut sources = [SampleSource {
+///     raster: SampleRaster::Path("https://example.com/cog.tif".into()),
+///     bands: vec![SampleBand { field_name: "cog_b1".into(), band: 1 }],
+/// }];
+/// let sampled = sample_lazy(&points.layers[0], &mut sources)?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn sample_lazy(points: &Layer, sources: &mut [SampleSource]) -> Result<Layer> {
+    sample_lazy_with_options(points, sources, &SampleOptions::default())
+}
+
+struct BandSlot {
+    orig_band: usize,
+    unique_slot: usize,
+    field_idx: usize,
+}
+
+struct CellHits {
+    min_col: usize,
+    max_col: usize,
+    min_row: usize,
+    max_row: usize,
+    points: Vec<(usize, usize, usize)>,
+}
+
+/// [`sample_lazy`] with [`SampleOptions`] (output CRS reprojection and numeric rounding).
+pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], options: &SampleOptions) -> Result<Layer> {
+    validate_decimal_places(options.decimal_places)?;
+    let total_bands: usize = sources.iter().map(|s| s.bands.len()).sum();
+    if total_bands == 0 {
+        return Err(Error::InvalidArgument("sampling needs at least one raster band".into()));
+    }
+    validate_point_geometries(points)?;
+    let src = SpatialRef::from_layer(points);
+    let mut out = points.clone();
+
+    for source in sources {
+        if source.bands.is_empty() {
+            continue;
+        }
+        let mut owned_lazy;
+        let lazy: &mut LazyRaster = match &mut source.raster {
+            SampleRaster::Open(r) => r,
+            SampleRaster::Path(path) => {
+                owned_lazy = crate::open_raster_lazy_or_whole(path)?.into_lazy();
+                &mut owned_lazy
+            }
+        };
+
+        let header = lazy.header();
+        check_raster(&header)?;
+        let mut unique_bands = Vec::with_capacity(source.bands.len());
+        let mut band_to_slot = HashMap::with_capacity(source.bands.len());
+        for b in &source.bands {
+            check_band(&header, b.band)?;
+            if b.field_name.trim().is_empty() {
+                return Err(Error::InvalidArgument("sample field names cannot be empty".into()));
+            }
+            band_to_slot.entry(b.band).or_insert_with(|| {
+                let slot = unique_bands.len();
+                unique_bands.push(b.band);
+                slot
+            });
+        }
+
+        let dst = header.crs();
+        let ct = build_point_transformer(&src, &dst)?;
+        let gt = header.geo_transform();
+        let det = gt[1] * gt[5] - gt[2] * gt[4];
+        let (cols, rows) = (header.raster.cols, header.raster.rows);
+
+        let mut band_slots = Vec::with_capacity(source.bands.len());
+        let mut field_names = Vec::with_capacity(source.bands.len());
+        for b in &source.bands {
+            let name = super::geometry::unique_field(&out, &b.field_name);
+            let field_idx = out.schema.len();
+            out.schema.add_field(FieldDef::new(name.clone(), FieldType::Float));
+            field_names.push(name);
+            band_slots.push(BandSlot { orig_band: b.band, unique_slot: band_to_slot[&b.band], field_idx });
+        }
+        let new_len = out.schema.len();
+        for f in &mut out.features {
+            f.attributes.resize(new_len, FieldValue::Null);
+        }
+
+        let mut projection_failures = 0usize;
+        let mut hits = Vec::new();
+        for (feat_idx, f) in out.features.iter().enumerate() {
+            let Some(Geometry::Point(c)) = &f.geometry else { continue };
+            let coords = match &ct {
+                Some(t) => t.transform(c.x, c.y),
+                None => Ok((c.x, c.y)),
+            };
+            let (x, y) = match coords {
+                Ok(xy) => xy,
+                Err(_) => {
+                    projection_failures += 1;
+                    continue;
+                }
+            };
+            let (dx, dy) = (x - gt[0], y - gt[3]);
+            let col = ((gt[5] * dx - gt[2] * dy) / det).floor();
+            let row = ((gt[1] * dy - gt[4] * dx) / det).floor();
+            if col >= 0.0 && row >= 0.0 && col < cols as f64 && row < rows as f64 {
+                hits.push((feat_idx, col as usize, row as usize));
+            }
+        }
+
+        for name in &field_names {
+            emit_projection_warning(&points.name, name, projection_failures);
+        }
+
+        if hits.is_empty() {
+            continue;
+        }
+
+        if let Some(ds) = lazy.shared_dataset() {
+            for &(feat_idx, col, row) in &hits {
+                for slot in &band_slots {
+                    out.features[feat_idx].attributes[slot.field_idx] = sample_dataset_pixel(&ds, slot.orig_band, row, col);
+                }
+            }
+            continue;
+        }
+        if !lazy.reads_by_window() {
+            let ds = lazy.read()?;
+            for &(feat_idx, col, row) in &hits {
+                for slot in &band_slots {
+                    out.features[feat_idx].attributes[slot.field_idx] = sample_dataset_pixel(&ds, slot.orig_band, row, col);
+                }
+            }
+            continue;
+        }
+
+        let value_size =
+            unique_bands.iter().map(|&b| lazy.band_data_type(b).size_bytes()).max().unwrap_or(1).max(lazy.data_type().size_bytes());
+        let (cell_w, cell_h) = sample_cell_shape(lazy.block_size(), unique_bands.len(), value_size, crate::usable_memory());
+        let mut cells: BTreeMap<(usize, usize), CellHits> = BTreeMap::new();
+        for (feat_idx, col, row) in hits {
+            let key = (row / cell_h, col / cell_w);
+            cells
+                .entry(key)
+                .and_modify(|cell| {
+                    cell.min_col = cell.min_col.min(col);
+                    cell.max_col = cell.max_col.max(col);
+                    cell.min_row = cell.min_row.min(row);
+                    cell.max_row = cell.max_row.max(row);
+                    cell.points.push((feat_idx, col, row));
+                })
+                .or_insert_with(|| CellHits { min_col: col, max_col: col, min_row: row, max_row: row, points: vec![(feat_idx, col, row)] });
+        }
+
+        let win_opts = WindowOptions { bands: unique_bands.clone(), overview: None };
+        for cell in cells.into_values() {
+            let (wx, wy) = (cell.min_col, cell.min_row);
+            let (ww, wh) = (cell.max_col - wx + 1, cell.max_row - wy + 1);
+            let win_ds = lazy.read_window(Window::new(wx, wy, ww, wh), &win_opts)?;
+            let plane = ww * wh;
+            for &(feat_idx, col, row) in &cell.points {
+                let local_offset = (row - wy) * ww + (col - wx);
+                for slot in &band_slots {
+                    let win_band = slot.unique_slot + 1;
+                    let nodata = win_ds.band_nodata(win_band).or_else(|| header.band_nodata(slot.orig_band));
+                    let int_nodata = win_ds.band_integer_nodata(win_band).or_else(|| header.band_integer_nodata(slot.orig_band));
+                    let idx = slot.unique_slot * plane + local_offset;
+                    out.features[feat_idx].attributes[slot.field_idx] =
+                        sample_pixel_with_nodata(&win_ds.raster.data, win_ds.raster.data_type, nodata, int_nodata, idx);
+                }
+            }
         }
     }
+
     finish_output(out, points.schema.len(), options.dst_srs.as_ref(), options.decimal_places)
 }
 
@@ -216,4 +495,98 @@ fn check_geo_transform(gt: &[f64; 6], what: &str) -> Result<()> {
         return Err(Error::InvalidArgument(format!("the {what} geotransform must be finite and invertible")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DataType, Feature, Raster, RasterConfig};
+
+    #[test]
+    fn sample_cell_shape_bounds_wide_and_multiband_windows_under_memory_limits() {
+        // 512x512 tiled COG with 2 Float32 bands (2 MiB <= 16 MiB) keeps native tile dimensions.
+        assert_eq!(sample_cell_shape(Some((512, 512)), 2, 4, None), (512, 512));
+
+        // 4,096 x 1,024 striped F64 GeoTIFF (32 MiB block) under 24 MiB usable memory (1.5 MiB window budget)
+        // shrinks cell height to 48 rows (4,096 * 48 * 8 = 1.5 MiB).
+        let (w, h) = sample_cell_shape(Some((4_096, 1_024)), 1, 8, Some(24 << 20));
+        assert_eq!((w, h), (4_096, 48));
+        assert!(w * h * 8 <= (24 << 20) / 16);
+
+        // Ultra-wide 1,000,000 x 1,024 striped F64 GeoTIFF shrinks both width and height.
+        let (uw, uh) = sample_cell_shape(Some((1_000_000, 1_024)), 1, 8, Some(24 << 20));
+        assert!(uw <= 512 && uh <= 512);
+        assert!(uw * uh * 8 <= (24 << 20) / 16);
+
+        // Extreme 1,000-band F64 raster under minimal budget falls back cleanly to 1x1 pixel reads.
+        assert_eq!(sample_cell_shape(Some((512, 512)), 1_000, 8, Some(4096)), (1, 1));
+    }
+
+    #[test]
+    fn wide_striped_raster_samples_lazily_under_memory_limit_and_skips_out_of_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4_096, 1_024);
+        let mut values = vec![-999.0; cols * rows];
+        values[10 * cols + 25] = 12.5;
+        values[900 * cols + 3_900] = 87.25;
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::F64, nodata: -999.0, ..Default::default() };
+        let mut ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+        ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+
+        let mut points = Layer::new("pts");
+        for (i, (x, y)) in
+            [(25.5, rows as f64 - 10.5), (3_900.5, rows as f64 - 900.5), (10.5, rows as f64 - 10.5), (-5.0, -5.0)].into_iter().enumerate()
+        {
+            points.features.push(Feature { fid: (i + 1) as u64, geometry: Some(Geometry::point(x, y)), attributes: vec![] });
+        }
+        let expected = sample(&points, &[SampleInput { field_name: "r_b1".into(), raster: &ds, band: 1 }]).unwrap();
+
+        let tiled_path = dir.path().join("wide_tiled.tif");
+        let tiled_opts = crate::RasterWriteOptions {
+            creation_options: [("TILED", "YES"), ("BLOCKXSIZE", "256"), ("BLOCKYSIZE", "1024"), ("COMPRESS", "DEFLATE")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, tiled_path.to_str().unwrap(), &tiled_opts).unwrap();
+
+        let single_chunk_path = dir.path().join("wide_single_chunk.tif");
+        let single_chunk_opts = crate::RasterWriteOptions {
+            creation_options: [("BLOCKYSIZE", "1024"), ("COMPRESS", "DEFLATE")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, single_chunk_path.to_str().unwrap(), &single_chunk_opts).unwrap();
+        drop(ds);
+
+        let tiled_str = tiled_path.to_str().unwrap();
+        let single_chunk_str = single_chunk_path.to_str().unwrap();
+        // Whole raster is 32 MiB (> 24 MiB usable memory limit); each 256 x 1,024 tile is 2 MiB.
+        crate::dataset::fallible::with_usable_memory(Some(24 << 20), || {
+            assert!(matches!(crate::open_raster(tiled_str), Err(Error::ResourceLimit(_))));
+
+            let mut sources = [SampleSource {
+                raster: SampleRaster::Path(tiled_str.to_string()),
+                bands: vec![SampleBand { field_name: "r_b1".into(), band: 1 }],
+            }];
+            let got = sample_lazy(&points, &mut sources).unwrap();
+            for (a, b) in got.features.iter().zip(&expected.features) {
+                assert_eq!(a.attributes, b.attributes);
+            }
+
+            // Even on a single-chunk 32 MiB strip (where decoding chunk 0 at all exceeds 24 MiB),
+            // an out-of-bounds point layer reads zero pixel windows/chunks and returns Null.
+            let mut outside = Layer::new("out");
+            outside.features.push(Feature { fid: 1, geometry: Some(Geometry::point(-10.0, -10.0)), attributes: vec![] });
+            let mut out_sources = [SampleSource {
+                raster: SampleRaster::Open(crate::open_raster_lazy(single_chunk_str).unwrap()),
+                bands: vec![SampleBand { field_name: "r_b1".into(), band: 1 }],
+            }];
+            let out_sampled = sample_lazy(&outside, &mut out_sources).unwrap();
+            assert_eq!(out_sampled.features[0].attributes, vec![FieldValue::Null]);
+        });
+    }
 }

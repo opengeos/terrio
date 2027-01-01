@@ -358,3 +358,70 @@ def test_list_types_preserved_across_new_vector_ops(tmp_path):
     arr = np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
     raster = terrio.Raster.from_array(arr, (0.0, 1.0, 0.0, 2.0, 0.0, -1.0), crs="EPSG:4326")
     assert terrio.sample(terrio.centroid(src), raster).list_types == {"ints": "IntegerList"}
+
+
+def test_sample_lazy_paths_open_rasters_and_per_band_nodata(tmp_path):
+    """Sample file paths, lazy Raster handles and per-band VRT nodata."""
+    b1_path = tmp_path / "b1.tif"
+    b2_path = tmp_path / "b2.tif"
+    r1 = terrio.Raster.from_array(
+        np.array([[0.0, 12.5], [0.0, 25.0]], dtype=np.float32),
+        (0.0, 1.0, 0.0, 2.0, 0.0, -1.0),
+        crs="EPSG:4326",
+        nodata=0.0,
+    )
+    r2 = terrio.Raster.from_array(
+        np.array([[0.0, -1.0], [50.0, -1.0]], dtype=np.float32),
+        (0.0, 1.0, 0.0, 2.0, 0.0, -1.0),
+        crs="EPSG:4326",
+        nodata=-1.0,
+    )
+    terrio.write_raster(r1, str(b1_path))
+    terrio.write_raster(r2, str(b2_path))
+
+    vrt_path = tmp_path / "stack.vrt"
+    vrt_path.write_text(
+        '<VRTDataset rasterXSize="2" rasterYSize="2">'
+        "<SRS>EPSG:4326</SRS>"
+        "<GeoTransform>0, 1, 0, 2, 0, -1</GeoTransform>"
+        '<VRTRasterBand dataType="Float32" band="1"><NoDataValue>0</NoDataValue>'
+        f'<SimpleSource><SourceFilename relativeToVRT="0">{b1_path}</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"
+        '<VRTRasterBand dataType="Float32" band="2"><NoDataValue>-1</NoDataValue>'
+        f'<SimpleSource><SourceFilename relativeToVRT="0">{b2_path}</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"
+        "</VRTDataset>"
+    )
+
+    pts = {
+        "type": "FeatureCollection",
+        "crs": {"type": "name", "properties": {"name": "EPSG:4326"}},
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [0.5, 1.5]},
+            },
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [1.5, 1.5]},
+            },
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [0.5, 0.5]},
+            },
+        ],
+    }
+
+    by_path = features(terrio.sample(pts, str(vrt_path), bands=[1, 2], prefixes=["s"]))
+    lazy_handle = terrio.open_raster(str(vrt_path), lazy=True)
+    by_handle = features(terrio.sample(pts, lazy_handle, bands=[1, 2], prefixes=["s"]))
+    assert by_path == by_handle
+    # (0, 0): band 1 = 0.0 (nodata -> None), band 2 = 0.0 (valid -> 0.0)
+    assert by_path[0]["properties"] == {"s_b1": None, "s_b2": pytest.approx(0.0)}
+    # (1, 0): band 1 = 12.5 (valid), band 2 = -1.0 (nodata -> None)
+    assert by_path[1]["properties"] == {"s_b1": pytest.approx(12.5), "s_b2": None}
+    # (0, 1): band 1 = 0.0 (nodata -> None), band 2 = 50.0 (valid)
+    assert by_path[2]["properties"] == {"s_b1": None, "s_b2": pytest.approx(50.0)}
