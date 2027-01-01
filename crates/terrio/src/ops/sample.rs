@@ -199,6 +199,11 @@ pub fn sample(points: &Layer, inputs: &[SampleInput<'_>]) -> Result<Layer> {
 /// [`sample`] with optional output CRS and numeric rounding. Sampling always uses the original
 /// points, so output reprojection cannot change the pixel selected. Output reprojection failures
 /// are errors, even when sampling into an individual raster would have yielded null.
+///
+/// An in-memory [`RasterDataset`] holds all of its bands in one data type, which their nodata
+/// values are compared in; a virtual raster with mixed band types already converted to `Float64`
+/// therefore compares nodata with float tolerance here, whereas [`sample_lazy_with_options`]
+/// reads and compares each band in its own type.
 pub fn sample_with_options(points: &Layer, inputs: &[SampleInput<'_>], options: &SampleOptions) -> Result<Layer> {
     validate_decimal_places(options.decimal_places)?;
     if inputs.is_empty() {
@@ -276,8 +281,14 @@ pub fn sample_lazy(points: &Layer, sources: &mut [SampleSource]) -> Result<Layer
 
 struct BandSlot {
     orig_band: usize,
-    unique_slot: usize,
+    slot_in_group: usize,
     field_idx: usize,
+}
+
+struct BandTypeGroup {
+    data_type: crate::DataType,
+    bands: Vec<usize>,
+    slots: Vec<BandSlot>,
 }
 
 struct CellHits {
@@ -314,17 +325,23 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
 
         let header = lazy.header();
         check_raster(&header)?;
-        let mut unique_bands = Vec::with_capacity(source.bands.len());
-        let mut band_to_slot = HashMap::with_capacity(source.bands.len());
+        let mut type_groups: Vec<BandTypeGroup> = Vec::new();
+        let mut band_to_group_slot: HashMap<usize, (usize, usize)> = HashMap::with_capacity(source.bands.len());
         for b in &source.bands {
             check_band(&header, b.band)?;
             if b.field_name.trim().is_empty() {
                 return Err(Error::InvalidArgument("sample field names cannot be empty".into()));
             }
-            band_to_slot.entry(b.band).or_insert_with(|| {
-                let slot = unique_bands.len();
-                unique_bands.push(b.band);
-                slot
+            let dt = lazy.band_data_type(b.band);
+            band_to_group_slot.entry(b.band).or_insert_with(|| {
+                let group_idx = type_groups.iter().position(|g| g.data_type == dt).unwrap_or_else(|| {
+                    let idx = type_groups.len();
+                    type_groups.push(BandTypeGroup { data_type: dt, bands: Vec::new(), slots: Vec::new() });
+                    idx
+                });
+                let slot_in_group = type_groups[group_idx].bands.len();
+                type_groups[group_idx].bands.push(b.band);
+                (group_idx, slot_in_group)
             });
         }
 
@@ -334,14 +351,14 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
         let det = gt[1] * gt[5] - gt[2] * gt[4];
         let (cols, rows) = (header.raster.cols, header.raster.rows);
 
-        let mut band_slots = Vec::with_capacity(source.bands.len());
         let mut field_names = Vec::with_capacity(source.bands.len());
         for b in &source.bands {
             let name = super::geometry::unique_field(&out, &b.field_name);
             let field_idx = out.schema.len();
             out.schema.add_field(FieldDef::new(name.clone(), FieldType::Float));
             field_names.push(name);
-            band_slots.push(BandSlot { orig_band: b.band, unique_slot: band_to_slot[&b.band], field_idx });
+            let (group_idx, slot_in_group) = band_to_group_slot[&b.band];
+            type_groups[group_idx].slots.push(BandSlot { orig_band: b.band, slot_in_group, field_idx });
         }
         let new_len = out.schema.len();
         for f in &mut out.features {
@@ -381,25 +398,31 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
 
         if let Some(ds) = lazy.shared_dataset() {
             for &(feat_idx, col, row) in &hits {
-                for slot in &band_slots {
-                    out.features[feat_idx].attributes[slot.field_idx] = sample_dataset_pixel(&ds, slot.orig_band, row, col);
+                for group in &type_groups {
+                    for slot in &group.slots {
+                        out.features[feat_idx].attributes[slot.field_idx] = sample_dataset_pixel(&ds, slot.orig_band, row, col);
+                    }
                 }
             }
             continue;
         }
         if !lazy.reads_by_window() {
-            let ds = lazy.read()?;
-            for &(feat_idx, col, row) in &hits {
-                for slot in &band_slots {
-                    out.features[feat_idx].attributes[slot.field_idx] = sample_dataset_pixel(&ds, slot.orig_band, row, col);
+            let full = Window::full(cols, rows);
+            for group in &type_groups {
+                let win_ds = lazy.read_window(full, &WindowOptions { bands: group.bands.clone(), overview: None })?;
+                for &(feat_idx, col, row) in &hits {
+                    for slot in &group.slots {
+                        out.features[feat_idx].attributes[slot.field_idx] = sample_dataset_pixel(&win_ds, slot.slot_in_group + 1, row, col);
+                    }
                 }
             }
             continue;
         }
 
-        let value_size =
-            unique_bands.iter().map(|&b| lazy.band_data_type(b).size_bytes()).max().unwrap_or(1).max(lazy.data_type().size_bytes());
-        let (cell_w, cell_h) = sample_cell_shape(lazy.block_size(), unique_bands.len(), value_size, crate::usable_memory());
+        let base_size = lazy.data_type().size_bytes();
+        let max_group_bytes =
+            type_groups.iter().map(|g| g.bands.len().saturating_mul(g.data_type.size_bytes().max(base_size))).max().unwrap_or(1);
+        let (cell_w, cell_h) = sample_cell_shape(lazy.block_size(), 1, max_group_bytes, crate::usable_memory());
         let mut cells: BTreeMap<(usize, usize), CellHits> = BTreeMap::new();
         for (feat_idx, col, row) in hits {
             let key = (row / cell_h, col / cell_w);
@@ -415,21 +438,18 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
                 .or_insert_with(|| CellHits { min_col: col, max_col: col, min_row: row, max_row: row, points: vec![(feat_idx, col, row)] });
         }
 
-        let win_opts = WindowOptions { bands: unique_bands.clone(), overview: None };
+        let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
         for cell in cells.into_values() {
             let (wx, wy) = (cell.min_col, cell.min_row);
             let (ww, wh) = (cell.max_col - wx + 1, cell.max_row - wy + 1);
-            let win_ds = lazy.read_window(Window::new(wx, wy, ww, wh), &win_opts)?;
-            let plane = ww * wh;
-            for &(feat_idx, col, row) in &cell.points {
-                let local_offset = (row - wy) * ww + (col - wx);
-                for slot in &band_slots {
-                    let win_band = slot.unique_slot + 1;
-                    let nodata = win_ds.band_nodata(win_band).or_else(|| header.band_nodata(slot.orig_band));
-                    let int_nodata = win_ds.band_integer_nodata(win_band).or_else(|| header.band_integer_nodata(slot.orig_band));
-                    let idx = slot.unique_slot * plane + local_offset;
-                    out.features[feat_idx].attributes[slot.field_idx] =
-                        sample_pixel_with_nodata(&win_ds.raster.data, win_ds.raster.data_type, nodata, int_nodata, idx);
+            let win = Window::new(wx, wy, ww, wh);
+            for (group, win_opts) in type_groups.iter().zip(&group_opts) {
+                let win_ds = lazy.read_window(win, win_opts)?;
+                for &(feat_idx, col, row) in &cell.points {
+                    for slot in &group.slots {
+                        out.features[feat_idx].attributes[slot.field_idx] =
+                            sample_dataset_pixel(&win_ds, slot.slot_in_group + 1, row - wy, col - wx);
+                    }
                 }
             }
         }
@@ -536,6 +556,13 @@ mod tests {
 
         // Extreme 1,000-band F64 raster under minimal budget falls back cleanly to 1x1 pixel reads.
         assert_eq!(sample_cell_shape(Some((512, 512)), 1_000, 8, Some(4096)), (1, 1));
+    }
+
+    #[test]
+    fn from_path_in_batch_defers_open_past_preopen_ceiling() {
+        let deferred = SampleRaster::from_path_in_batch("/nonexistent/deferred.tif".into(), MAX_PREOPENED_SAMPLE_RASTERS + 1).unwrap();
+        assert!(matches!(deferred, SampleRaster::Path(p) if p == "/nonexistent/deferred.tif"));
+        assert!(SampleRaster::from_path_in_batch("/nonexistent/eager.tif".into(), MAX_PREOPENED_SAMPLE_RASTERS).is_err());
     }
 
     #[test]

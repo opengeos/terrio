@@ -618,6 +618,160 @@ fn sample_honors_exact_64bit_integer_nodata() {
     assert_eq!(lazy_out.features[1].attributes[1], V::Float(u64_valid as f64));
 }
 
+#[test]
+fn sample_lazy_preserves_native_band_nodata_on_mixed_type_vrts() {
+    use terrio::ops::sample::{SampleBand, SampleRaster, SampleSource, sample_lazy};
+
+    let vrt_path = format!("{}/tests/data/float_reads/mixed_types.vrt", env!("CARGO_MANIFEST_DIR"));
+    let mut coords = Vec::with_capacity(25);
+    for row in 0..4 {
+        for col in 0..6 {
+            coords.push(Some(G::point(col as f64 + 0.5, 4.0 - (row as f64 + 0.5))));
+        }
+    }
+    coords.push(Some(G::point(-0.5, 0.5)));
+    let mut pts = layer(coords);
+    pts.set_crs_epsg(None);
+
+    let sample_bands = |bands: &[(usize, &str)]| {
+        let mut sources = [SampleSource {
+            raster: SampleRaster::Path(vrt_path.clone()),
+            bands: bands.iter().map(|(b, name)| SampleBand { field_name: (*name).into(), band: *b }).collect(),
+        }];
+        sample_lazy(&pts, &mut sources).unwrap()
+    };
+
+    let b1 = sample_bands(&[(1, "b1")]);
+    let b2 = sample_bands(&[(2, "b2")]);
+    let b3 = sample_bands(&[(3, "b3")]);
+    assert_eq!(b1.features[0].attributes[1], V::Null);
+    assert_eq!(b1.features[1].attributes[1], V::Float(4_294_967_294.0));
+    assert_eq!(b1.features[2].attributes[1], V::Float(7.0));
+
+    let b12 = sample_bands(&[(1, "b1"), (2, "b2")]);
+    let b321 = sample_bands(&[(3, "b3"), (2, "b2"), (1, "b1"), (1, "b1_dup")]);
+    for i in 0..pts.features.len() {
+        assert_eq!(b12.features[i].attributes[1], b1.features[i].attributes[1], "point {i} band 1 in [1, 2]");
+        assert_eq!(b12.features[i].attributes[2], b2.features[i].attributes[1], "point {i} band 2 in [1, 2]");
+        assert_eq!(b321.features[i].attributes[1], b3.features[i].attributes[1], "point {i} band 3 in [3, 2, 1, 1]");
+        assert_eq!(b321.features[i].attributes[2], b2.features[i].attributes[1], "point {i} band 2 in [3, 2, 1, 1]");
+        assert_eq!(b321.features[i].attributes[3], b1.features[i].attributes[1], "point {i} band 1 in [3, 2, 1, 1]");
+        assert_eq!(b321.features[i].attributes[4], b1.features[i].attributes[1], "point {i} dup band 1 in [3, 2, 1, 1]");
+    }
+
+    // Mixed Int64 (nodata -(2^53) - 1) + Float32 VRT: neighbors -(2^53) - 2 and -(2^53) + 2 must
+    // match single-band reads rather than being nulled by float nodata tolerance.
+    let dir = tempfile::tempdir().unwrap();
+    let i64_nd: i64 = -(1_i64 << 53) - 1;
+    let i64_lo: i64 = -(1_i64 << 53) - 2;
+    let i64_hi: i64 = -(1_i64 << 53) + 2;
+    let i64_cfg = RasterConfig { cols: 4, rows: 1, bands: 1, data_type: DataType::I64, ..Default::default() };
+    let mut i64_ds = RasterDataset::new(
+        Raster::from_data_native(i64_cfg, terrio::raster::RasterData::I64(vec![i64_nd, i64_lo, i64_hi, 42])).unwrap(),
+        false,
+    );
+    i64_ds.set_geo_transform([0.0, 1.0, 0.0, 1.0, 0.0, -1.0]);
+    i64_ds.set_integer_nodata(Some(i128::from(i64_nd)));
+    let i64_path = dir.path().join("i64.tif");
+    terrio::write_raster_dataset(&i64_ds, i64_path.to_str().unwrap(), &Default::default()).unwrap();
+
+    let f32_cfg = RasterConfig { cols: 4, rows: 1, bands: 1, data_type: DataType::F32, nodata: -1.0, ..Default::default() };
+    let mut f32_ds =
+        RasterDataset::new(Raster::from_data_native(f32_cfg, terrio::raster::RasterData::F32(vec![1.25, -1.0, 3.5, 7.0])).unwrap(), true);
+    f32_ds.set_geo_transform([0.0, 1.0, 0.0, 1.0, 0.0, -1.0]);
+    let f32_path = dir.path().join("f32.tif");
+    terrio::write_raster_dataset(&f32_ds, f32_path.to_str().unwrap(), &Default::default()).unwrap();
+
+    let mixed_i64_vrt = dir.path().join("mixed_i64_f32.vrt");
+    std::fs::write(
+        &mixed_i64_vrt,
+        format!(
+            "<VRTDataset rasterXSize=\"4\" rasterYSize=\"1\">\
+               <GeoTransform>0, 1, 0, 1, 0, -1</GeoTransform>\
+               <VRTRasterBand dataType=\"Int64\" band=\"1\">\
+                 <NoDataValue>{i64_nd}</NoDataValue>\
+                 <SimpleSource><SourceFilename relativeToVRT=\"1\">i64.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+               </VRTRasterBand>\
+               <VRTRasterBand dataType=\"Float32\" band=\"2\">\
+                 <NoDataValue>-1</NoDataValue>\
+                 <SimpleSource><SourceFilename relativeToVRT=\"1\">f32.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+               </VRTRasterBand>\
+             </VRTDataset>"
+        ),
+    )
+    .unwrap();
+
+    let mut pts4 = layer((0..4).map(|c| Some(G::point(c as f64 + 0.5, 0.5))).collect());
+    pts4.set_crs_epsg(None);
+    let vrt_i64_str = mixed_i64_vrt.to_str().unwrap().to_string();
+    let i64_only = sample_lazy(
+        &pts4,
+        &mut [SampleSource {
+            raster: SampleRaster::Path(vrt_i64_str.clone()),
+            bands: vec![SampleBand { field_name: "i".into(), band: 1 }],
+        }],
+    )
+    .unwrap();
+    let f32_only = sample_lazy(
+        &pts4,
+        &mut [SampleSource {
+            raster: SampleRaster::Path(vrt_i64_str.clone()),
+            bands: vec![SampleBand { field_name: "f".into(), band: 2 }],
+        }],
+    )
+    .unwrap();
+    assert_eq!(i64_only.features[0].attributes[1], V::Null);
+    assert_eq!(i64_only.features[1].attributes[1], V::Float(i64_lo as f64));
+    assert_eq!(i64_only.features[2].attributes[1], V::Float(i64_hi as f64));
+    assert_eq!(i64_only.features[3].attributes[1], V::Float(42.0));
+
+    let combined = sample_lazy(
+        &pts4,
+        &mut [SampleSource {
+            raster: SampleRaster::Path(vrt_i64_str),
+            bands: vec![SampleBand { field_name: "i".into(), band: 1 }, SampleBand { field_name: "f".into(), band: 2 }],
+        }],
+    )
+    .unwrap();
+    for i in 0..4 {
+        assert_eq!(combined.features[i].attributes[1], i64_only.features[i].attributes[1], "Int64 point {i}");
+        assert_eq!(combined.features[i].attributes[2], f32_only.features[i].attributes[1], "Float32 point {i}");
+    }
+
+    // Also cover `!reads_by_window()` mixed-type VRTs (a nested VRT reference forces non-windowed
+    // fallback while still reading each band DataType group natively).
+    let outer_vrt = dir.path().join("outer_mixed.vrt");
+    std::fs::write(
+        &outer_vrt,
+        "<VRTDataset rasterXSize=\"4\" rasterYSize=\"1\">\
+           <GeoTransform>0, 1, 0, 1, 0, -1</GeoTransform>\
+           <VRTRasterBand dataType=\"Int64\" band=\"1\">\
+             <NoDataValue>-9007199254740993</NoDataValue>\
+             <SimpleSource><SourceFilename relativeToVRT=\"1\">mixed_i64_f32.vrt</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+           </VRTRasterBand>\
+           <VRTRasterBand dataType=\"Float32\" band=\"2\">\
+             <NoDataValue>-1</NoDataValue>\
+             <SimpleSource><SourceFilename relativeToVRT=\"1\">mixed_i64_f32.vrt</SourceFilename><SourceBand>2</SourceBand></SimpleSource>\
+           </VRTRasterBand>\
+         </VRTDataset>",
+    )
+    .unwrap();
+    let outer_lazy = terrio::open_raster_lazy(outer_vrt.to_str().unwrap()).unwrap();
+    assert!(!outer_lazy.reads_by_window(), "nested VRT must exercise !reads_by_window() path");
+    let outer_combined = sample_lazy(
+        &pts4,
+        &mut [SampleSource {
+            raster: SampleRaster::Open(outer_lazy),
+            bands: vec![SampleBand { field_name: "i".into(), band: 1 }, SampleBand { field_name: "f".into(), band: 2 }],
+        }],
+    )
+    .unwrap();
+    for i in 0..4 {
+        assert_eq!(outer_combined.features[i].attributes[1], i64_only.features[i].attributes[1], "nested VRT Int64 point {i}");
+        assert_eq!(outer_combined.features[i].attributes[2], f32_only.features[i].attributes[1], "nested VRT Float32 point {i}");
+    }
+}
+
 #[cfg(feature = "remote")]
 #[test]
 fn sample_lazy_fetches_only_touched_tiles_from_remote_cog() {
