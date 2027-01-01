@@ -186,7 +186,7 @@ impl OrganizePolygons {
 }
 
 /// Options for reading shapefiles.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShapefileOptions {
     /// How the rings of a polygon record make polygons. By default, the method the
     /// `TERRIO_ORGANIZE_POLYGONS` or `OGR_ORGANIZE_POLYGONS` environment variable names, and

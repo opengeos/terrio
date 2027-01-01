@@ -355,6 +355,7 @@ pub(crate) fn archive_dataset(mut archive: TileArchive, name: &str, options: &cr
             ArchiveKind::PMTiles => crate::formats::VectorDriver::PMTiles,
             ArchiveKind::MBTiles => crate::formats::VectorDriver::MBTiles,
         };
+        options.warn_unsupported_for_driver(driver);
         let names: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
         let mut ds = crate::dataset::finish_vector(layers, name, driver);
         // Every layer keeps the name the tiles give it, and the range of features asked for
@@ -365,6 +366,11 @@ pub(crate) fn archive_dataset(mut archive: TileArchive, name: &str, options: &cr
         }
         return Ok(crate::Dataset::Vector(ds));
     }
+    let driver_name = match archive.kind() {
+        ArchiveKind::PMTiles => "PMTiles",
+        ArchiveKind::MBTiles => "MBTiles",
+    };
+    options.warn_unsupported_for_raster_tile(driver_name);
     let mut r = raster::TileRaster::new(archive, options.tiles.zoom_level)?;
     // What the zoom level declares, before its tiles are decoded.
     crate::declared::check_dataset(&r.header())?;

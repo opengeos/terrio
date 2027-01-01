@@ -43,7 +43,7 @@ pub struct GeoJsonGeometryOptions {
 }
 
 /// Options for writing GeoJSON and GeoJSON text sequences.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeoJsonOptions {
     /// Write RFC 7946 GeoJSON: coordinates reprojected to WGS 84, no `crs` member,
     /// counter-clockwise exterior rings (GDAL's `RFC7946=YES`).

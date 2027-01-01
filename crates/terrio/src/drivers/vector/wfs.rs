@@ -27,7 +27,7 @@ pub(crate) fn is_feature_request(url: &str) -> bool {
 pub(crate) const VERSIONS: [&str; 4] = ["1.0.0", "1.1.0", "2.0.0", "2.0.2"];
 
 /// Native WFS open options, used by Rust, CLI/MCP and Python.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WfsOpenOptions {
     /// Features requested per page. The default is 1000.
     pub page_size: usize,

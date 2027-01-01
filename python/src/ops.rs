@@ -433,7 +433,7 @@ fn write_netcdf_groups(
         datasets.push((group, ds));
     }
     let refs: Vec<(&str, &terrio::RasterDataset)> = datasets.iter().map(|(g, ds)| (g.as_str(), ds)).collect();
-    py.detach_result(|| terrio::write_netcdf_groups(&refs, path, &o)).py()
+    crate::with_warnings(py, || py.detach_result(|| terrio::write_netcdf_groups(&refs, path, &o)))
 }
 
 /// Writes vector data to a file.

@@ -1003,6 +1003,84 @@ impl VectorOpenOptions {
         Ok(self.xlsx.set(key, value)? || known)
     }
 
+    /// Sets driver open options, `(key, value)` pairs, with [`set`](Self::set).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for an unrecognized option name, a duplicate option name
+    /// (case-insensitive), or an invalid value. Leaves `self` unchanged on error.
+    pub fn set_open_options<K: AsRef<str>, V: AsRef<str>>(&mut self, options: impl IntoIterator<Item = (K, V)>) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        let mut set = self.clone();
+        for (key, value) in options {
+            let key = key.as_ref();
+            if !names.insert(key.trim().to_ascii_uppercase()) {
+                return Err(Error::InvalidArgument(format!("duplicate open option '{key}' (names are case-insensitive)")));
+            }
+            if !set.set(key, value.as_ref())? {
+                return Err(Error::InvalidArgument(format!("unknown open option '{key}'")));
+            }
+        }
+        *self = set;
+        Ok(())
+    }
+
+    /// Emits GDAL-style warnings for driver-specific open options that do not apply to `driver`.
+    pub(crate) fn warn_unsupported_for_driver(&self, driver: VectorDriver) {
+        self.warn_unsupported(driver.name(), Some(driver), false);
+    }
+
+    /// Emits GDAL-style warnings for vector-only open options passed to a raster tile archive.
+    pub(crate) fn warn_unsupported_for_raster_tile(&self, driver_name: &str) {
+        self.warn_unsupported(driver_name, None, true);
+    }
+
+    fn warn_unsupported(&self, driver_name: &str, driver: Option<VectorDriver>, raster_tile: bool) {
+        let warn = |group: &str| {
+            crate::warnings::warn(format!("driver {driver_name} ignores unsupported {group} open option"));
+        };
+        let is_csv = driver == Some(VectorDriver::CSV);
+        let is_xlsx = driver == Some(VectorDriver::XLSX);
+        let is_tile = raster_tile || matches!(driver, Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT));
+        // CSV and XLSX share geometry-column open option names when populated via `set()`.
+        if is_csv {
+            if self.xlsx.has_xlsx_only_open_options() {
+                warn("XLSX");
+            }
+        } else if is_xlsx {
+            if self.csv.separator.is_some() || !self.csv.autodetect_type {
+                warn("CSV");
+            }
+        } else {
+            if self.csv.has_open_options() {
+                warn("CSV");
+            } else if self.xlsx.has_open_options() {
+                warn("XLSX");
+            }
+        }
+        if self.shapefile != Default::default() && driver != Some(VectorDriver::Shapefile) {
+            warn("Shapefile");
+        }
+        if self.tiles != Default::default() && !is_tile {
+            warn("tile archive");
+        }
+        if self.hecras != Default::default() && driver != Some(VectorDriver::HECRAS) {
+            warn("HECRAS");
+        }
+        if self.wfs != Default::default() && driver != Some(VectorDriver::WFS) {
+            warn("WFS");
+        }
+        if (self.oapif.configured || self.oapif != Default::default()) && driver != Some(VectorDriver::OAPIF) {
+            warn("OAPIF");
+        }
+        if self.gml != Default::default() && driver != Some(VectorDriver::GML) {
+            warn("GML");
+        }
+        if self.feature_server_paging.is_some() && !matches!(driver, Some(VectorDriver::ESRIJSON | VectorDriver::GeoJSON)) {
+            crate::warnings::warn(format!("driver {driver_name} ignores unsupported open option FEATURE_SERVER_PAGING"));
+        }
+    }
+
     /// Whether a feature range is asked for.
     pub(crate) fn has_range(&self) -> bool {
         self.skip_features > 0 || self.max_features.is_some()
@@ -1474,12 +1552,12 @@ fn open_vector_untyped(path: &str, options: &VectorOpenOptions) -> Result<Vector
         return crate::gdal_backend::open_vector(rest, options);
     }
     if let Some(result) = open_remote_vector(path, options) {
-        return result;
+        return result.inspect(|ds| options.warn_unsupported_for_driver(ds.driver));
     }
     let result = open_vector_native(path, options);
     #[cfg(feature = "gdal")]
     let result = gdal_fallback(path, result, |p| crate::gdal_backend::open_vector(p, options));
-    result
+    result.inspect(|ds| options.warn_unsupported_for_driver(ds.driver))
 }
 
 /// The `(has_z, has_m)` a header declares for each layer of a dataset, by position; a missing
@@ -3740,6 +3818,16 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     }
     if options.gml != Default::default() && driver != Some(VectorDriver::GML) {
         return Err(Error::InvalidArgument("the GML write options apply to GML output".into()));
+    }
+    if options.tiles != Default::default() && !matches!(driver, Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT)) {
+        return Err(Error::InvalidArgument("the tile archive write options apply to MBTiles, PMTiles and MVT output".into()));
+    }
+    let driver_name = driver.map_or("GDAL", VectorDriver::name);
+    if options.csv.has_creation_options() && driver != Some(VectorDriver::CSV) {
+        crate::warnings::warn(format!("driver {driver_name} ignores unsupported CSV creation option"));
+    }
+    if options.geojson != Default::default() && !matches!(driver, Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq)) {
+        crate::warnings::warn(format!("driver {driver_name} ignores unsupported GeoJSON creation option"));
     }
     let xlsx = &options.xlsx;
     if (xlsx.geometry != crate::CsvGeometry::None || xlsx.macro_enabled || xlsx.has_layout()) && driver != Some(VectorDriver::XLSX) {

@@ -860,6 +860,22 @@ pub fn can_read_stream(driver: VectorDriver) -> bool {
 pub fn open_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let (readers, lists) = geojson::with_list_types(|| open_untyped_layers(path, options, batch));
     let mut readers = readers?;
+    // Emit driver-scoped open-option warnings for direct streaming paths (open_vector already warns
+    // when streaming falls back to whole-dataset reads).
+    if let Some(driver) = VectorDriver::for_extension(path)
+        && matches!(
+            driver,
+            VectorDriver::FlatGeobuf
+                | VectorDriver::Parquet
+                | VectorDriver::CSV
+                | VectorDriver::GeoJSON
+                | VectorDriver::GeoJSONSeq
+                | VectorDriver::GPKG
+                | VectorDriver::Shapefile
+        )
+    {
+        options.warn_unsupported_for_driver(driver);
+    }
     let layers: Vec<Layer> = readers.iter().map(|r| r.layer.clone()).collect();
     let typed = crate::VectorDataset::new(layers, VectorDriver::GeoJSON).with_list_types(lists);
     for r in &mut readers {

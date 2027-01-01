@@ -595,6 +595,34 @@ fn whole_fallback(path: &str, result: Result<crate::LazyRaster>) -> Result<crate
     result
 }
 
+/// Creation options recognized by the native Zarr writer (shared by file and in-memory writes).
+#[cfg(feature = "zarr")]
+pub(crate) const ZARR_CREATION_OPTIONS: &[&str] = &[
+    "FORMAT",
+    "COMPRESS",
+    "BLOCKSIZE",
+    "ZLIB_LEVEL",
+    "GZIP_LEVEL",
+    "ZSTD_LEVEL",
+    "BLOSC_CNAME",
+    "BLOSC_CLEVEL",
+    "BLOSC_SHUFFLE",
+    "BLOSC_BLOCKSIZE",
+    "BLOSC_NUM_THREADS",
+    "LZ4_ACCELERATION",
+    "SHARD_SIZE",
+    "GEOREFERENCING_CONVENTION",
+    "OVERVIEW_LEVELS",
+    "OVERVIEW_RESAMPLING",
+    "MULTISCALES_LAYOUT",
+    "MULTISCALES_LEVEL_NAMES",
+    "DIMENSION_NAMES",
+];
+
+/// Creation options recognized by the native JPEG 2000 writer (shared by file and in-memory writes).
+#[cfg(feature = "jp2")]
+pub(crate) const JP2_CREATION_OPTIONS: &[&str] = &["QUALITY", "REVERSIBLE", "WRITE_METADATA"];
+
 /// Writes rasters into one netCDF-4 file, each in its group (see `netcdf_write::groups_to_bytes`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
@@ -603,18 +631,33 @@ pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str
 }
 
 /// Encodes rasters as one netCDF-4 file, each in its group, with the netCDF creation options of
-/// `options` (`FORMAT`, `COMPRESS`, `ZLEVEL`, `CHUNKING`).
+/// `options` (`FORMAT`, `COMPRESS`, `ZLEVEL`, `CHUNKING`), warning on unrecognized options.
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options: &crate::RasterWriteOptions) -> Result<Vec<u8>> {
-    // The last of an option given twice, as in `CreationOptions::get`.
-    let co = |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    netcdf_groups_to_bytes_inner(rasters, options, true)
+}
+
+#[cfg(feature = "netcdf-hdf5")]
+fn netcdf_groups_to_bytes_inner(
+    rasters: &[(&str, &RasterDataset)],
+    options: &crate::RasterWriteOptions,
+    validate_options: bool,
+) -> Result<Vec<u8>> {
+    if validate_options {
+        options.check_written_by_tiff_writer(RasterDriver::NetCDF)?;
+    }
+    let mut co = options::CreationOptions::new(&options.creation_options);
+    co.allow(&["GEOREFERENCED"]);
     let o = netcdf_write::Options {
-        format: co("FORMAT"),
-        compress: co("COMPRESS").or(options.compression.as_deref()),
-        zlevel: co("ZLEVEL"),
-        chunking: co("CHUNKING"),
+        format: co.get("FORMAT"),
+        compress: co.get("COMPRESS").or(options.compression.as_deref()),
+        zlevel: co.get("ZLEVEL"),
+        chunking: co.get("CHUNKING"),
         group: None,
     };
+    if validate_options {
+        co.warn_unknown(RasterDriver::NetCDF.name());
+    }
     let entries: Vec<(&str, &Raster, Option<f64>, Option<i128>)> =
         rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata(), ds.integer_nodata())).collect();
     netcdf_write::groups_to_bytes(&entries, &o)
@@ -751,7 +794,7 @@ pub(crate) fn write(
         }
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => {
-            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA"]);
+            co.allow(JP2_CREATION_OPTIONS);
             co.warn_unknown(driver.name());
             jp2::write(
                 r,
@@ -766,27 +809,7 @@ pub(crate) fn write(
         }
         #[cfg(feature = "zarr")]
         RasterDriver::Zarr => {
-            co.allow(&[
-                "FORMAT",
-                "COMPRESS",
-                "BLOCKSIZE",
-                "ZLIB_LEVEL",
-                "GZIP_LEVEL",
-                "ZSTD_LEVEL",
-                "BLOSC_CNAME",
-                "BLOSC_CLEVEL",
-                "BLOSC_SHUFFLE",
-                "BLOSC_BLOCKSIZE",
-                "BLOSC_NUM_THREADS",
-                "LZ4_ACCELERATION",
-                "SHARD_SIZE",
-                "GEOREFERENCING_CONVENTION",
-                "OVERVIEW_LEVELS",
-                "OVERVIEW_RESAMPLING",
-                "MULTISCALES_LAYOUT",
-                "MULTISCALES_LEVEL_NAMES",
-                "DIMENSION_NAMES",
-            ]);
+            co.allow(ZARR_CREATION_OPTIONS);
             co.warn_unknown(driver.name());
             zarr::write_with_integer_nodata(r, nodata, integer_nodata, p, compression, &options.creation_options, &options.band_metadata)
         }
@@ -811,7 +834,7 @@ pub(crate) fn write(
                     }
                     let mut all: Vec<(&str, &RasterDataset)> = existing.iter().map(|(g, ds)| (g.as_str(), ds)).collect();
                     all.push((o.group.unwrap_or(""), &new));
-                    let bytes = netcdf_groups_to_bytes(&all, options)?;
+                    let bytes = netcdf_groups_to_bytes_inner(&all, options, false)?;
                     // Written beside the file, then renamed over it: an interrupted write leaves the
                     // original as it was.
                     crate::vsi::write_local_atomic(p, |f| Ok(std::io::Write::write_all(f, &bytes)?))?;
