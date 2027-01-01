@@ -1596,7 +1596,7 @@ pub fn reset_grid_cache() {
 /// A grid a coordinate operation interpolates in, with where to get it, as PROJ's
 /// `proj_coordoperation_get_grid_used` reports it (see
 /// [`crate::Transformer::best_operation_grids_at`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GridUse {
     /// The grid's name on the PROJ CDN (`us_noaa_conus.tif`), also when a definition names it as
     /// before PROJ 7 (`conus`): the name to give [`register_grid`]. A grid named as its producer

@@ -313,8 +313,9 @@ const [xs, ys] = transformPoints([-105.0], [40.0], "EPSG:4326", "EPSG:32613");
 
 It is the crate above built with `wbprojection-fallback`, so it transforms what `terrio-js`
 does. Its functions are those of `terrio-js` with the same names, arguments, results and errors:
-`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`, `crsToProj4`, `crsToProj4Gdal`,
-`crsToWkt1Strict`, `registerGrid` and `takeWarnings`, with `version` and `epsgVersion`. CI
+`transformPoints`, `operationAt`, `bestOperationGridsAt`, `bestOperationGrids3dAt`,
+`describeCrs`, `listCrs`, `crsToProjjson`, `crsToProj4`, `crsToProj4Gdal`, `crsToWkt1Strict`,
+`crsEquals`, `registerGrid` and `takeWarnings`, with `version` and `epsgVersion`. CI
 compares the two modules' results and errors. One message differs: an option that is not a
 finite number is refused by its name (`options: sCoordEpoch is not a finite number`).
 
@@ -837,10 +838,12 @@ IGNF's ATIG geocentric chain, which applies the Paris prime meridian twice and l
 PROJ's own placement of EPSG:4901. terrio, which has no IGNF transformations, identifies the WKT as
 EPSG:4901 and places it as PROJ places EPSG:4901 (opengeos/terrio#1012).
 
-`Transformer::operation_at(x, y, z)` returns the transformations `transform_3d` runs for a point,
-as PROJ's `proj_trans_get_last_used_operation`: their names, summed accuracy, grids and whether one
-is a ballpark, or `None` between CRSs of one datum. EPSG's null transformations (`SWEREF99 to WGS
-84 (1)`, 1 m) and their concatenations are named, as by PROJ, not reported as a ballpark. A
+`Transformer::operation_at(x, y, z)` (Python `Transformer.operation_at(x, y, z=0.0)`, JavaScript
+`operationAt(x, y, src, dst, z?, options?)`) returns the transformations `transform_3d` runs for
+a point, as PROJ's `proj_trans_get_last_used_operation`: their names, summed accuracy, grids and
+whether one is a ballpark, or `None` (`undefined` in JavaScript) between CRSs of one datum. EPSG's
+null transformations (`SWEREF99 to WGS 84 (1)`, 1 m) and their concatenations are named, as by
+PROJ, not reported as a ballpark. A
 concatenation PROJ's database registers under a name of its own is named so (`NTF (Paris) to WGS
 84 (1)`, not its steps `NTF (Paris) to NTF (1) + NTF to WGS 84 (1)`, #1012 item 54). A
 transformation between geocentric CRSs on another ellipsoid than its datum's (below) is reported
@@ -925,8 +928,13 @@ a missing grid names it too. (Since terrio-crs 0.3.0.)
 For heights, `Transformer::best_operation_grids_3d_at(x, y, z)` lists the grids `transform_3d` needs:
 those of the geoid models too, with the horizontal grids of the operation through the geoid model's
 CRS (from `EPSG:6319` to `EPSG:4269+5703`, GEOID18's and four NADCON5 grids). It is used the same way,
-but ask a transformer built without `ALLOW_BALLPARK=NO`, which already refuses a pair of CRSs whose
-geoid models all miss their grids.
+but in Rust and Python ask a `Transformer` built without `allow_ballpark=False` (`ALLOW_BALLPARK=NO`),
+which already refuses construction for a pair of CRSs whose geoid models all miss their grids.
+Python exposes `best_operation_grids_at(x, y, z=0.0)` and `best_operation_grids_3d_at(x, y, z=0.0)`
+on `terrio.Transformer`, and JavaScript (`terrio-js` and `terrio-crs`) exposes standalone
+`bestOperationGridsAt(x, y, src, dst, z?, options?)` and
+`bestOperationGrids3dAt(x, y, src, dst, z?, options?)` (which ignore `allowBallpark` and `onlyBest`
+when passed a shared options object so missing grids can still be discovered).
 
 ```rust
 use terrio_crs::{SpatialRef, Transformer, register_grid};
@@ -946,9 +954,12 @@ loop {
 }
 ```
 
-`terrio_crs::default_grid_search_paths()` gives the directories of point 2 (empty in
+`terrio_crs::default_grid_search_paths()` (`terrio::crs::default_grid_search_paths()`, Python
+`terrio.default_grid_search_paths()`) gives the directories of point 2 (empty in
 WebAssembly), so an application can put its own grid directory first and keep these:
-`set_grid_search_paths(Some(own.into_iter().chain(default_grid_search_paths()).collect()))`.
+`set_grid_search_paths(Some(own.into_iter().chain(default_grid_search_paths()).collect()))`
+(or call `terrio.reset_grid_cache()` after saving a downloaded grid into an active search
+directory).
 Path-named grids are then refused, as below.
 
 A grid named by a path (`+nadgrids=/data/a.gsb`, `./a.gsb`) is read from that path by default, as

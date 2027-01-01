@@ -142,3 +142,130 @@ def test_cli_reports_grid_lookup_refusal():
     assert "cannot transform" in result.stderr
     assert "sub/../tiny.gtx" in result.stderr
     assert "warning" in result.stderr.lower()
+
+
+def test_transformer_operation_and_best_operation_grids(tmp_path, monkeypatch):
+    """Inspect active operations, required grids, default search paths and cache resets."""
+    env_dir = tmp_path / "env_grids"
+    env_dir.mkdir()
+    monkeypatch.setenv("TERRIO_GRID_DIR", str(env_dir))
+    default_paths = terrio.default_grid_search_paths()
+    assert isinstance(default_paths, list)
+    assert all(isinstance(p, str) for p in default_paths)
+    assert str(env_dir) in default_paths
+
+    terrio.set_grid_search_paths([])
+
+    # 1. Active fallback operation and missing best-operation grids (without OSTN15).
+    tx_bng = terrio.Transformer("EPSG:27700", "EPSG:4326")
+    with pytest.warns(UserWarning, match="uk_os_OSTN15_NTv2_OSGBtoETRS.tif"):
+        op = tx_bng.operation_at(530000.0, 180000.0)
+    assert op == {
+        "name": "OSGB36 to WGS 84 (6)",
+        "accuracy": 2.0,
+        "grids": [],
+        "ballpark": False,
+    }
+    assert tx_bng.best_operation_grids_at(400000.0, 300000.0) == [
+        {
+            "name": "uk_os_OSTN15_NTv2_OSGBtoETRS.tif",
+            "url": "https://cdn.proj.org/uk_os_OSTN15_NTv2_OSGBtoETRS.tif",
+            "direct_download": True,
+            "open_license": True,
+            "available": False,
+            "optional": False,
+        }
+    ]
+
+    # 2. Same-datum and exact-identity transformers return None / [], and still validate domain.
+    tx_same_datum = terrio.Transformer("EPSG:4326", "EPSG:3857")
+    assert tx_same_datum.operation_at(10.0, 45.0) is None
+    assert tx_same_datum.best_operation_grids_at(10.0, 45.0) == []
+    with pytest.raises(terrio.CRSError):
+        tx_same_datum.operation_at(0.0, 95.0)
+
+    tx_identity = terrio.Transformer("EPSG:4326", "EPSG:4326")
+    assert tx_identity.is_identity
+    assert tx_identity.operation_at(10.0, 45.0) is None
+    assert tx_identity.best_operation_grids_at(10.0, 45.0) == []
+    assert tx_identity.best_operation_grids_3d_at(10.0, 45.0, 100.0) == []
+
+    tx_ecef_id = terrio.Transformer("EPSG:4978", "EPSG:4978")
+    assert tx_ecef_id.is_identity
+    assert tx_ecef_id.operation_at(6378137.0, 0.0, 0.0) is None
+    with pytest.raises(terrio.CRSError):
+        tx_ecef_id.operation_at(float("nan"), 0.0, 0.0)
+
+    local_crs = 'LOCAL_CS["site grid",UNIT["metre",1]]'
+    tx_local_id = terrio.Transformer(local_crs, local_crs)
+    assert tx_local_id.is_identity
+    assert tx_local_id.operation_at(12.0, 34.0) is None
+    assert tx_local_id.best_operation_grids_at(12.0, 34.0) == []
+    assert tx_local_id.best_operation_grids_3d_at(12.0, 34.0, 5.0) == []
+
+    # 3. 3D geoid grid discovery vs 2D horizontal grid discovery.
+    # Cross-datum pairs whose non-ballpark horizontal and geoid routes all require missing grids
+    # (`EPSG:6319 -> EPSG:4269+5703`) refuse `allow_ballpark=False` at construction (as in Rust),
+    # while same-datum geoid pairs (`EPSG:4979 -> EPSG:4326+5773`) build and still discover their
+    # geoid grid before per-point `ALLOW_BALLPARK=NO` checks run.
+    with pytest.raises(terrio.CRSError, match="ALLOW_BALLPARK"):
+        terrio.Transformer("EPSG:6319", "EPSG:4269+5703", allow_ballpark=False)
+    assert any(
+        g["name"] == "us_noaa_g2018u0.tif"
+        for g in terrio.Transformer("EPSG:6319", "EPSG:4269+5703").best_operation_grids_3d_at(
+            -100.0, 40.0, 100.0
+        )
+    )
+    tx_geoid_strict = terrio.Transformer("EPSG:4979", "EPSG:4326+5773", allow_ballpark=False)
+    assert tx_geoid_strict.best_operation_grids_3d_at(10.0, 50.0, 100.0)[0]["name"] == (
+        "us_nga_egm96_15.tif"
+    )
+    with pytest.raises(terrio.CRSError, match="ALLOW_BALLPARK"):
+        tx_geoid_strict.operation_at(10.0, 50.0, 100.0)
+    assert (
+        terrio.Transformer(
+            "EPSG:27700", "EPSG:4326", allow_ballpark=False, only_best=True
+        ).best_operation_grids_at(400000.0, 300000.0)[0]["name"]
+        == "uk_os_OSTN15_NTv2_OSGBtoETRS.tif"
+    )
+    tx_geoid = terrio.Transformer("EPSG:4979", "EPSG:4326+5773")
+    assert tx_geoid.best_operation_grids_at(10.0, 50.0, 100.0) == []
+    assert tx_geoid.best_operation_grids_3d_at(10.0, 50.0, 100.0) == [
+        {
+            "name": "us_nga_egm96_15.tif",
+            "url": "https://cdn.proj.org/us_nga_egm96_15.tif",
+            "direct_download": True,
+            "open_license": True,
+            "available": False,
+            "optional": False,
+        }
+    ]
+
+    # 4. ONLY_BEST=YES refusal on operation_at does not emit warnings or poison the transformer.
+    tx_strict = terrio.Transformer("EPSG:25832", "EPSG:31467", only_best=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+            tx_strict.operation_at(565000.0, 5935000.0)
+    assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
+    assert tx_strict.operation_at(0.0, 0.0) is not None
+
+    # 5. Saving a grid to a search directory becomes visible after reset_grid_cache().
+    cache_dir = tmp_path / "downloaded_grids"
+    cache_dir.mkdir()
+    terrio.set_grid_search_paths([cache_dir])
+    custom_src = "+proj=longlat +datum=WGS84 +geoidgrids=cached_tiny.gtx +vunits=m"
+    assert (
+        terrio.Transformer(custom_src, "EPSG:4979").best_operation_grids_3d_at(0.25, 0.5, 100.0)[0][
+            "available"
+        ]
+        is False
+    )
+    (cache_dir / "cached_tiny.gtx").write_bytes(tiny_grid())
+    terrio.reset_grid_cache()
+    grids_after = terrio.Transformer(custom_src, "EPSG:4979").best_operation_grids_3d_at(
+        0.25, 0.5, 100.0
+    )
+    assert grids_after[0]["name"] == "cached_tiny.gtx"
+    assert grids_after[0]["available"] is True
+    assert height("cached_tiny.gtx") == pytest.approx(122.5)
