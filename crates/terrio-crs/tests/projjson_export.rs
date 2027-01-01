@@ -34,6 +34,11 @@ fn geographic_and_geocentric_crss() {
     // The ensembles are written as their datum, under its official name.
     assert_eq!(v["datum"]["name"], "World Geodetic System 1984");
     assert_eq!(export("EPSG:4258")["datum"]["name"], "European Terrestrial Reference System 1989");
+    // WKT 2 registry entries whose base CRS uses an ENSEMBLE node without an EPSG ID child
+    // (e.g. Equal Earth EPSG:8857/8859) still emit the canonical datum name and EPSG:6326 ID.
+    let eq_earth = export("EPSG:8859");
+    assert_eq!(eq_earth["base_crs"]["datum"]["name"], "World Geodetic System 1984");
+    assert_eq!(eq_earth["base_crs"]["datum"]["id"], json!({"authority": "EPSG", "code": 6326}));
     assert_eq!(directions(&export("EPSG:4979")["coordinate_system"]), ["north", "east", "up"]);
     let v = export("EPSG:4978");
     assert_eq!((&v["type"], &v["coordinate_system"]["subtype"]), (&json!("GeodeticCRS"), &json!("Cartesian")));

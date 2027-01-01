@@ -700,7 +700,7 @@ jobs:
         shell: bash
         # rasterio (with its bundled GDAL) and shapely: terrio.rio is compared with rasterio.
         # xarray, dask, rioxarray, zarr and scipy: terrio.xarray is compared with rioxarray.
-        run: python -m pip install pytest pytest-xdist mypy "jsonschema>=4.18" rasterio shapely xarray "dask[array]" rioxarray zarr icechunk scipy python/dist/*.whl
+        run: python -m pip install pytest pytest-xdist mypy "jsonschema>=4.18" hypothesis rasterio shapely xarray "dask[array]" rioxarray zarr icechunk scipy python/dist/*.whl
       - name: Test
         working-directory: python
         run: python -m pytest -v -n auto --dist loadfile
@@ -810,7 +810,7 @@ jobs:
         # With pip, on top of the cached environment: terrio.rio is compared with rasterio, and
         # terrio.xarray with rioxarray.
         shell: micromamba-shell {0}
-        run: python -m pip install "jsonschema>=4.18" rasterio xarray "dask[array]" rioxarray zarr scipy pytest-xdist openpyxl
+        run: python -m pip install "jsonschema>=4.18" hypothesis rasterio xarray "dask[array]" rioxarray zarr scipy pytest-xdist openpyxl
       # nextest runs the test binaries in parallel, where cargo test runs them one at a time.
       - uses: taiki-e/install-action@v2
         with:

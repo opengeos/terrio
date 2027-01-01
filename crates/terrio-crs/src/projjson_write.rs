@@ -384,7 +384,11 @@ fn spherical_cs(root: &Node) -> bool {
 /// A geodetic reference frame, from the WKT's datum and ellipsoid nodes and the PROJ string.
 fn datum(base: &Node, p: &Params, def: &Def, anchored: bool) -> Result<Value> {
     let node = base.datum();
-    let code = node.and_then(Node::epsg);
+    // WKT 2 `ENSEMBLE[...]` nodes carry no `ID["EPSG", ...]` child on the ensemble itself, so
+    // fall back to `def.datum_code()` so datum ensembles (such as WGS 84 in EPSG:8857/8858/8859)
+    // emit their canonical datum name and EPSG id rather than an unidentified ensemble frame.
+    let code =
+        node.and_then(Node::epsg).or_else(|| node.is_some_and(|n| n.is(&["ENSEMBLE"])).then(|| def.datum_code()).flatten());
     let name =
         code.and_then(epsg::datum_name).or_else(|| node.and_then(Node::name).map(str::to_string)).unwrap_or_else(|| "unknown".into());
     let e = node.and_then(|d| d.first_in(crate::keywords::ELLIPSOID));

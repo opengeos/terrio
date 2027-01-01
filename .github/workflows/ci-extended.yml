@@ -261,7 +261,7 @@ jobs:
           python -m pip install --no-deps python/dist/*.whl
       - name: Install reference packages
         shell: micromamba-shell {0}
-        run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy
+        run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy hypothesis
       - name: Compare point clouds with laspy and PDAL
         shell: micromamba-shell {0}
         # Kept for the conformance report below, which reads it instead of comparing again. Pull
@@ -335,7 +335,7 @@ jobs:
           python -m pip install --no-deps python/dist/*.whl
       - name: Install reference packages
         shell: micromamba-shell {0}
-        run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy
+        run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy hypothesis
       - name: Run PR conformance subset
         shell: micromamba-shell {0}
         env:
