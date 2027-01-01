@@ -644,6 +644,22 @@ pub fn nearblack_file(input: &str, o: &NearblackOptions, write: &crate::RasterWr
     if metadata.permissions().readonly() {
         return Err(Error::InvalidArgument(format!("'{input}' is read-only")));
     }
+    if !write.metadata.is_empty() {
+        for candidate in [std::path::Path::new(input), path.as_path()] {
+            if let Some((aux_path, pam)) = crate::drivers::common::read_pam_with_path(candidate) {
+                let sidecar_items = crate::drivers::common::pam_default_items(&pam.metadata);
+                if let Some((given, _)) =
+                    write.metadata.iter().find(|(k, _)| sidecar_items.iter().any(|(sk, _)| sk.eq_ignore_ascii_case(k)))
+                {
+                    let aux_str = aux_path.to_string_lossy();
+                    let shown = crate::vfs::shown_local_path(&aux_str);
+                    return Err(Error::InvalidArgument(format!(
+                        "cannot set metadata item '{given}' in place while '{shown}' overrides it; edit or remove the .aux.xml sidecar, or write to a new output file"
+                    )));
+                }
+            }
+        }
+    }
     let mut lazy = crate::open_raster_lazy(input)?;
     let driver = lazy.driver();
     if !metadata.is_file() || !matches!(driver, crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog) {

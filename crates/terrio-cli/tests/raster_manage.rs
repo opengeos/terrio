@@ -162,6 +162,45 @@ fn raster_writes_set_and_override_dataset_metadata_items() {
     assert_eq!(item("warped.tif", "KEEP").as_deref(), Some("orig"));
     assert_eq!(item("warped.tif", "WARPED").as_deref(), Some("yes"));
 
+    // Case-insensitive metadata key matching: `-mo keep=lower` replaces `KEEP=orig` (both key and
+    // value), and `-mo area_or_point=Point` sets `AREA_OR_POINT=Point` with no stray lowercase item.
+    ok(&["translate", "source.tif", "case_insensitive.tif", "--mo", "keep=lower", "--mo", "area_or_point=Point"], d);
+    let ci_meta = terrio::open_raster(d.join("case_insensitive.tif").to_str().unwrap()).unwrap().raster.metadata;
+    assert_eq!(item("case_insensitive.tif", "keep").as_deref(), Some("lower"));
+    assert_eq!(item("case_insensitive.tif", "KEEP"), None, "{ci_meta:?}");
+    assert_eq!(item("case_insensitive.tif", "AREA_OR_POINT").as_deref(), Some("Point"));
+    assert_eq!(item("case_insensitive.tif", "area_or_point"), None, "{ci_meta:?}");
+
+    // In-place `nearblack --update --mo` refuses keys shadowed by a kept `.aux.xml` sidecar before
+    // writing, while non-shadowed keys update the GeoTIFF cleanly.
+    ok(
+        &[
+            "create-raster",
+            "collar.tif",
+            "--size",
+            "16,16",
+            "--burn",
+            "5",
+            "--crs",
+            "EPSG:3857",
+            "--bbox",
+            "0,0,16,16",
+            "--mo",
+            "KEEP=orig",
+        ],
+        d,
+    );
+    std::fs::write(d.join("collar.tif.aux.xml"), r#"<PAMDataset><Metadata><MDI key="KEEP">side</MDI></Metadata></PAMDataset>"#).unwrap();
+    let collar_before = std::fs::read(d.join("collar.tif")).unwrap();
+    for shadowed in ["KEEP=new", "keep=new"] {
+        let out = run(&["nearblack", "collar.tif", "--update", "--mo", shadowed], d);
+        assert_eq!(out.status.code(), Some(1), "expected refusal for shadowed sidecar key {shadowed}");
+        assert_eq!(std::fs::read(d.join("collar.tif")).unwrap(), collar_before);
+    }
+    ok(&["nearblack", "collar.tif", "--update", "--mo", "UNSHADOWED=added"], d);
+    assert_eq!(item("collar.tif", "KEEP").as_deref(), Some("side"));
+    assert_eq!(item("collar.tif", "UNSHADOWED").as_deref(), Some("added"));
+
     std::fs::write(
         d.join("pts.geojson"),
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
