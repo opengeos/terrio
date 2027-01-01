@@ -325,7 +325,7 @@ pub struct SampleArgs {
     output: VectorOutput,
     /// An input raster (repeat for multiple rasters), an `@FILE` list of paths, or a file name with
     /// `*` or `?`, which matches the files of its folder. Both `sample` and `zonal-stats` read
-    /// rasters lazily, by block.
+    /// rasters lazily, by block where the format supports it (whole-file formats are loaded).
     #[arg(long = "raster", value_name = "PATH")]
     rasters: Vec<String>,
     /// Bands from every raster, from 1, comma-separated. By default, band 1 for `sample` and every
@@ -344,8 +344,6 @@ pub struct SampleArgs {
     decimal_places: Option<u8>,
 }
 
-const MAX_PREOPENED_SAMPLE_RASTERS: usize = 64;
-
 pub fn sample(a: SampleArgs) -> Result<()> {
     if a.rasters.is_empty() {
         return Err(Error::InvalidArgument("give at least one --raster".into()));
@@ -353,8 +351,8 @@ pub fn sample(a: SampleArgs) -> Result<()> {
     let options =
         SampleOptions { dst_srs: a.t_srs.as_deref().map(terrio::crs::SpatialRef::parse).transpose()?, decimal_places: a.decimal_places };
     let bands = if a.bands.is_empty() { &[1][..] } else { &a.bands };
-    let mut sources = sample_sources(&a, bands)?;
     let input_layers = a.input.open()?;
+    let mut sources = sample_sources(&a, bands)?;
     let layers = super::quiet(|| {
         input_layers.iter().map(|l| terrio::ops::sample::sample_lazy_with_options(l, &mut sources, &options)).collect::<Result<Vec<_>>>()
     })?;
@@ -364,16 +362,12 @@ pub fn sample(a: SampleArgs) -> Result<()> {
 fn sample_sources(a: &SampleArgs, bands: &[usize]) -> Result<Vec<SampleSource>> {
     let paths = super::expand_file_lists(&a.rasters)?;
     let prefixes = sample_prefixes(&a.prefixes, &paths)?;
-    let preopen = paths.len() <= MAX_PREOPENED_SAMPLE_RASTERS;
+    let batch_len = paths.len();
     paths
         .into_iter()
         .zip(prefixes)
         .map(|(path, prefix)| {
-            let raster = if preopen {
-                SampleRaster::Open(super::quiet(|| terrio::open_raster_lazy_or_whole(&path))?.into_lazy())
-            } else {
-                SampleRaster::Path(path)
-            };
+            let raster = super::quiet(|| SampleRaster::from_path_in_batch(path, batch_len))?;
             let sample_bands = bands.iter().map(|&band| SampleBand { field_name: format!("{prefix}_b{band}"), band }).collect();
             Ok(SampleSource { raster, bands: sample_bands })
         })

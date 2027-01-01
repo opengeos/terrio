@@ -32,6 +32,10 @@ pub struct SampleBand {
     pub band: usize,
 }
 
+/// Maximum number of raster paths preopened eagerly as [`SampleRaster::Open`] handles so
+/// multi-layer vector inputs reuse headers and block caches without exceeding descriptor limits.
+pub const MAX_PREOPENED_SAMPLE_RASTERS: usize = 64;
+
 /// Raster backing a [`SampleSource`] in [`sample_lazy`] and [`sample_lazy_with_options`].
 #[derive(Debug)]
 pub enum SampleRaster {
@@ -40,6 +44,18 @@ pub enum SampleRaster {
     /// A path or URL opened lazily while that source is sampled and closed immediately after,
     /// keeping open file descriptors bounded across long `@FILE` or wildcard lists.
     Path(String),
+}
+
+impl SampleRaster {
+    /// Opens `path` lazily when `batch_len <= MAX_PREOPENED_SAMPLE_RASTERS`, or defers opening
+    /// as [`SampleRaster::Path`] for larger batches so file descriptors stay bounded.
+    pub fn from_path_in_batch(path: String, batch_len: usize) -> Result<Self> {
+        if batch_len <= MAX_PREOPENED_SAMPLE_RASTERS {
+            Ok(Self::Open(crate::open_raster_lazy_or_whole(&path)?.into_lazy()))
+        } else {
+            Ok(Self::Path(path))
+        }
+    }
 }
 
 impl From<LazyRaster> for SampleRaster {
@@ -577,14 +593,14 @@ mod tests {
                 assert_eq!(a.attributes, b.attributes);
             }
 
-            // Even on a single-chunk 32 MiB strip (where decoding chunk 0 at all exceeds 24 MiB),
-            // an out-of-bounds point layer reads zero pixel windows/chunks and returns Null.
+            // Prove decoding even 1x1 pixel of the single-chunk 32 MiB strip exceeds 24 MiB,
+            // while an out-of-bounds point layer performs zero chunk reads and returns Null.
+            let mut single_lazy = crate::open_raster_lazy(single_chunk_str).unwrap();
+            assert!(matches!(single_lazy.read_window(Window::new(0, 0, 1, 1), &WindowOptions::default()), Err(Error::ResourceLimit(_))));
             let mut outside = Layer::new("out");
             outside.features.push(Feature { fid: 1, geometry: Some(Geometry::point(-10.0, -10.0)), attributes: vec![] });
-            let mut out_sources = [SampleSource {
-                raster: SampleRaster::Open(crate::open_raster_lazy(single_chunk_str).unwrap()),
-                bands: vec![SampleBand { field_name: "r_b1".into(), band: 1 }],
-            }];
+            let mut out_sources =
+                [SampleSource { raster: SampleRaster::Open(single_lazy), bands: vec![SampleBand { field_name: "r_b1".into(), band: 1 }] }];
             let out_sampled = sample_lazy(&outside, &mut out_sources).unwrap();
             assert_eq!(out_sampled.features[0].attributes, vec![FieldValue::Null]);
         });

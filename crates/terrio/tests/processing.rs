@@ -629,16 +629,18 @@ fn sample_lazy_fetches_only_touched_tiles_from_remote_cog() {
     };
     use terrio::ops::sample::{SampleBand, SampleRaster, SampleSource, sample_lazy_with_options};
 
-    // 2048 x 2048 6-band Float32 COG (256 x 256 tiles = 64 base tiles + overviews).
-    let (cols, rows, bands) = (2048usize, 2048usize, 6usize);
+    // 1024 x 1024 6-band Float32 COG (128 x 128 tiles = 64 base tiles + overviews).
+    let (cols, rows, bands) = (1024usize, 1024usize, 6usize);
     let plane = cols * rows;
-    let mut data = vec![0.0f64; plane * bands];
+    let mut data = vec![0.0f32; plane * bands];
     for b in 0..bands {
         for r in 0..rows {
             for c in 0..cols {
-                // High-entropy pseudo-random values so DEFLATE tiles stay realistic in byte size.
-                let hash = ((b + 1) * 73_856_093) ^ (r * 19_349_663) ^ (c * 83_492_791);
-                data[b * plane + r * cols + c] = (hash % 10_000) as f64 * 0.25 + (b as f64) * 1_000.0;
+                // 64-bit wrapping hash avoids 32-bit usize overflow and keeps DEFLATE tiles non-trivial.
+                let hash = ((b as u64 + 1).wrapping_mul(73_856_093))
+                    ^ ((r as u64).wrapping_mul(19_349_663))
+                    ^ ((c as u64).wrapping_mul(83_492_791));
+                data[b * plane + r * cols + c] = (hash % 10_000) as f32 * 0.25 + (b as f32) * 1_000.0;
             }
         }
     }
@@ -653,13 +655,13 @@ fn sample_lazy_fetches_only_touched_tiles_from_remote_cog() {
         cell_size: 1.0,
         ..Default::default()
     };
-    let mut ds = RasterDataset::new(Raster::from_data(cfg, data).unwrap(), true);
+    let mut ds = RasterDataset::new(Raster::from_data_native(cfg, terrio::raster::RasterData::F32(data)).unwrap(), true);
     ds.raster.crs.epsg = Some(4326);
 
     let write_opts = terrio::RasterWriteOptions {
         driver: Some(terrio::formats::RasterDriver::Cog),
         compression: Some("DEFLATE".into()),
-        creation_options: vec![("BLOCKSIZE".into(), "256".into()), ("OVERVIEWS".into(), "AUTO".into())],
+        creation_options: vec![("BLOCKSIZE".into(), "128".into()), ("OVERVIEWS".into(), "AUTO".into())],
         ..Default::default()
     };
     let bytes = terrio::memory::write_raster_bytes(&ds, "era5_like_cog.tif", &write_opts).unwrap();
@@ -705,12 +707,8 @@ fn sample_lazy_fetches_only_touched_tiles_from_remote_cog() {
     });
 
     // 4 points touching only 2 of the 64 base tiles (plus 1 out-of-bounds point), requesting bands [5, 2, 5].
-    let pts = layer(vec![
-        Some(G::point(12.5, 2040.5)),
-        Some(G::point(40.5, 2000.5)),
-        Some(G::point(1900.5, 100.5)),
-        Some(G::point(-50.0, -50.0)),
-    ]);
+    let pts =
+        layer(vec![Some(G::point(12.5, 1020.5)), Some(G::point(40.5, 1000.5)), Some(G::point(950.5, 50.5)), Some(G::point(-50.0, -50.0))]);
     let eager_inputs = [
         SampleInput { field_name: "cog_b5".into(), raster: &ds, band: 5 },
         SampleInput { field_name: "cog_b2".into(), raster: &ds, band: 2 },

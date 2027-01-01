@@ -607,7 +607,6 @@ fn sample(
     layer: Option<String>,
 ) -> PyResult<PyLayer> {
     use terrio::ops::sample::{SampleBand, SampleOptions, SampleRaster, SampleSource};
-    const MAX_PREOPENED_SAMPLE_RASTERS: usize = 64;
     if prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
         return Err(pyo3::exceptions::PyValueError::new_err("raster field prefixes cannot be empty"));
     }
@@ -639,25 +638,22 @@ fn sample(
     if prefixes.len() != items.len() {
         return Err(pyo3::exceptions::PyValueError::new_err("give one prefix per raster, or omit prefixes"));
     }
-    let preopen = items.len() <= MAX_PREOPENED_SAMPLE_RASTERS;
+    let options =
+        SampleOptions { dst_srs: dst_srs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?, decimal_places };
+    let (points, list_types) = crate::vector_geom::layer_with_list_types(py, points, layer, "layer")?;
+    let batch_len = items.len();
     let mut sources = items
         .iter()
         .zip(prefixes)
         .map(|(item, prefix)| {
             let raster = match crate::ops::raster_path(item)? {
-                Some(path) if preopen => {
-                    SampleRaster::Open(crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path).map(|r| r.into_lazy()))?)
-                }
-                Some(path) => SampleRaster::Path(path),
+                Some(path) => crate::with_warnings(py, || SampleRaster::from_path_in_batch(path, batch_len))?,
                 None => SampleRaster::Open(crate::ops::input_lazy_raster(py, item)?),
             };
             let sample_bands = bands.iter().map(|&band| SampleBand { field_name: format!("{prefix}_b{band}"), band }).collect();
             Ok(SampleSource { raster, bands: sample_bands })
         })
         .collect::<PyResult<Vec<_>>>()?;
-    let options =
-        SampleOptions { dst_srs: dst_srs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?, decimal_places };
-    let (points, list_types) = crate::vector_geom::layer_with_list_types(py, points, layer, "layer")?;
     let inner = crate::with_warnings(py, || terrio::ops::sample::sample_lazy_with_options(&points, &mut sources, &options))?;
     Ok(PyLayer { inner, style_table: Default::default(), list_types })
 }
