@@ -2,7 +2,7 @@
 
 use terrio::formats::VectorDriver;
 use terrio::ops::footprint::FootprintOptions;
-use terrio::ops::sample::{SampleInput, SampleOptions};
+use terrio::ops::sample::{SampleBand, SampleOptions, SampleRaster, SampleSource};
 use terrio::ops::vector_filter::{WriteMode, write_vector_with_mode};
 use terrio::{Error, Layer, Result};
 
@@ -324,8 +324,8 @@ pub struct SampleArgs {
     #[command(flatten)]
     output: VectorOutput,
     /// An input raster (repeat for multiple rasters), an `@FILE` list of paths, or a file name with
-    /// `*` or `?`, which matches the files of its folder. `sample` loads each raster into memory;
-    /// `zonal-stats` reads them lazily, by block.
+    /// `*` or `?`, which matches the files of its folder. Both `sample` and `zonal-stats` read
+    /// rasters lazily, by block where the format supports it (whole-file formats are loaded).
     #[arg(long = "raster", value_name = "PATH")]
     rasters: Vec<String>,
     /// Bands from every raster, from 1, comma-separated. By default, band 1 for `sample` and every
@@ -350,24 +350,28 @@ pub fn sample(a: SampleArgs) -> Result<()> {
     }
     let options =
         SampleOptions { dst_srs: a.t_srs.as_deref().map(terrio::crs::SpatialRef::parse).transpose()?, decimal_places: a.decimal_places };
-    let (rasters, prefixes) = sample_sources(&a)?;
     let bands = if a.bands.is_empty() { &[1][..] } else { &a.bands };
-    let mut inputs = Vec::new();
-    for (i, raster) in rasters.iter().enumerate() {
-        for &band in bands {
-            inputs.push(SampleInput { field_name: format!("{}_b{band}", prefixes[i]), raster, band });
-        }
-    }
-    let layers =
-        a.input.open()?.iter().map(|l| terrio::ops::sample::sample_with_options(l, &inputs, &options)).collect::<Result<Vec<_>>>()?;
+    let input_layers = a.input.open()?;
+    let mut sources = sample_sources(&a, bands)?;
+    let layers = super::quiet(|| {
+        input_layers.iter().map(|l| terrio::ops::sample::sample_lazy_with_options(l, &mut sources, &options)).collect::<Result<Vec<_>>>()
+    })?;
     a.output.write(layers)
 }
 
-fn sample_sources(a: &SampleArgs) -> Result<(Vec<terrio::RasterDataset>, Vec<String>)> {
+fn sample_sources(a: &SampleArgs, bands: &[usize]) -> Result<Vec<SampleSource>> {
     let paths = super::expand_file_lists(&a.rasters)?;
     let prefixes = sample_prefixes(&a.prefixes, &paths)?;
-    let rasters = paths.iter().map(|p| super::quiet(|| terrio::open_raster(p))).collect::<Result<Vec<_>>>()?;
-    Ok((rasters, prefixes))
+    let batch_len = paths.len();
+    paths
+        .into_iter()
+        .zip(prefixes)
+        .map(|(path, prefix)| {
+            let raster = super::quiet(|| SampleRaster::from_path_in_batch(path, batch_len))?;
+            let sample_bands = bands.iter().map(|&band| SampleBand { field_name: format!("{prefix}_b{band}"), band }).collect();
+            Ok(SampleSource { raster, bands: sample_bands })
+        })
+        .collect()
 }
 
 /// Field prefixes for each `--raster`: its `--prefix`, else its file stem.

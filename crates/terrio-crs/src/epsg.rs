@@ -1190,6 +1190,19 @@ pub(crate) fn datums_written_as(name: &str) -> &'static [u32] {
     datum_names().1.get(&datum_key(name)).map_or(&[], Vec::as_slice)
 }
 
+/// Whether PROJ takes an EPSG datum for the one of ETRS89 (EPSG:6258), being also named European
+/// Terrestrial Reference System 1989 in its database: ETRS89-ESP [REGENTE]'s, but not
+/// ETRS89-SVN [D96]'s.
+pub(crate) fn is_named_etrs89(datum: u32) -> bool {
+    static DATUMS: OnceLock<Vec<u32>> = OnceLock::new();
+    DATUMS
+        .get_or_init(|| {
+            let named = |l: &str| l.strip_suffix("\tEuropean Terrestrial Reference System 1989")?.split('\t').next()?.parse().ok();
+            decompress(DATUM_NAMES).lines().filter_map(named).collect()
+        })
+        .contains(&datum)
+}
+
 /// The CRSs on a datum, indexed once across `epsg` lookups and transformation chaining.
 #[derive(Debug, Default)]
 struct DatumCrss {
@@ -1868,6 +1881,14 @@ mod tests {
         {
             assert_eq!(is_deprecated(entry.code), entry.deprecated, "catalog EPSG:{}", entry.code);
         }
+    }
+
+    #[test]
+    fn some_national_realizations_are_named_etrs89() {
+        // ETRS89-ESP [REGENTE], OSNet v2009 and ETRS89-IRE [ETRF2000]; not Slovenia's, France's
+        // or the one of Hungary, named European Terrestrial Reference Frame 2000.
+        assert!([1441, 1425, 6173].into_iter().all(is_named_etrs89));
+        assert!(![6765, 1312, 1444].into_iter().any(is_named_etrs89));
     }
 
     #[test]

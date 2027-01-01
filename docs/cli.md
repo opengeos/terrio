@@ -3193,7 +3193,8 @@ the CLI prints one warning per affected output field with the failure count. Err
 the CRS transformation still fail the command.
 Non-point geometries are rejected; use `singlepart` for multipart points first. Missing CRSs
 are accepted only when both the points and the raster lack a CRS, using coordinates directly.
-Complex bands and geolocation arrays are unsupported. Rasters are loaded into memory, and
+Complex bands and geolocation arrays are unsupported. Rasters are read lazily by block when
+supported (whole-file formats and resampled VRTs are materialized), and
 sample values are represented as 64-bit floats (integers above 2⁵³ may lose precision).
 
 ## zonal-stats
@@ -5121,7 +5122,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.68"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.69"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is
