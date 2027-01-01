@@ -266,8 +266,8 @@ groups = terrio.dissolve(buffered, fields=["region"])
 ```
 
 These functions return a `Layer`. Raster inputs accept a path or open raster,
-including a lazy raster; contour and footprint materialize the pixels for the
-full operation. Contour supports band selection, interval/offset, additional
+including a lazy raster; contour and footprint stream rows lazily when the source
+reads by window. Contour supports band selection, interval/offset, additional
 fixed levels, nodata override or ignoring nodata, 3D vertices and custom
 elevation/layer names. Footprint supports selected-band union or intersection,
 a mask on the same grid, singlepart output and explicit text attributes. No
@@ -275,7 +275,7 @@ source-path attribute is added automatically in the bindings.
 
 Omitted or empty footprint bands selects every band, combined by union unless
 intersection is requested. Footprint attribute fields are sorted alphabetically.
-Footprint validity uses finite samples and the dataset nodata value. Alpha bands
+Footprint validity uses finite samples and each selected band's nodata value. Alpha bands
 and external mask files are not interpreted implicitly; supply an explicit mask
 when those pixels should be excluded.
 

@@ -82,6 +82,47 @@ def test_footprint_band_union_intersection_mask_and_attributes():
     assert {tuple(p) for p in ring} == {(0, 1), (1, 1), (1, 2), (0, 2)}
 
 
+def test_footprint_per_band_nodata_and_path_lazy_streaming(tmp_path):
+    """Honor per-band nodata values when streaming a VRT path lazily."""
+    b1 = tmp_path / "b1.tif"
+    b2 = tmp_path / "b2.tif"
+    terrio.write_raster(
+        terrio.Raster.from_array(
+            np.array([[[0.0, 1.0], [0.0, 0.0]]], dtype="float64"),
+            (0, 1, 0, 2, 0, -1),
+            crs="EPSG:4326",
+            nodata=0.0,
+        ),
+        str(b1),
+    )
+    terrio.write_raster(
+        terrio.Raster.from_array(
+            np.array([[[-1.0, -1.0], [5.0, -1.0]]], dtype="float64"),
+            (0, 1, 0, 2, 0, -1),
+            crs="EPSG:4326",
+            nodata=-1.0,
+        ),
+        str(b2),
+    )
+    vrt = tmp_path / "per_band.vrt"
+    vrt.write_text(
+        f'<VRTDataset rasterXSize="2" rasterYSize="2">'
+        f"<GeoTransform>0, 1, 0, 2, 0, -1</GeoTransform>"
+        f'<VRTRasterBand dataType="Float64" band="1"><NoDataValue>0</NoDataValue>'
+        f'<SimpleSource><SourceFilename relativeToVRT="0">{b1}</SourceFilename>'
+        f"<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"
+        f'<VRTRasterBand dataType="Float64" band="2"><NoDataValue>-1</NoDataValue>'
+        f'<SimpleSource><SourceFilename relativeToVRT="0">{b2}</SourceFilename>'
+        f"<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>",
+        encoding="utf-8",
+    )
+    only_b2 = features(terrio.footprint(str(vrt), bands=[2]))
+    assert len(only_b2) == 1
+    ring = only_b2[0]["geometry"]["coordinates"][0][0]
+    assert {tuple(p) for p in ring} == {(0, 0), (1, 0), (1, 1), (0, 1)}
+    assert features(terrio.footprint(str(vrt), intersection=True)) == []
+
+
 def polygon(coordinates):
     return {
         "type": "FeatureCollection",
