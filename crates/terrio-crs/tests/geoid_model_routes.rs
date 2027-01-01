@@ -122,6 +122,12 @@ fn a_shift_of_a_smaller_area_goes_before_a_geoid_model_beyond_a_ballpark() {
         let (x, y, z) = back.transform_3d(-58.8281, 69.9478, 200.0).unwrap();
         assert!((x + 58.83370477715119).abs() < 1e-8 && (y - 69.94861364568872).abs() < 1e-8 && z == 200.0, "{x}, {y}, {z}");
     }
+    // Without ballparks, neither is left: keeping the height is PROJ's ballpark vertical transformation.
+    let options = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+    for (from, to) in [(&heights, &wgs84), (&wgs84, &heights)] {
+        let result = Transformer::with_options(from, to, &options).and_then(|t| t.transform_3d(-58.8281, 69.9478, 200.0));
+        assert!(matches!(result, Err(terrio_crs::Error::NoOperation(_))), "{result:?}");
+    }
 }
 
 /// Without a geoid model, the only transformations between two CRSs are used for every point, also
@@ -173,4 +179,16 @@ fn etrs89_s_own_geoid_model_is_used_when_only_ballparks_reach_the_national_ones(
     let options = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
     let (x, y, z) = Transformer::with_options(&src, &dst, &options).unwrap().transform_3d(7.011, 44.8581, 200.0).unwrap();
     assert!((x + 5.440909063094041).abs() < 1e-8 && (y - 44.85745201700012).abs() < 1e-8 && (z - 185.0).abs() < 1e-4, "{x}, {y}, {z}");
+}
+
+/// Off the coast of Italy, outside the area of Monte Mario (Rome) to WGS 84 (1), PROJ 9.9.1 still
+/// goes through the geoid model of WGS 84 without ballparks, as it then has no heights to keep.
+#[test]
+fn without_ballparks_no_shift_with_kept_heights_goes_before_a_geoid_model() {
+    register_grids();
+    let (etrs89, heights) = (SpatialRef::parse("EPSG:4937").unwrap(), SpatialRef::parse("EPSG:4806+5773").unwrap());
+    let options = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+    let t = Transformer::with_options(&etrs89, &heights, &options).unwrap();
+    let (x, y, z) = t.transform_3d(12.0682, 41.3002, 200.0).unwrap();
+    assert!((x + 0.38393608374837557).abs() < 1e-8 && (y - 41.29956630144872).abs() < 1e-8 && (z - 189.0).abs() < 1e-4, "{x}, {y}, {z}");
 }

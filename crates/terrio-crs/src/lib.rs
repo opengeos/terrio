@@ -3124,7 +3124,8 @@ impl<'a> ModelRanking<'a> {
     /// whose CRS and that side's there is a ballpark alone: of operations of unknown accuracy, the
     /// one of the smaller area (from S-JTSK/05 (Ferro) + DHHN2016 height to ETRS89, the one of
     /// Czechia), but for those it gives priority (from AGD66 + AVWS height, GDA2020 to WGS 84 (2)).
-    /// Also where no geoid model holds the point.
+    /// Also where no geoid model holds the point. Never without ballparks: kept heights are PROJ's
+    /// ballpark vertical transformation, so that a geoid model is its only way.
     fn kept_before(&self, source: bool, model @ (i, ops): &Model) -> bool {
         let (h, p) = (self.heights, self.p);
         let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
