@@ -8,7 +8,8 @@ The only grids are made here, one constant for the whole world under the name of
 cases need, so that a height tells which model converted it, and how the datum shifts to and from
 the model's CRS moved it. The test registers the same ones.
 
-Each line: source CRS, target CRS, the point, and where PROJ places it.
+Each line: source CRS, target CRS, the point, where PROJ places it, and whether the CRSs are
+promoted to 3D.
 
 Usage: python scripts/gen_geoid_model_routes.py (pyproj with PROJ 9.9.1)
 """
@@ -22,7 +23,7 @@ from pathlib import Path
 import pyproj
 import pyproj.datadir
 import pyproj.network
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 
 OUT = (
     Path(__file__).resolve().parents[1]
@@ -50,6 +51,15 @@ GRIDS = {
     "es_ign_egm08-rednap.tif": 27.0,
     # A horizontal grid, which PROJ only looks for in the cases here: they are out of its area.
     "es_cat_icgc_100800401.tif": 28.0,
+    "us_noaa_g2018p0.tif": 29.0,
+    "ch_swisstopo_chgeo2004_ETRS89_LN02.tif": 30.0,
+    "no_kv_href2008a.tif": 31.0,
+    "at_bev_GEOID_GRS80_Oesterreich.tif": 32.0,
+    "si_gurs_SLO-VRP2016-Koper.tif": 33.0,
+    "uk_os_OSGM15_GB.tif": 34.0,
+    "at_bev_GEOID_BESSEL_Oesterreich.tif": 35.0,
+    "mx_inegi_ggm10.tif": 36.0,
+    "us_noaa_geoid09_conus.tif": 37.0,
 }
 CASES = [
     # Through a time-dependent transformation to a WGS 84 realization and back.
@@ -87,6 +97,36 @@ CASES = [
     # to the model's CRS, Catalonia's.
     ("EPSG:4230+9394", "EPSG:4979", 1.2435, 38.8213),
     ("EPSG:4230+10354", "EPSG:4979", -2.94435, 35.34906),
+    # By the transformations of the area of the heights, in the order of their parts there.
+    ("EPSG:4230+9392", "EPSG:4979", 2.8504, 39.5735),
+    ("EPSG:4139+6641", "EPSG:4979", -66.6634, 18.241),
+    ("EPSG:4322+5728", "EPSG:4979", 8.0885, 46.87),
+    ("EPSG:4230+5776", "EPSG:4979", 10, 60),
+    # Through WGS 84 beside ETRS89, which PROJ takes for the datum of the geoid model's CRS, but
+    # through ETRS89 to the one of Slovenia's.
+    ("EPSG:4230+9394", "EPSG:4937", 1.2435, 38.8213),
+    ("EPSG:4237+8690", "EPSG:4937", 16.345, 46.3442),
+    # Into heights, by the transformations PROJ finds from them: not through ETRF2000, which it only
+    # finds the other way round.
+    ("EPSG:4173+5701", "EPSG:4937", -6.2516, 53.5312),
+]
+# Those PROJ refuses without ballparks, one way each.
+BALLPARKS = [
+    # Through a longitude rotation between CRSs on one ellipsoid, which it gives an accuracy of 0 m.
+    # Longitudes count from Bern in EPSG:4801.
+    ("EPSG:4801+9274", "EPSG:4979", 2.5465, 47.1473),
+    ("EPSG:4979", "EPSG:4801+9274", 9.9859, 47.1473),
+    # By a later geoid model (Mexico's), where the first ones do not hold the point.
+    ("EPSG:9475+5703", "EPSG:4979", -113.7015, 18.152),
+    ("EPSG:4979", "EPSG:9475+5703", -113.7015, 18.152),
+]
+# To the geoid model and back to the same CRS, in 3D, by the same transformations.
+RETURNS = [
+    ("EPSG:4230+9392", "EPSG:4230", 2.8504, 39.5735),
+    ("EPSG:4139+6641", "EPSG:4139", -66.6634, 18.241),
+    ("EPSG:4322+5728", "EPSG:4322", 8.0885, 46.87),
+    ("EPSG:8989+8690", "EPSG:8989", 14.8981, 46.1938),
+    ("EPSG:4151+9274", "EPSG:4151", 9.9859, 47.1473),
 ]
 
 
@@ -141,11 +181,16 @@ def main():
         pyproj.datadir.set_data_dir(folder)
         pyproj.network.set_network_enabled(False)
         lines = []
-        for source, target, x, y in CASES:
-            for a, b in ((source, target), (target, source)):
-                t = Transformer.from_crs(a, b, always_xy=True, allow_ballpark=False)
+        cases = [(False, *case) for case in CASES] + [(True, *case) for case in RETURNS]
+        cases += [(False, *case) for case in BALLPARKS]
+        for promoted, source, target, x, y in cases:
+            one_way = (source, target, x, y) in BALLPARKS
+            for a, b in ((source, target), (target, source))[: 1 if one_way else 2]:
+                ends = (CRS(c).to_3d() if promoted else CRS(c) for c in (a, b))
+                t = Transformer.from_crs(*ends, always_xy=True, allow_ballpark=one_way)
                 placed = t.transform(x, y, 200.0, errcheck=True)
-                lines.append("\t".join([a, b, *map(repr, (x, y, 200.0, *placed))]))
+                numbers = map(repr, (x, y, 200.0, *placed))
+                lines.append("\t".join([a, b, *numbers, "3D" if promoted else "2D"]))
                 print(*lines[-1].split("\t"), t.get_last_used_operation().description)
     OUT.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
