@@ -9,12 +9,12 @@
 use terrio::ops::Resampling;
 use terrio::ops::update::{UpdateOptions, parse_geometry, update_raster};
 
-/// Write a raster into an existing GeoTIFF, reprojected to its grid: the source's valid pixels
-/// replace the destination's where it overlaps (optionally within a geometry), and the
-/// destination's overviews are refreshed there (like gdal raster update).
-///
-/// Only the changed blocks are rewritten, through a copy renamed over the file: an error before replacement leaves
-/// it as it was.
+// Write a raster into an existing GeoTIFF, reprojected to its grid: the source's valid pixels
+// replace the destination's where it overlaps (optionally within a geometry), and the
+// destination's overviews are refreshed there (like gdal raster update).
+//
+// Only the changed blocks are rewritten, through a copy renamed over the file: an error before replacement leaves
+// it as it was.
 #[derive(clap::Args)]
 pub struct Args {
     /// The source raster.

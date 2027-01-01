@@ -8,7 +8,7 @@
 use terrio::formats::RasterDriver;
 use terrio::{RasterDataset, RasterWriteOptions};
 
-/// How to write an output raster.
+// How to write an output raster.
 #[derive(clap::Args)]
 pub struct OutputArgs {
     /// The output format's short name (`GTiff`, `COG`...). By default, chosen from the output's

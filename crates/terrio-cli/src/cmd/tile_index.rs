@@ -89,7 +89,7 @@ impl CommonArgs {
         index.write(output, &VectorWriteOptions { driver, ..Default::default() }, self.overwrite)
     }
 }
-/// `terrio raster-index` (also `gti-create`).
+// `terrio raster-index` (also `gti-create`).
 #[derive(clap::Args)]
 pub struct RasterArgs {
     #[command(flatten)]
@@ -169,7 +169,7 @@ pub fn raster(a: RasterArgs) -> Result<()> {
     let index = super::quiet(|| ti::raster_index_paths(&paths, &a.common.inputs(a.skip_errors), &o))?;
     a.common.write(&index, output)
 }
-/// `terrio vector-index`.
+// `terrio vector-index`.
 #[derive(clap::Args)]
 pub struct VectorArgs {
     #[command(flatten)]

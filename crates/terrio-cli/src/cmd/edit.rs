@@ -12,12 +12,12 @@ use super::rasterout::parse_bbox;
 use terrio::crs::SpatialRef;
 use terrio::ops::edit::{EditOptions, MoveOptions, edit_raster, move_raster};
 
-/// Edit a GeoTIFF in place: its CRS, geotransform or GCPs, nodata value, metadata, statistics and
-/// histograms (like gdal raster edit and gdal_edit.py). With --t-srs, move its georeferencing to
-/// another CRS without resampling (like gdalmove.py).
-///
-/// The file is updated through a copy renamed over it: an error leaves it as it was. Pixels are
-/// not rewritten. Histograms go to the .aux.xml sidecar, as GDAL stores them.
+// Edit a GeoTIFF in place: its CRS, geotransform or GCPs, nodata value, metadata, statistics and
+// histograms (like gdal raster edit and gdal_edit.py). With --t-srs, move its georeferencing to
+// another CRS without resampling (like gdalmove.py).
+//
+// The file is updated through a copy renamed over it: an error leaves it as it was. Pixels are
+// not rewritten. Histograms go to the .aux.xml sidecar, as GDAL stores them.
 #[derive(clap::Args)]
 pub struct Args {
     /// The GeoTIFF.

@@ -17,7 +17,7 @@ pub struct Args {
 }
 
 #[derive(clap::Subcommand)]
-#[command(next_display_order = None)]
+#[command(defer = true, next_display_order = None)]
 enum Command {
     /// List a directory or describe a file.
     ///
@@ -58,7 +58,7 @@ struct SozipArgs {
 }
 
 #[derive(clap::Subcommand)]
-#[command(next_display_order = None)]
+#[command(defer = true, next_display_order = None)]
 enum SozipCommand {
     /// Create a SOZip archive, or add files to an existing one.
     ///

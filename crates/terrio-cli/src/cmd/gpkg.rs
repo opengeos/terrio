@@ -24,7 +24,7 @@ pub fn repack(args: RepackArgs) -> terrio::Result<()> {
     Ok(())
 }
 
-/// Read-only GeoPackage validation, also exposed as an MCP tool.
+// Read-only GeoPackage validation, also exposed as an MCP tool.
 #[derive(clap::Args)]
 pub struct ValidateArgs {
     /// Closed/checkpointed native GeoPackage or /vsimem/ image. Retains the complete
@@ -82,8 +82,8 @@ pub fn validate(args: ValidateArgs) -> terrio::Result<()> {
     Ok(())
 }
 
-/// The stored tables of a GeoPackage or any SQLite database, and their rows with their storage
-/// classes, also exposed as an MCP tool.
+// The stored tables of a GeoPackage or any SQLite database, and their rows with their storage
+// classes, also exposed as an MCP tool.
 #[derive(clap::Args)]
 pub struct TablesArgs {
     /// GeoPackage or SQLite database: a local, /vsimem/ or remote file (read by range requests).
@@ -273,7 +273,7 @@ fn json_value(value: &terrio::gpkg_tables::StoredValue) -> serde_json::Value {
     }
 }
 
-/// Import an INTERLIS 2.3 transfer file as a GeoPackage with its relations.
+// Import an INTERLIS 2.3 transfer file as a GeoPackage with its relations.
 #[derive(clap::Args)]
 pub struct InterlisImportArgs {
     /// The XTF file.

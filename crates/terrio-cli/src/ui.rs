@@ -45,7 +45,7 @@ const MAX_CONNECTIONS: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a run checks whether its command is done and its client still there.
 const POLL: Duration = Duration::from_millis(50);
-/// Arguments of `terrio ui`.
+// Arguments of `terrio ui`.
 #[derive(clap::Args)]
 pub struct Args {
     /// The port to listen on, on 127.0.0.1. 0 picks a free one.
@@ -91,7 +91,7 @@ struct View {
     threads: Option<usize>,
 }
 
-/// Arguments of `terrio view`.
+// Arguments of `terrio view`.
 #[derive(clap::Args)]
 pub struct ViewArgs {
     /// Input raster or vector dataset (local, remote or archive member).
