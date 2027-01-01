@@ -14,7 +14,7 @@ use std::io::Cursor;
 use terrio_crs::{SpatialRef, TransformOptions, Transformer};
 
 /// As in the script.
-const GRIDS: [(&str, f32); 19] = [
+const GRIDS: [(&str, f32); 28] = [
     ("us_nga_egm08_25.tif", 10.0),
     ("us_nga_egm96_15.tif", 11.0),
     ("us_noaa_g2018u0.tif", 12.0),
@@ -34,6 +34,15 @@ const GRIDS: [(&str, f32); 19] = [
     ("fr_ign_RAMART2016.tif", 26.0),
     ("es_ign_egm08-rednap.tif", 27.0),
     ("es_cat_icgc_100800401.tif", 28.0),
+    ("us_noaa_g2018p0.tif", 29.0),
+    ("ch_swisstopo_chgeo2004_ETRS89_LN02.tif", 30.0),
+    ("no_kv_href2008a.tif", 31.0),
+    ("at_bev_GEOID_GRS80_Oesterreich.tif", 32.0),
+    ("si_gurs_SLO-VRP2016-Koper.tif", 33.0),
+    ("uk_os_OSGM15_GB.tif", 34.0),
+    ("at_bev_GEOID_BESSEL_Oesterreich.tif", 35.0),
+    ("mx_inegi_ggm10.tif", 36.0),
+    ("us_noaa_geoid09_conus.tif", 37.0),
 ];
 
 /// A grid of 2 × 2 nodes over the whole world, read as pixel-is-point, of one value.
@@ -68,7 +77,8 @@ fn heights_through_another_datum_s_geoid_model_are_proj_s() {
     for line in include_str!("data/geoid_model_routes.tsv").lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let n = |i: usize| f[i].parse::<f64>().unwrap();
-        let t = Transformer::new(&SpatialRef::parse(f[0]).unwrap(), &SpatialRef::parse(f[1]).unwrap()).unwrap();
+        let options = TransformOptions { promote_to_3d: f[8] == "3D", ..Default::default() };
+        let t = Transformer::with_options(&SpatialRef::parse(f[0]).unwrap(), &SpatialRef::parse(f[1]).unwrap(), &options).unwrap();
         let (x, y, z) = t.transform_3d(n(2), n(3), n(4)).unwrap();
         let shift = ((x - n(5)) * n(6).to_radians().cos()).hypot(y - n(6)) * 111_195.0;
         if !shift.is_finite() || !z.is_finite() || shift > 1e-3 || (z - n(7)).abs() > 1e-4 {
@@ -77,7 +87,7 @@ fn heights_through_another_datum_s_geoid_model_are_proj_s() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 40);
+    assert_eq!(checked, 68);
     assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
@@ -93,4 +103,32 @@ fn heights_out_of_the_area_of_the_direct_transformation_go_through_other_datums(
         let (_, _, height) = Transformer::with_options(from, to, &options).unwrap().transform_3d(1.2435, 38.8213, 1804.11).unwrap();
         assert!((height - proj).abs() < 1e-4, "{height}, PROJ {proj}");
     }
+}
+
+/// From Qoornoq 1927 + CGVD2013 height, whose geoid model PROJ 9.9.1 reaches by its ballpark alone,
+/// it prefers Qoornoq 1927 to WGS 84 (2), of a smaller area, and keeps the height: also as the best
+/// operation, for which no grid is missing.
+#[test]
+fn a_shift_of_a_smaller_area_goes_before_a_geoid_model_beyond_a_ballpark() {
+    register_grids();
+    let (heights, wgs84) = (SpatialRef::parse("EPSG:4194+6647").unwrap(), SpatialRef::parse("EPSG:4979").unwrap());
+    for only_best in [false, true] {
+        let options = TransformOptions { only_best, ..Default::default() };
+        let t = Transformer::with_options(&heights, &wgs84, &options).unwrap();
+        let (x, y, z) = t.transform_3d(-58.8281, 69.9478, 200.0).unwrap();
+        assert!((x + 58.82249537621103).abs() < 1e-8 && (y - 69.94698614739973).abs() < 1e-8 && z == 200.0, "{x}, {y}, {z}");
+        assert!(t.best_operation_grids_3d_at(-58.8281, 69.9478, 200.0).unwrap().is_empty());
+        let back = Transformer::with_options(&wgs84, &heights, &options).unwrap();
+        let (x, y, z) = back.transform_3d(-58.8281, 69.9478, 200.0).unwrap();
+        assert!((x + 58.83370477715119).abs() < 1e-8 && (y - 69.94861364568872).abs() < 1e-8 && z == 200.0, "{x}, {y}, {z}");
+    }
+}
+
+/// Without a geoid model, the only transformations between two CRSs are used for every point, also
+/// outside their area, as PROJ 9.9.1 does, and not its ballpark.
+#[test]
+fn a_shift_without_heights_holds_outside_its_area() {
+    register_grids();
+    let t = Transformer::new(&SpatialRef::parse("EPSG:4322").unwrap(), &SpatialRef::parse("EPSG:4937").unwrap()).unwrap();
+    assert_eq!(t.operation_at(0.0, 0.0, 200.0).unwrap().unwrap().name, "WGS 72 to WGS 84 (2) + Inverse of ETRS89 to WGS 84 (1)");
 }

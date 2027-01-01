@@ -85,6 +85,12 @@ fn proj_strings_and_other_crs_kinds_answer_as_proj() {
         ("EPSG:4978", "EPSG:4326", true),
         ("EPSG:4936", "EPSG:4258", true),
         ("EPSG:7415", "EPSG:4326", true),
+        // Only transformations in the area of the heights count (PROJ 9.9.1): none in Shetland or
+        // Nelson (New Zealand), though the geographic CRSs, of the whole world, have some.
+        ("EPSG:9053", "ESRI:104126", true),
+        ("EPSG:9053+5742", "ESRI:104126", false),
+        ("EPSG:9014", "EPSG:4326", true),
+        ("EPSG:9014+5766", "EPSG:4326", false),
     ] {
         assert_eq!(has(&parse(src), &parse(dst)), proj, "{src} -> {dst}");
     }
