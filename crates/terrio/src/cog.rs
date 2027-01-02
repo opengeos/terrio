@@ -570,6 +570,14 @@ pub(crate) trait WindowSource: Send + Sync {
     fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
         None
     }
+    /// Whether a window merged from several native blocks reads within the chunk limits of the
+    /// rasters it is forwarded to. Sources decoding no other raster's chunks (Zarr, netCDF) have
+    /// no such limit and answer true; a shared handle answers for the raster it reads, and other
+    /// sources forwarding windows (VRTs, mosaics, catalogs, views) refuse to merge what they
+    /// cannot check without opening files the sampled windows do not touch.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        true
+    }
     /// The source as [`LazyRaster::write`] reads it a strip of rows at a time, several strips at
     /// once; `None` when it is read whole.
     fn streamed(&self) -> Option<&dyn StreamedSource> {
@@ -696,6 +704,9 @@ impl SharedRaster {
 impl WindowSource for SharedRaster {
     fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
         Some(&self.reader)
+    }
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        self.lock().is_ok_and(|mut reader| reader.native_blocks_within_read_limit())
     }
     fn primary_input_paths(&self) -> Result<Vec<String>> {
         self.lock()?.primary_input_paths()
@@ -2226,6 +2237,32 @@ impl LazyRaster {
             Inner::Tiff(t) => Some(t.levels[0].block),
             Inner::Memory(_) => None,
             Inner::Source(_, s) => s.block_size(),
+        }
+    }
+
+    /// The decoded bytes of the largest single chunk at one native block position: one plane for
+    /// planar storage (the chunk limit applies per plane chunk), every sample of the position for
+    /// pixel-interleaved storage. Complex samples count both parts. Zero means the source has no
+    /// native TIFF chunks.
+    pub(crate) fn decoded_block_bytes(&self, block: (usize, usize)) -> u64 {
+        let Inner::Tiff(t) = &self.inner else { return 0 };
+        let parts = if t.complex { 2 } else { 1 };
+        let samples = if t.planar { 1 } else { t.samples };
+        (block.0 as u64)
+            .saturating_mul(block.1 as u64)
+            .saturating_mul(samples.saturating_mul(parts) as u64)
+            .saturating_mul(t.data_type.size_bytes() as u64)
+    }
+
+    /// Whether one native block stays within the TIFF chunk limit. Non-TIFF window readers
+    /// answer for the rasters they forward reads to ([`WindowSource::native_blocks_within_read_limit`]).
+    pub(crate) fn native_blocks_within_read_limit(&mut self) -> bool {
+        if let Inner::Tiff(t) = &self.inner {
+            return self.decoded_block_bytes(t.levels[0].block) <= t.limits.chunk_bytes as u64;
+        }
+        match &mut self.inner {
+            Inner::Source(_, source) => source.native_blocks_within_read_limit(),
+            _ => true,
         }
     }
 
@@ -5296,7 +5333,8 @@ impl TiffRaster {
 
     /// Fetches the byte ranges of the chunks a window of some bands (numbered from 1) needs at a
     /// level, before [`TiffRaster::read`] decodes them: one sparse fetch round for the whole
-    /// window instead of one per chunk.
+    /// window instead of one per chunk. A strip the read streams by rows contributes only the
+    /// uncompressed rows the window needs, so prefetching does not fetch the whole strip first.
     fn prefetch_windows(&mut self, level: usize, windows: &[Window], bands: &[usize]) -> Result<()> {
         // A level of an external `.ovr` is fetched from it.
         if let Some(i) = self.levels[level].external
@@ -5335,8 +5373,43 @@ impl TiffRaster {
         let mut planes: Vec<usize> = if planar { bands.iter().map(|b| (b - 1) / parts).collect() } else { vec![0] };
         planes.sort_unstable();
         planes.dedup();
+        let compression = dec.find_tag_unsigned::<u16>(Tag::Compression).map_err(tiff_err)?.unwrap_or(1);
+        // Match the row-streaming fallback in `read_samples`: a strip over the chunk limit whose rows
+        // the window needs fit it is read row by row. Uncompressed rows are prefetched at their
+        // offsets rather than as the strip's whole stored range.
+        let spp = if planar { parts } else { self.samples * parts };
+        let row_bytes = cw.checked_mul(spp).and_then(|n| n.checked_mul(self.data_type.size_bytes())).filter(|n| *n > 0);
+        let strip_candidate = !self.complex && dec.get_chunk_type() == tiff::decoder::ChunkType::Strip;
+        // The rows of a strip a window read can stream, as `read_samples` decides them: `(first
+        // row in the strip, rows needed, row bytes, strip bytes)`. Its stored range gates this
+        // below, once a missing candidate justifies reading the optional row-decoding tags.
+        let strip_row_window = |idx: usize, w: &Window| {
+            let row_bytes = row_bytes?;
+            if !strip_candidate {
+                return None;
+            }
+            let limit = self.limits.chunk_bytes as u64;
+            let strip_index = idx % per_plane;
+            let strip_y = strip_index * ch;
+            let rows_in_strip = ch.min(lh - strip_y);
+            let strip_bytes = (rows_in_strip as u64).checked_mul(row_bytes as u64)?;
+            if strip_bytes <= limit {
+                return None;
+            }
+            let first = w.y.max(strip_y);
+            let end = (w.y + w.height).min(strip_y + rows_in_strip);
+            if end <= first || (end - first) as u64 * row_bytes as u64 > limit {
+                return None;
+            }
+            Some((first - strip_y, end - first, row_bytes, strip_bytes))
+        };
+        struct MissingChunk {
+            stored: (u64, u64),
+            row_window: Option<(usize, usize, usize, u64)>,
+        }
         let what = "the TIFF chunk list";
         let mut ranges = Vec::new();
+        let mut missing = Vec::new();
         let chunks = windows.iter().fold(0usize, |n, w| {
             let rows = (w.y + w.height - 1) / ch - w.y / ch + 1;
             let cols = (w.x + w.width - 1) / cw - w.x / cw + 1;
@@ -5345,6 +5418,7 @@ impl TiffRaster {
         if planes.len().saturating_mul(chunks) > MAX_PREFETCH_CHUNKS {
             return Ok(());
         }
+        crate::dataset::fallible::reserve(&mut missing, crate::dataset::fallible::len(&[planes.len(), chunks], what)?, what)?;
         crate::dataset::fallible::reserve(&mut ranges, crate::dataset::fallible::len(&[planes.len(), chunks], what)?, what)?;
         for &plane in &planes {
             for w in windows {
@@ -5354,16 +5428,40 @@ impl TiffRaster {
                         if crate::block_cache::contains(self.cache_handle, ifd, idx as u32) {
                             continue;
                         }
-                        if let Some((offset, count)) = tables.get(idx)
-                            && count > 0
-                        {
-                            ranges.push((offset, count));
+                        if let Some(stored) = tables.get(idx).filter(|(_, count)| *count > 0) {
+                            missing.push(MissingChunk { stored, row_window: strip_row_window(idx, w) });
                         }
                     }
                 }
             }
         }
-        let compression = dec.find_tag_unsigned::<u16>(Tag::Compression).map_err(tiff_err)?.unwrap_or(1);
+        // Read the optional row-decoding tags only when a missing uncompressed strip can take
+        // the row path. Compressed row-streamed strips keep their whole stored range either way,
+        // and uncompressed rows are read rather than decoded, so prefetch needs no summed
+        // `decodes_within` gate of its own.
+        let strip_rows = if compression == 1 && missing.iter().any(|chunk| chunk.row_window.is_some()) {
+            crate::tiff_strip_rows::Rows::of(dec, self.data_type, compression).map_err(tiff_err)?
+        } else {
+            None
+        };
+        let row_read = |chunk: &MissingChunk| {
+            let (first, rows, row_bytes, strip_bytes) = chunk.row_window?;
+            strip_rows?
+                .reads_by_rows(chunk.stored, strip_bytes, self.file_len, self.limits.chunk_bytes as u64)
+                .then_some((first, rows, row_bytes))
+        };
+        for chunk in missing {
+            if let Some((first, rows, row_bytes)) = row_read(&chunk) {
+                let row_bytes = row_bytes as u64;
+                let offset = chunk.stored.0.saturating_add((first as u64).saturating_mul(row_bytes));
+                ranges.push((offset, (rows as u64).saturating_mul(row_bytes)));
+            } else {
+                // A compressed row stream's byte prefix is unknown before decoding it; keep the
+                // public prefetch contract by registering its stored bytes rather than leaving
+                // a sparse read to stop at the first missing row-stream part.
+                ranges.push(chunk.stored);
+            }
+        }
         crate::geotiff::check_stored_chunks(compression, ranges.iter().copied(), self.file_len)?;
         dec.inner().get_ref().prefetch(&ranges)
     }

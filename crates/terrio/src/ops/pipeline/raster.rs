@@ -160,6 +160,10 @@ impl WindowSource for View {
     fn block_size(&self) -> Option<(usize, usize)> {
         self.block
     }
+    /// A view's block grid may be offset from its source's by the crop, so its cells do not merge.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        false
+    }
     fn has_mask(&self) -> bool {
         self.mask
     }

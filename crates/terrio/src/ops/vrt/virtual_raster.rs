@@ -1866,6 +1866,12 @@ impl WindowSource for Reader {
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(if self.description.warped { (512, 128) } else { (128, 128) })
     }
+    /// A merged window reaches each source as a window read. Checking every source's limit needs
+    /// them all opened, which a sample of a few sources should not pay for, so a VRT's cells do
+    /// not merge.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        false
+    }
     fn has_mask(&self) -> bool {
         self.description.root.child("MaskBand").is_some()
     }
