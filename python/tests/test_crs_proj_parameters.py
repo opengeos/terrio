@@ -886,6 +886,29 @@ def test_unreadable_wkt_is_refused_before_any_proj4_export(wkt):
         CRS.from_wkt(wkt)
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('PROJECTION["Transverse_Mercator"],', ""),
+        ('"Transverse_Mercator"', '"Unknown_Projection"'),
+        ('PARAMETER["central_meridian",3]', 'PARAMETER["central_meridian",1e400]'),
+        ('UNIT["metre",1]', 'UNIT["metre",0]'),
+        ('SPHEROID["WGS 84",6378137,298.257223563]', 'SPHEROID["bad",-1,0]'),
+        ('DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],', ""),
+    ],
+)
+def test_the_exporter_reads_every_wkt_a_crs_is_made_from(old, new):
+    """Read with the PROJ.4 exporter any WKT that parses, an invalid definition included."""
+    wkt = (
+        'PROJCS["p",GEOGCS["g",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'
+        'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+        'PROJECTION["Transverse_Mercator"],PARAMETER["central_meridian",3],UNIT["metre",1]]'
+    )
+    assert old in wkt
+    # A definition it could not read would raise CRSError.
+    terrio._terrio.crs_to_proj4_gdal(CRS.from_wkt(wkt.replace(old, new)).to_wkt())
+
+
 def test_a_crs_without_a_proj_string_exports_an_empty_one():
     """Export nothing for an engineering CRS, which GDAL writes no PROJ string for."""
     crs = CRS.from_wkt('LOCAL_CS["x",UNIT["metre",1]]')

@@ -224,6 +224,8 @@ fn header(src: &RasterDataset, o: &EnhanceOptions) -> Result<RasterDataset> {
             crate::BandMetadata { description: m.description, color_interp: m.color_interp, ..Default::default() }
         })
         .collect();
+    // A new raster, not one of the source's format, whose default color interpretation it would take.
+    profile.driver = out.driver;
     profile.apply_same_grid_to(&mut out);
     Ok(out.unreferenced_as(src))
 }
@@ -404,6 +406,17 @@ mod tests {
         let out = enhance(&ds, &luts, &EnhanceOptions { output_type: DataType::F64, ..Default::default() }).unwrap();
         assert_eq!(out.raster.data.to_f64_vec(), vec![nodata, 42.]);
         assert_eq!(out.band_nodata(1), Some(nodata));
+    }
+
+    /// The output of a source in a format without a default color interpretation is Gray, as
+    /// `gdalenhance` 3.13.3 writes it in GeoTIFF.
+    #[test]
+    fn the_output_is_gray_whatever_the_source_format() {
+        let grid = super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let mut ds = super::super::build_raster_data(grid, RasterData::U8(vec![1, 5]), 1, None, &Default::default()).unwrap();
+        ds.driver = crate::formats::RasterDriver::HFA;
+        let out = enhance(&ds, &linear_luts(1, 0., 255.).unwrap(), &EnhanceOptions::default()).unwrap();
+        assert_eq!(out.band_color_interp(1), "Gray");
     }
 
     #[test]

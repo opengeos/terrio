@@ -179,9 +179,10 @@ impl Geolocation {
 ///
 /// Centralizes driver, nodata (shared, per-band, and exact 64-bit integer), band metadata,
 /// per-band color tables, dataset/non-default metadata domains, GCPs, georeferencing
-/// (`affine`, `geotransform_present`, `geolocation`), complex-band layout, and optional
-/// per-dataset validity masks so operations derive and apply output metadata explicitly
-/// rather than rebuilding fields piecemeal.
+/// (`affine`, `geotransform_present`, `geolocation`) and complex-band layout so operations
+/// derive and apply output metadata explicitly rather than rebuilding fields piecemeal.
+/// A validity mask of the whole dataset is not part of it: masks are read and written apart
+/// from a [`RasterDataset`].
 #[derive(Debug, Clone)]
 pub(crate) struct RasterProfile {
     /// Source raster driver.
@@ -214,8 +215,6 @@ pub(crate) struct RasterProfile {
     pub(crate) color_table: Vec<[u8; 4]>,
     /// Dataset default-domain metadata items (`Raster::metadata`).
     pub(crate) dataset_metadata: Vec<(String, String)>,
-    /// Optional per-dataset validity mask (`GMF_PER_DATASET`, 0 = invalid, 255 = valid).
-    pub(crate) dataset_mask: Option<Vec<u8>>,
 }
 
 impl Default for RasterProfile {
@@ -236,7 +235,6 @@ impl Default for RasterProfile {
             metadata_domains: Vec::new(),
             color_table: Vec::new(),
             dataset_metadata: Vec::new(),
-            dataset_mask: None,
         }
     }
 }
@@ -319,7 +317,6 @@ impl RasterProfile {
             metadata_domains,
             color_table,
             dataset_metadata,
-            dataset_mask: self.dataset_mask.clone(),
         }
     }
 
@@ -354,13 +351,12 @@ impl RasterProfile {
             metadata_domains,
             color_table: self.color_table.clone(),
             dataset_metadata: self.dataset_metadata.clone(),
-            dataset_mask: self.dataset_mask.clone(),
         }
     }
 
     /// Derives metadata for a spatial crop or pixel-window resize: strips stale statistics,
     /// shifts and scales GCPs (or clears them when `!keep_gcps`), shifts geolocation offsets
-    /// on pure crops (clearing them on rescaling), and drops the uncropped dataset mask.
+    /// on pure crops (clearing them on rescaling).
     pub(crate) fn derive_for_crop(&self, x_off: f64, y_off: f64, x_scale: f64, y_scale: f64, keep_gcps: bool) -> Self {
         let mut out = self.clone();
         out.strip_statistics();
@@ -385,7 +381,6 @@ impl RasterProfile {
         } else {
             out.geolocation = None;
         }
-        out.dataset_mask = None;
         out
     }
 
@@ -404,7 +399,6 @@ impl RasterProfile {
         out.metadata_domains.clear();
         out.integer_nodata = None;
         out.band_integer_nodata.clear();
-        out.dataset_mask = None;
         if reprojected {
             out.dataset_metadata.retain(|(k, _)| !k.ends_with("_prj_text"));
         }
@@ -543,7 +537,6 @@ impl RasterDataset {
             metadata_domains: self.metadata_domains.clone(),
             color_table: self.color_table.clone(),
             dataset_metadata: self.raster.metadata.clone(),
-            dataset_mask: None,
         }
     }
 
@@ -5786,20 +5779,17 @@ mod raster_profile_tests {
         ds.integer_nodata = Some(0);
         ds.band_integer_nodata = vec![Some(0), Some(255)];
 
-        let mut profile = ds.profile();
-        profile.dataset_mask = Some(vec![255; 4]);
+        let profile = ds.profile();
 
         let copied = profile.preserve_for_copy();
         assert_eq!(copied.driver, RasterDriver::Cog);
         assert_eq!(copied.affine, ds.affine);
-        assert_eq!(copied.dataset_mask.as_deref(), Some(&[255u8; 4][..]));
 
         let cropped = profile.derive_for_crop(2.0, 4.0, 1.0, 1.0, true);
         assert_eq!(cropped.gcps[0].pixel, 8.0);
         assert_eq!(cropped.gcps[0].line, 16.0);
         assert_eq!(cropped.geolocation.as_ref().unwrap().pixel_offset, 3.0);
         assert_eq!(cropped.geolocation.as_ref().unwrap().line_offset, 4.0);
-        assert!(cropped.dataset_mask.is_none());
         assert!(!cropped.dataset_metadata.iter().any(|(k, _)| k.starts_with("STATISTICS_")));
         assert!(!cropped.band_metadata[0].items.iter().any(|(k, _)| k.starts_with("STATISTICS_")));
 
