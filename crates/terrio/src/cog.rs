@@ -2229,28 +2229,28 @@ impl LazyRaster {
         }
     }
 
-    /// A conservative decoded-byte estimate of the chunks at one native block position for a
-    /// group of at most `group_bands` bands. Planar storage scales with the group's planes;
-    /// pixel-interleaved storage decodes every sample of the position whatever bands are read.
-    /// Zero means the source has no native TIFF chunks.
-    pub(crate) fn decoded_block_bytes(&self, block: (usize, usize), group_bands: usize) -> u64 {
+    /// The decoded bytes of the largest single chunk at one native block position: one plane for
+    /// planar storage (the chunk limit applies per plane chunk), every sample of the position for
+    /// pixel-interleaved storage. Complex samples count both parts. Zero means the source has no
+    /// native TIFF chunks.
+    pub(crate) fn decoded_block_bytes(&self, block: (usize, usize)) -> u64 {
         let Inner::Tiff(t) = &self.inner else { return 0 };
         let parts = if t.complex { 2 } else { 1 };
-        let planes = if t.planar { if t.cmyk { 4 } else { group_bands.max(1) } } else { t.samples };
+        let samples = if t.planar { 1 } else { t.samples };
         (block.0 as u64)
             .saturating_mul(block.1 as u64)
-            .saturating_mul(planes.saturating_mul(parts) as u64)
+            .saturating_mul(samples.saturating_mul(parts) as u64)
             .saturating_mul(t.data_type.size_bytes() as u64)
     }
 
     /// Whether one native block of the bands a group reads stays within the TIFF chunk limit.
     /// Non-TIFF sources have no TIFF chunk limit and answer true.
-    pub(crate) fn native_blocks_within_read_limit(&self, group_bands: usize) -> bool {
+    pub(crate) fn native_blocks_within_read_limit(&self) -> bool {
         match &self.inner {
-            Inner::Tiff(t) => self.decoded_block_bytes(t.levels[0].block, group_bands) <= t.limits.chunk_bytes as u64,
-            Inner::Source(_, source) => source
-                .shared_reader()
-                .is_none_or(|reader| reader.lock().is_ok_and(|reader| reader.native_blocks_within_read_limit(group_bands))),
+            Inner::Tiff(t) => self.decoded_block_bytes(t.levels[0].block) <= t.limits.chunk_bytes as u64,
+            Inner::Source(_, source) => {
+                source.shared_reader().is_none_or(|reader| reader.lock().is_ok_and(|reader| reader.native_blocks_within_read_limit()))
+            }
             Inner::Memory(_) => true,
         }
     }

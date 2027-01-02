@@ -538,11 +538,10 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
         }
 
         let (bw, bh) = native_block.unwrap_or((cell_w, cell_h));
-        // Merge only whole native blocks that individually fit the TIFF chunk limit. A shrunk
+        // Merge only whole native blocks whose single chunks fit the TIFF chunk limit. A shrunk
         // cell, or one of an oversized strip, is read as main would read it; merging such cells
         // can make the row reader's full-width rows cross the limit their separate reads meet.
-        let whole_native_cells =
-            native_block.is_none_or(|block| block == (cell_w, cell_h) && lazy.native_blocks_within_read_limit(max_group_bands));
+        let whole_native_cells = native_block.is_none_or(|block| block == (cell_w, cell_h) && lazy.native_blocks_within_read_limit());
         let merged_cells =
             if whole_native_cells { coalesce_cells(cells, max_pixels, (bw, bh), chunk_budget) } else { cells.into_values().collect() };
         let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
@@ -818,6 +817,45 @@ mod tests {
                 shared.features.iter().map(|f| &f.attributes).collect::<Vec<_>>(),
                 expected.features.iter().map(|f| &f.attributes).collect::<Vec<_>>()
             );
+        });
+    }
+
+    #[test]
+    fn planar_chunks_count_one_plane_against_the_native_block_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows, bands) = (1_024usize, 128usize, 8usize);
+        let mut values = vec![0u8; cols * rows * bands];
+        for band in 0..bands {
+            for row in 0..rows {
+                values[band * cols * rows + row * cols] = ((band + row) % 251) as u8;
+            }
+        }
+        let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, nodata: 255.0, ..Default::default() };
+        let ds = RasterDataset::new(Raster::from_data_native(cfg, crate::raster::RasterData::U8(values)).unwrap(), true);
+        let write = |interleave: &str, name: &str| {
+            let path = dir.path().join(name);
+            crate::write_raster_dataset(
+                &ds,
+                path.to_str().unwrap(),
+                &crate::RasterWriteOptions {
+                    compression: Some("NONE".into()),
+                    creation_options: vec![("BLOCKYSIZE".into(), "64".into()), ("INTERLEAVE".into(), interleave.into())],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            path
+        };
+        let planar = write("BAND", "planar.tif");
+        let pixel = write("PIXEL", "pixel.tif");
+
+        // A 64-row strip is one 64 KiB plane chunk under INTERLEAVE=BAND and one 512 KiB
+        // eight-sample chunk under INTERLEAVE=PIXEL. The 100 KiB limit admits the single plane
+        // chunk, so only the planar file keeps whole-block coalescing; the chunk limit applies
+        // per chunk, not to the sum of a band group's planes.
+        crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "102400")], || {
+            assert!(crate::open_raster_lazy(planar.to_str().unwrap()).unwrap().native_blocks_within_read_limit());
+            assert!(!crate::open_raster_lazy(pixel.to_str().unwrap()).unwrap().native_blocks_within_read_limit());
         });
     }
 
