@@ -531,6 +531,32 @@ def _unmatched_pair(expected: list, actual: list, equal: Any) -> tuple[int, int]
     return None
 
 
+def _first_missing(expected: list, actual: list, key: Any, equal: Any) -> int | None:
+    """Match each row of a sample with a row of its own, and find the first without one.
+
+    Args:
+        expected: The sample of reference rows.
+        actual: Every row under test, in any order.
+        key: The sort key of a row: rows that share it are tried first.
+        equal: Predicate of an expected and an actual row.
+
+    Returns:
+        The index of the expected row without a match, or None when each has one.
+    """
+    by_key: dict[Any, list[int]] = {}
+    for j, row in enumerate(actual):
+        by_key.setdefault(key(row), []).append(j)
+    used: set[int] = set()
+    for i, row in enumerate(expected):
+        # Keys are rounded: a match within the tolerance may have another one.
+        near = by_key.get(key(row), [])
+        found = next((j for j in (*near, *range(len(actual))) if j not in used and equal(row, actual[j])), None)
+        if found is None:
+            return i
+        used.add(found)
+    return None
+
+
 def compare_vector_layers(
     expected: ogr.Layer,
     actual: ogr.Layer,
@@ -565,7 +591,8 @@ def compare_vector_layers(
         case_insensitive_fields: Match field names case-insensitively.
         null_empty_str_equal: Treat None and empty string attribute values as equal.
         coord_tol: Coordinate tolerance for vertex comparisons.
-        max_features: Optional limit on features checked.
+        max_features: Optional limit on features checked. With ``ordered=False``, the first
+            features of ``expected`` are looked for in the whole of ``actual``.
 
     Returns:
         List of difference descriptions (empty when layers agree).
@@ -623,11 +650,10 @@ def compare_vector_layers(
             attrs = [ef.GetField(ename) for ename, _ in common]
             coords = _geometry_coords(ef.GetGeometryRef()) if check_exact_vertices else None
             exp_rows.append((attrs, coords))
+        # A limit samples the expected layer: the features may be anywhere in the other one.
         for idx, af in enumerate(actual):
-            if max_features is not None and idx >= max_features:
-                break
             ag = af.GetGeometryRef()
-            if check_ring_closure:
+            if check_ring_closure and (max_features is None or idx < max_features):
                 ring_issues = rings_closed(ag)
                 if ring_issues:
                     diffs.append(f"feature {idx} {ring_issues[0]}")
@@ -635,18 +661,13 @@ def compare_vector_layers(
             attrs = [af.GetField(aname) for _, aname in common]
             coords = _geometry_coords(ag) if check_exact_vertices else None
             act_rows.append((attrs, coords))
-        exp_rows.sort(
-            key=lambda r: (
-                tuple(_sort_key_value(v, null_empty_str_equal=null_empty_str_equal) for v in r[0]),
-                _sort_key_coords(r[1]),
+
+        def row_key(row: tuple) -> tuple:
+            return (
+                tuple(_sort_key_value(v, null_empty_str_equal=null_empty_str_equal) for v in row[0]),
+                _sort_key_coords(row[1]),
             )
-        )
-        act_rows.sort(
-            key=lambda r: (
-                tuple(_sort_key_value(v, null_empty_str_equal=null_empty_str_equal) for v in r[0]),
-                _sort_key_coords(r[1]),
-            )
-        )
+
         def field_diff(er: tuple, ar: tuple) -> tuple | None:
             for (ename, _), is_json, ev, av in zip(common, json_fields, er[0], ar[0]):
                 if not _attr_equal(ev, av, null_empty_str_equal=null_empty_str_equal, json_text=is_json):
@@ -657,6 +678,15 @@ def compare_vector_layers(
             same = not check_exact_vertices or _coords_equal(er[1], ar[1], coord_tol)
             return same and field_diff(er, ar) is None
 
+        if max_features is not None:
+            missing = _first_missing(exp_rows, act_rows, row_key, rows_equal)
+            if missing is not None:
+                attrs, coords = exp_rows[missing]
+                diffs.append(f"feature {missing} has no match ({attrs!r:.120s}, {coords!r:.120s})")
+            return diffs
+
+        exp_rows.sort(key=row_key)
+        act_rows.sort(key=row_key)
         pair = _unmatched_pair(exp_rows, act_rows, rows_equal)
         if pair is not None:
             er, ar = exp_rows[pair[0]], act_rows[pair[1]]

@@ -1464,7 +1464,7 @@ PROJ's output:
   9.9.0's database where the datum is written from the registry, an identified code or a compound
   CRS's parts), as PROJ writes it, and read back (#1012 item 65); not for a WKT without one, as
   PROJ, nor for an EPSG code, whose registry WKT is GDAL's WKT 1, though PROJ writes it from its
-  database there;
+  database there (a Rust `SpatialRef` that holds only an `epsg` code has it, as PROJ's);
 - no `scope`, `area`, `bbox` or `usages`;
 - the WGS 84 and ETRS89 ensembles are written as their datum, without members (so GDAL's
   `IsSame` with the EPSG CRS is false; coordinates are the same);

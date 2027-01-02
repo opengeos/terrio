@@ -280,6 +280,19 @@ class VectorOracleTests(unittest.TestCase):
         # Text that only looks like JSON is text.
         self.assertFalse(equal("[1, 2]", "[1,2]"))
 
+    def test_an_unordered_sample_is_looked_for_in_the_whole_layer(self):
+        import gdal_oracle
+
+        def compare(expected, actual):
+            _ds1, l1 = self._make_layer(["POINT (1 2)"] * len(expected), payloads=expected)
+            _ds2, l2 = self._make_layer(["POINT (1 2)"] * len(actual), payloads=actual)
+            return gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=2)
+
+        self.assertEqual(compare(["a", "b", "c"], ["c", "b", "a"]), [])
+        self.assertIn("feature 1 has no match", compare(["a", "b", "c"], ["c", "x", "a"])[0])
+        # Two equal rows need two matches.
+        self.assertIn("feature 1 has no match", compare(["a", "a", "c"], ["c", "b", "a"])[0])
+
     def test_sort_keys_keep_integers_exact(self):
         import gdal_oracle
         from osgeo import ogr

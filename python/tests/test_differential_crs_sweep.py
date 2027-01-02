@@ -98,6 +98,30 @@ KNOWN_WKT1_PROJ4_EXT_CODES = frozenset({9311})
 KNOWN_PROJJSON_METHOD_ALIAS_CODES = frozenset({9895, 31300})
 
 
+# Refusals documented in docs/crs.md ("Writing PROJJSON"): a projection on an auxiliary sphere, a
+# projection without an EPSG method (Laborde) and a Krovak with another azimuth.
+PROJJSON_REFUSALS = re.compile(
+    r"no PROJJSON for (a projection on an auxiliary sphere"
+    r"|the projection \+proj=labrd"
+    r"|the parameter \+alpha=)"
+)
+
+
+def _documented_projjson_refusal(ref: osr.SpatialReference, message: str) -> bool:
+    """Whether a PROJJSON export error is one the documentation lists.
+
+    Args:
+        ref: GDAL's CRS of the code.
+        message: The error's text.
+
+    Returns:
+        True for a documented refusal. A CRS refused as dynamic must be dynamic in GDAL too.
+    """
+    if "no PROJJSON for a dynamic CRS" in message:
+        return bool(ref.IsDynamic())
+    return PROJJSON_REFUSALS.search(message) is not None
+
+
 def _same_projjson_srs(
     ref: osr.SpatialReference,
     pj_str: str,
@@ -196,19 +220,14 @@ def test_registry_epsg_exhaustive_sweep():
         # 1. WKT1 parity vs GDAL.
         ref_wkt1 = _safe_wkt(ref, "WKT1_GDAL")
         got_wkt = tcrs.to_wkt()
-        if (
-            ref_wkt1
-            and ref_p4
-            and "+proj=tmerczoned" not in ref_p4
-            and code not in KNOWN_WKT1_PROJ4_EXT_CODES
-        ):
+        if ref_wkt1 and ref_p4 and "+proj=tmerczoned" not in ref_p4:
             parsed = osr.SpatialReference()
             try:
                 parsed.ImportFromWkt(got_wkt)
             except RuntimeError as exc:
                 wkt1_mismatches.append((code, f"unparseable WKT1: {exc}"))
             else:
-                if not _same_srs(ref, parsed):
+                if code not in KNOWN_WKT1_PROJ4_EXT_CODES and not _same_srs(ref, parsed):
                     parsed_p4 = _safe_proj4(parsed)
                     if not (
                         not proj_matches_epsg13
@@ -242,10 +261,15 @@ def test_registry_epsg_exhaustive_sweep():
 
         # 3. PROJJSON export: whenever terrio writes PROJJSON, it must parse as valid JSON and
         # be semantically equivalent in GDAL.
+        pj_str = ""
         try:
             pj_str = tcrs.to_projjson()
-        except Exception:  # noqa: BLE001 - intentional refusals (e.g. auxiliary spheres)
-            pj_str = ""
+        except Exception as exc:  # noqa: BLE001
+            if not _documented_projjson_refusal(ref, str(exc)):
+                projjson_mismatches.append((code, f"export failed: {exc}"))
+        else:
+            if not pj_str:
+                projjson_mismatches.append((code, "empty PROJJSON"))
         if pj_str:
             try:
                 pj_obj = json.loads(pj_str)
