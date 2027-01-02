@@ -23,6 +23,7 @@ Vector checks verify:
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from typing import Any
@@ -506,6 +507,46 @@ def _sort_key_coords(coords: Any) -> Any:
     return coords
 
 
+def _match_row(i: int, candidates: Any, equal: Any, owner: dict[int, int]) -> bool:
+    """Give an expected row an actual row of its own, moving earlier matches when it must.
+
+    Equality within a tolerance is not transitive, so an earlier row may hold the only match of
+    this one and have another itself.
+
+    Args:
+        i: Index of the expected row.
+        candidates: Function of an expected index that iterates over the actual indices to try.
+        equal: Predicate of an expected and an actual index.
+        owner: The expected row of each matched actual row, updated in place.
+
+    Returns:
+        Whether the row has a match.
+    """
+    found = next((j for j in candidates(i) if j not in owner and equal(i, j)), None)
+    if found is not None:
+        owner[found] = i
+        return True
+    # A breadth-first search for a chain of matches to move that ends at a free row.
+    reached: dict[int, int] = {}
+    held = {e: j for j, e in owner.items()}
+    queue = [i]
+    for e in queue:
+        for j in candidates(e):
+            if j in reached or not equal(e, j):
+                continue
+            reached[j] = e
+            if j in owner:
+                queue.append(owner[j])
+                continue
+            while True:
+                e = reached[j]
+                owner[j] = e
+                if e == i:
+                    return True
+                j = held[e]
+    return False
+
+
 def _unmatched_pair(expected: list, actual: list, equal: Any) -> tuple[int, int] | None:
     """Match sorted rows one to one, and find the first expected row without a match.
 
@@ -522,12 +563,10 @@ def _unmatched_pair(expected: list, actual: list, equal: Any) -> tuple[int, int]
         every pair matches.
     """
     left = [i for i, (e, a) in enumerate(zip(expected, actual)) if not equal(e, a)]
-    free = list(left)
+    owner: dict[int, int] = {}
     for i in left:
-        found = next((j for j in free if equal(expected[i], actual[j])), None)
-        if found is None:
-            return i, i if i in free else free[0]
-        free.remove(found)
+        if not _match_row(i, lambda _: left, lambda e, a: equal(expected[e], actual[a]), owner):
+            return i, next(j for j in (i, *left) if j not in owner)
     return None
 
 
@@ -546,14 +585,15 @@ def _first_missing(expected: list, actual: list, key: Any, equal: Any) -> int | 
     by_key: dict[Any, list[int]] = {}
     for j, row in enumerate(actual):
         by_key.setdefault(key(row), []).append(j)
-    used: set[int] = set()
-    for i, row in enumerate(expected):
+
+    def candidates(i: int) -> Any:
         # Keys are rounded: a match within the tolerance may have another one.
-        near = by_key.get(key(row), [])
-        found = next((j for j in (*near, *range(len(actual))) if j not in used and equal(row, actual[j])), None)
-        if found is None:
+        return itertools.chain(by_key.get(key(expected[i]), []), range(len(actual)))
+
+    owner: dict[int, int] = {}
+    for i in range(len(expected)):
+        if not _match_row(i, candidates, lambda e, a: equal(expected[e], actual[a]), owner):
             return i
-        used.add(found)
     return None
 
 

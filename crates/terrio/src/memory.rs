@@ -1161,7 +1161,7 @@ pub(crate) mod codec {
             RasterDriver::GPKG => {
                 let mut co = crate::drivers::options::CreationOptions::new(&options.creation_options);
                 co.allow(&["GEOREFERENCED"]);
-                let tile_format = options.compression.as_deref().or_else(|| co.get("TILE_FORMAT"));
+                let tile_format = options.compression.as_deref().or(co.get("TILE_FORMAT"));
                 let raster_table = co.get("RASTER_TABLE").unwrap_or(table);
                 co.warn_unknown(driver.name());
                 crate::drivers::gpkg::to_bytes(&ds.raster, ds.nodata(), raster_table, tile_format)
@@ -1454,6 +1454,20 @@ mod tests {
                 assert!(error.to_string().contains(".zip"), "{error}");
             }
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_tile_format_the_compression_overrides_is_not_an_unknown_option() {
+        let options = RasterWriteOptions {
+            compression: Some("PNG".into()),
+            creation_options: vec![("TILE_FORMAT".into(), "JPEG".into()), ("NO_SUCH".into(), "1".into())],
+            ..Default::default()
+        };
+        let _ = crate::warnings::take();
+        codec::write_raster(&raster(1, DataType::U8), RasterDriver::GPKG, &options, "t").unwrap();
+        let warnings = crate::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains("NO_SUCH")) && !warnings.iter().any(|w| w.contains("TILE_FORMAT")), "{warnings:?}");
     }
 
     #[test]

@@ -296,6 +296,12 @@ class VectorOracleTests(unittest.TestCase):
         _ds2, l2 = self._make_layer(["POINT (1 2)", ring.replace("0 0))", "0 0.00000001))")])
         diffs = gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=1, coord_tol=1e-6)
         self.assertIn("feature 1", diffs[0])
+        # An earlier match moves when a later row has no other, in a sample and in a whole layer.
+        for limit in (2, None):
+            _ds1, l1 = self._make_layer(["POINT (0.0000008 0)", "POINT (0.0000016 0)"])
+            _ds2, l2 = self._make_layer(["POINT (0.0000008 0)", "POINT (0 0)"])
+            diffs = gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=limit, coord_tol=1e-6)
+            self.assertEqual(diffs, [])
         # Two equal rows need two matches.
         self.assertIn("feature 1 has no match", compare(["a", "a", "c"], ["c", "b", "a"])[0])
 

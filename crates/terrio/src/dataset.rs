@@ -3784,7 +3784,8 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
 }
 
 /// Refuses format-specific vector options on other output formats rather than dropping them, or
-/// warns of the tile archive, CSV and GeoJSON ones, which writes to other formats always accepted. `driver` is `None` for a format only GDAL writes.
+/// warns of the tile archive, CSV and GeoJSON ones, which are ignored there. `driver` is `None`
+/// for a format only GDAL writes.
 pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: Option<VectorDriver>) -> Result<()> {
     if (options.citygml_version.is_some() || options.citygml_lod0_surface.is_some()) && driver != Some(VectorDriver::CityGML) {
         return Err(Error::InvalidArgument("citygml_version/citygml_lod0_surface applies to CityGML output".into()));
