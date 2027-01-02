@@ -5363,19 +5363,15 @@ impl TiffRaster {
         // offsets rather than as the strip's whole stored range.
         let spp = if planar { parts } else { self.samples * parts };
         let row_bytes = cw.checked_mul(spp).and_then(|n| n.checked_mul(self.data_type.size_bytes())).filter(|n| *n > 0);
-        let strip_rows = if !self.complex && dec.get_chunk_type() == tiff::decoder::ChunkType::Strip {
-            match (row_bytes, crate::tiff_strip_rows::Rows::of(dec, self.data_type, compression).map_err(tiff_err)?) {
-                (Some(row_bytes), Some(how)) => Some((how, row_bytes)),
-                _ => None,
+        let strip_candidate = !self.complex && dec.get_chunk_type() == tiff::decoder::ChunkType::Strip;
+        // The rows of a strip a window read can stream, as `read_samples` decides them: `(first
+        // row in the strip, rows needed, row bytes, strip bytes)`. Its stored range gates this
+        // below, once a missing candidate justifies reading the optional row-decoding tags.
+        let strip_row_window = |idx: usize, w: &Window| {
+            let row_bytes = row_bytes?;
+            if !strip_candidate {
+                return None;
             }
-        } else {
-            None
-        };
-        // The rows of a strip a window read streams, as `read_samples` decides them: `(first row
-        // in the strip, rows needed)`. The aggregate `decodes_within` gate is applied below, over
-        // the candidates of each window read.
-        let strip_row_read = |idx: usize, w: &Window, stored: (u64, u64)| {
-            let (how, row_bytes) = strip_rows?;
             let limit = self.limits.chunk_bytes as u64;
             let strip_index = idx % per_plane;
             let strip_y = strip_index * ch;
@@ -5389,12 +5385,12 @@ impl TiffRaster {
             if end <= first || (end - first) as u64 * row_bytes as u64 > limit {
                 return None;
             }
-            how.reads_by_rows(stored, strip_bytes, self.file_len, limit).then_some((first - strip_y, end - first, row_bytes))
+            Some((first - strip_y, end - first, row_bytes, strip_bytes))
         };
         struct MissingChunk {
             window: usize,
             stored: (u64, u64),
-            row_read: Option<(usize, usize, usize)>,
+            row_window: Option<(usize, usize, usize, u64)>,
         }
         let what = "the TIFF chunk list";
         let mut ranges = Vec::new();
@@ -5418,7 +5414,7 @@ impl TiffRaster {
                             continue;
                         }
                         if let Some(stored) = tables.get(idx).filter(|(_, count)| *count > 0) {
-                            missing.push(MissingChunk { window, stored, row_read: strip_row_read(idx, w, stored) });
+                            missing.push(MissingChunk { window, stored, row_window: strip_row_window(idx, w) });
                         }
                     }
                 }
@@ -5426,15 +5422,27 @@ impl TiffRaster {
         }
         // `read_samples` reads strips by rows only while their summed decoded bytes stay within
         // its factor of the chunk limit. Apply that gate per window read here too: over it, the
-        // strips take the whole-chunk path and belong in this prefetch.
-        let row_within: Vec<bool> = if let Some((how, _)) = strip_rows {
+        // strips take the whole-chunk path and belong in this prefetch. Read the optional tags
+        // only when a missing chunk can take that path, as the read does.
+        let strip_rows = if missing.iter().any(|chunk| chunk.row_window.is_some()) {
+            crate::tiff_strip_rows::Rows::of(dec, self.data_type, compression).map_err(tiff_err)?
+        } else {
+            None
+        };
+        let row_read = |chunk: &MissingChunk| {
+            let (first, rows, row_bytes, strip_bytes) = chunk.row_window?;
+            strip_rows?
+                .reads_by_rows(chunk.stored, strip_bytes, self.file_len, self.limits.chunk_bytes as u64)
+                .then_some((first, rows, row_bytes))
+        };
+        let row_within: Vec<bool> = if let Some(how) = strip_rows {
             let limit = self.limits.chunk_bytes as u64;
             (0..windows.len())
                 .map(|window| {
                     let decoded = missing
                         .iter()
                         .filter(|chunk| chunk.window == window)
-                        .filter_map(|chunk| chunk.row_read)
+                        .filter_map(row_read)
                         .fold(0u64, |n, (first, rows, row_bytes)| {
                             n.saturating_add(((first + rows) as u64).saturating_mul(row_bytes as u64))
                         });
@@ -5445,7 +5453,7 @@ impl TiffRaster {
             vec![false; windows.len()]
         };
         for chunk in missing {
-            if let Some((first, rows, row_bytes)) = chunk.row_read.filter(|_| row_within[chunk.window]) {
+            if let Some((first, rows, row_bytes)) = row_read(&chunk).filter(|_| row_within[chunk.window]) {
                 if compression == 1 {
                     let row_bytes = row_bytes as u64;
                     let offset = chunk.stored.0.saturating_add((first as u64).saturating_mul(row_bytes));
