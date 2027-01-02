@@ -22,7 +22,7 @@
 
 use super::datetime::{format_date, format_datetime, format_duration, format_time, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
-use super::geoparquet_column_order::ColumnOrderWriter;
+pub(crate) use super::geoparquet_column_order::ColumnOrderWriter;
 use super::geoparquet_stored::StoredColumns;
 use super::geoparquet_zstd::{self, SharedInput};
 use super::parquet_options::{GeoParquetVersion, ParquetCompression, ParquetGeoTypes, ParquetGeometryEncoding, ParquetOptions};
@@ -192,6 +192,22 @@ pub(crate) use shared_file::SharedFile;
 pub fn parse(bytes: Vec<u8>, name: &str) -> Result<Layer> {
     let bytes = bytes::Bytes::from(bytes);
     parse_source(|| Ok(bytes.clone()), name, None, None, None)
+}
+
+/// The schema and record batches of a Parquet file held in memory, with every column as it is stored.
+#[cfg(feature = "stac-validate")]
+pub(crate) fn record_batches(bytes: Vec<u8>) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
+    let bytes = bytes::Bytes::from(bytes);
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).map_err(|e| perr(&e))?;
+    let (meta, schema) = (builder.metadata().clone(), builder.schema().clone());
+    let groups: Vec<usize> = (0..meta.num_row_groups()).collect();
+    let reader = if geoparquet_zstd::has_zstd(&meta, &groups, &ProjectionMask::all()) {
+        geoparquet_zstd::reader(bytes, &meta, &schema, ProjectionMask::all(), groups, None, 1024)
+    } else {
+        builder.build()
+    };
+    let batches = reader.map_err(|e| perr(&e))?.map(|batch| batch.map_err(|e| perr(&e))).collect::<Result<_>>()?;
+    Ok((schema, batches))
 }
 
 /// A row group of a GeoParquet file.

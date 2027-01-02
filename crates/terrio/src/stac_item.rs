@@ -220,23 +220,99 @@ fn write(path: &str, output: &str, options: &StacItemOptions, create: fn(&str, &
     };
     let output_path = crate::relative_link::resolve_output(&output_path)?;
     let mut options = options.clone();
-    // The file itself, also of a name for a part of it (`/vsisubfile/`, `/vsizip/`, a subdataset).
-    if let Location::Local(input) = Location::parse(&asset_location(path)).backing()
-        && crate::ops::same_file(input, &output_path)
-    {
-        return Err(Error::InvalidArgument(format!("'{shown}': the output would overwrite the input")));
+    if Outputs::new(std::slice::from_ref(&output_path))?.overwrite(path) {
+        return Err(Error::InvalidArgument(format!("'{shown}': {OVERWRITES}")));
     }
     link_from(output_path.parent().unwrap_or(std::path::Path::new("")), path, &mut options);
     let item = create(path, &options)?;
     let mut text = serde_json::to_vec_pretty(&item).map_err(|e| Error::InvalidData(e.to_string()))?;
     text.push(b'\n');
-    std::fs::write(&output_path, text)?;
+    write_whole(&output_path, &text, true)?;
     Ok(item)
+}
+
+pub(crate) const OVERWRITES: &str = "the output would overwrite the input or a file in it";
+
+/// The files to write, to compare with the datasets, of which there can be as many.
+pub(crate) struct Outputs {
+    /// Where each is, or will be, with symbolic links followed.
+    targets: Vec<std::path::PathBuf>,
+    /// The sizes of those that exist, which only files of the same size can be.
+    existing: Vec<(std::path::PathBuf, u64)>,
+}
+
+impl Outputs {
+    pub(crate) fn new(outputs: &[std::path::PathBuf]) -> Result<Self> {
+        let targets = outputs.iter().map(|p| crate::relative_link::resolve_output(&link_target(p))).collect::<Result<Vec<_>>>()?;
+        let existing = targets.iter().filter_map(|p| Some((p.clone(), std::fs::metadata(p).ok()?.len()))).collect();
+        Ok(Self { targets, existing })
+    }
+
+    /// The index of an output that is the same file as one before it.
+    pub(crate) fn repeated(&self) -> Option<usize> {
+        let mut seen = std::collections::HashSet::new();
+        self.targets.iter().position(|target| !seen.insert(target))
+    }
+
+    /// Whether writing them would replace the dataset at `path`, also where that names a part of it
+    /// (`/vsisubfile/`, `/vsizip/`, a subdataset), or a file in its folder, such as the metadata of a
+    /// Zarr store.
+    pub(crate) fn overwrite(&self, path: &str) -> bool {
+        let location = Location::parse(&asset_location(path));
+        let Location::Local(input) = location.backing() else { return false };
+        [Some(input.as_path()), crate::ops::subdataset_file(input)].into_iter().flatten().any(|input| match std::fs::metadata(input) {
+            Ok(m) if m.is_dir() => {
+                std::fs::canonicalize(input).is_ok_and(|folder| self.targets.iter().any(|target| target.starts_with(&folder)))
+            }
+            Ok(m) => self.existing.iter().any(|(output, size)| *size == m.len() && crate::ops::same_literal_file(input, output)),
+            Err(_) => false,
+        })
+    }
+}
+
+/// The file that the symbolic link `path` leads to, which need not exist, or `path` itself.
+fn link_target(path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = path.to_path_buf();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&path) else { break };
+        path = path.parent().unwrap_or(std::path::Path::new("")).join(target);
+    }
+    path
+}
+
+/// Writes a file whole or not at all, so that a failure leaves the one it replaces as it was. Without
+/// `overwrite`, one that was created since the caller looked is not replaced either, except within a
+/// moment on file systems without hard links. What is not a regular file, such as `/dev/stdout`, is
+/// written in place.
+pub(crate) fn write_whole(path: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    let found = std::fs::metadata(path);
+    if found.as_ref().is_ok_and(|m| !m.is_file()) {
+        return Ok(std::fs::write(path, bytes)?);
+    }
+    // A symbolic link to a file that does not exist yet.
+    if found.is_err_and(|e| e.kind() == NotFound)
+        && let Ok(target) = std::fs::read_link(path)
+    {
+        return write_whole(&path.parent().unwrap_or(std::path::Path::new("")).join(target), bytes, overwrite);
+    }
+    let write = |replace| crate::vsi::write_local_atomic_with_replace(path, replace, |file| Ok(std::io::Write::write_all(file, bytes)?));
+    match write(overwrite) {
+        Err(Error::Io(e)) if !overwrite && e.kind() == AlreadyExists => Err(Error::InvalidArgument(format!(
+            "'{}' was created while the datasets were read: overwrite (--overwrite) to replace it",
+            crate::vfs::shown_local_path(&path.to_string_lossy())
+        ))),
+        // Some file systems have no hard links, which are what does not replace a file. On those, one
+        // created between this look and the renaming is replaced.
+        Err(Error::Io(_)) if !overwrite && !path.exists() => write(true),
+        result => result,
+    }
 }
 
 /// Links a local dataset relative to `folder`, where its item is written, unless `options` give its
 /// href.
-fn link_from(folder: &std::path::Path, path: &str, options: &mut StacItemOptions) {
+pub(crate) fn link_from(folder: &std::path::Path, path: &str, options: &mut StacItemOptions) {
     if options.asset_href.is_none()
         && let Location::Local(input) = Location::parse(&asset_location(path))
         && let Ok(input) = std::fs::canonicalize(input)
@@ -330,7 +406,7 @@ pub fn point_cloud_stac_item(reader: &mut crate::pointcloud::PointCloudReader, l
 }
 
 /// Refuses options that contradict each other, before anything is read.
-fn check(options: &StacItemOptions) -> Result<()> {
+pub(crate) fn check(options: &StacItemOptions) -> Result<()> {
     for key in ["datetime", "start_datetime", "end_datetime"] {
         if options.properties.contains_key(key) {
             return Err(Error::InvalidArgument(format!(
@@ -438,7 +514,7 @@ fn assemble(described: Described, location: &str, options: &StacItemOptions) -> 
 }
 
 /// The location an asset links: the `ept.json` of an `ept://` name, otherwise `location`.
-fn asset_location(location: &str) -> String {
+pub(crate) fn asset_location(location: &str) -> String {
     match location.strip_prefix("ept://") {
         Some(dataset) if dataset.split(['?', '#']).next().is_some_and(|p| p.ends_with("ept.json")) => dataset.to_string(),
         Some(dataset) => format!("{}/ept.json", dataset.trim_end_matches('/')),
@@ -451,10 +527,17 @@ fn forward_slashes(location: String) -> String {
     if cfg!(windows) && !location.contains("://") && !location.starts_with(r"\\?\") { location.replace('\\', "/") } else { location }
 }
 
+/// Whether `location` is a URL of a web server or file, whose names are encoded and end at a `?` or `#`.
+/// The names of local files and the keys of object stores are neither.
+pub(crate) fn is_encoded(location: &str) -> bool {
+    ["http://", "https://", "file://"].iter().any(|s| location.get(..s.len()).is_some_and(|l| l.eq_ignore_ascii_case(s)))
+}
+
 /// A location's file name without its last extension, or the folder's name of an EPT dataset.
-fn file_stem(location: &str) -> String {
+pub(crate) fn file_stem(location: &str) -> String {
     let location = location.strip_prefix(r"\\?\").unwrap_or(location);
-    let path = if location.contains("://") { location.split(['?', '#']).next().unwrap_or(location) } else { location };
+    let location = location.trim_start_matches("/vsicurl/");
+    let path = if is_encoded(location) { location.split(['?', '#']).next().unwrap_or(location) } else { location };
     if let Some(folder) = path.strip_suffix("ept.json").and_then(|p| p.strip_suffix(['/', '\\'])).filter(|p| !p.is_empty()) {
         return folder.rsplit(['/', '\\']).next().unwrap_or(folder).to_string();
     }
