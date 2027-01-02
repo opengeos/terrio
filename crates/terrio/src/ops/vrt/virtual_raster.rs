@@ -1866,19 +1866,11 @@ impl WindowSource for Reader {
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(if self.description.warped { (512, 128) } else { (128, 128) })
     }
-    /// A merged window reaches each source as a window read, so every source must keep its own
-    /// chunks within its read limit; one that fails to open cannot be checked and does not
-    /// merge. Sources open through the same cache reads use, as [`Reader::row_alignment`] opens
-    /// them, so the check costs nothing the reads would not open.
+    /// A merged window reaches each source as a window read. Checking every source's limit needs
+    /// them all opened, which a sample of a few sources should not pay for, so a VRT's cells do
+    /// not merge.
     fn native_blocks_within_read_limit(&mut self) -> bool {
-        let sources: Vec<(String, bool)> = self
-            .description
-            .layout
-            .bands
-            .iter()
-            .flat_map(|band| band.sources.iter().map(|source| (source.filename.clone(), source.relative_to_vrt)))
-            .collect();
-        sources.iter().all(|(name, relative)| self.source(name, *relative).is_ok_and(|source| source.native_blocks_within_read_limit()))
+        false
     }
     fn has_mask(&self) -> bool {
         self.description.root.child("MaskBand").is_some()

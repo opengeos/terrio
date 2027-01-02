@@ -6,6 +6,10 @@ use terrio::ops::sample::{SampleInput, SampleOptions, sample, sample_with_option
 use terrio::vector::{Coord, Ring};
 use terrio::{DataType, Feature, FieldDef, FieldType, FieldValue as V, Geometry as G, Layer, Raster, RasterConfig, RasterDataset};
 
+#[cfg(feature = "remote")]
+#[path = "common/serve.rs"]
+mod serve;
+
 fn layer(geometries: Vec<Option<G>>) -> Layer {
     let mut l = Layer::new("input");
     l.set_crs_epsg(Some(4326));
@@ -1024,4 +1028,49 @@ fn sample_lazy_coalesces_adjacent_cells_and_prefetches_remote_ranges() {
     for (a, b) in got_cog.features.iter().zip(&expected.features) {
         assert_eq!(a.attributes, b.attributes);
     }
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn sampling_a_vrt_opens_only_the_sources_under_its_points() {
+    use std::sync::atomic::Ordering;
+    use terrio::ops::sample::{SampleBand, SampleRaster, SampleSource, sample_lazy};
+
+    // Four 64 x 64 sources side by side, each on a server of its own that counts its requests.
+    let (side, count) = (64usize, 4usize);
+    let dir = tempfile::tempdir().unwrap();
+    let mut sources = String::new();
+    let mut requests = Vec::new();
+    for i in 0..count {
+        let root = dir.path().join(i.to_string());
+        std::fs::create_dir(&root).unwrap();
+        let tile = raster(side, side, 1, &vec![(i + 1) as f64; side * side], None);
+        terrio::write_raster_dataset(&tile, root.join("tile.tif").to_str().unwrap(), &Default::default()).unwrap();
+        let (url, counter, _) = serve::serve(root);
+        requests.push(counter);
+        sources += &format!(
+            r#"<SimpleSource><SourceFilename relativeToVRT="0">{url}/tile.tif</SourceFilename><SourceBand>1</SourceBand>
+<SrcRect xOff="0" yOff="0" xSize="{side}" ySize="{side}"/><DstRect xOff="{}" yOff="0" xSize="{side}" ySize="{side}"/></SimpleSource>"#,
+            i * side
+        );
+    }
+    let vrt = dir.path().join("mosaic.vrt");
+    let xml = format!(
+        r#"<VRTDataset rasterXSize="{}" rasterYSize="{side}"><SRS>EPSG:4326</SRS><GeoTransform>0, 1, 0, {side}, 0, -1</GeoTransform>
+<VRTRasterBand dataType="Float64" band="1">{sources}</VRTRasterBand></VRTDataset>"#,
+        side * count
+    );
+    std::fs::write(&vrt, xml).unwrap();
+
+    // One point, in the third source.
+    let pts = layer(vec![Some(G::point(2.5 * side as f64, 0.5))]);
+    let mut input = [SampleSource {
+        raster: SampleRaster::Open(terrio::open_raster_lazy(vrt.to_str().unwrap()).unwrap()),
+        bands: vec![SampleBand { field_name: "v".into(), band: 1 }],
+    }];
+    let got = sample_lazy(&pts, &mut input).unwrap();
+    assert_eq!(got.features[0].attributes[1], V::Float(3.0));
+    let served: Vec<u64> = requests.iter().map(|r| r.load(Ordering::Relaxed)).collect();
+    assert!(served[2] > 0, "the source under the point is read: {served:?}");
+    assert_eq!((served[0], served[1], served[3]), (0, 0, 0), "only the source under the point is opened: {served:?}");
 }

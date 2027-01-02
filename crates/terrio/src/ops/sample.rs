@@ -863,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn vrt_sources_apply_their_own_native_block_limit() {
+    fn vrt_over_an_oversized_strip_samples_within_the_read_limit() {
         let dir = tempfile::tempdir().unwrap();
         let (cols, rows) = (1_024usize, 256usize);
         let mut values = vec![0u8; cols * rows];
@@ -873,37 +873,29 @@ mod tests {
         let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
         let mut ds = RasterDataset::new(Raster::from_data_native(cfg, crate::raster::RasterData::U8(values)).unwrap(), true);
         ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
-        let write = |block_rows: usize, name: &str| {
-            let path = dir.path().join(name);
-            crate::write_raster_dataset(
-                &ds,
-                path.to_str().unwrap(),
-                &crate::RasterWriteOptions {
-                    compression: Some("NONE".into()),
-                    creation_options: vec![("BLOCKYSIZE".into(), block_rows.to_string())],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            path
-        };
-        // One 256-row strip of 256 KiB and sixteen 16 KiB strips.
-        let oversized = write(256, "oversized.tif");
-        let strips = write(16, "strips.tif");
-        let vrt = |tif: &std::path::Path, name: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(
-                &path,
-                format!(
-                    "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\"><GeoTransform>0, 1, 0, {rows}, 0, -1</GeoTransform>                    <VRTRasterBand dataType=\"Byte\" band=\"1\"><SimpleSource>                    <SourceFilename relativeToVRT=\"1\">{}</SourceFilename><SourceBand>1</SourceBand>                    <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>                    </SimpleSource></VRTRasterBand></VRTDataset>",
-                    tif.file_name().unwrap().to_str().unwrap()
-                ),
-            )
-            .unwrap();
-            path
-        };
-        let oversized_vrt = vrt(&oversized, "oversized.vrt");
-        let strips_vrt = vrt(&strips, "strips.vrt");
+        // One 256-row strip of 256 KiB.
+        crate::write_raster_dataset(
+            &ds,
+            dir.path().join("oversized.tif").to_str().unwrap(),
+            &crate::RasterWriteOptions {
+                compression: Some("NONE".into()),
+                creation_options: vec![("BLOCKYSIZE".into(), rows.to_string())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vrt = dir.path().join("oversized.vrt");
+        std::fs::write(
+            &vrt,
+            format!(
+                r#"<VRTDataset rasterXSize="{cols}" rasterYSize="{rows}"><GeoTransform>0, 1, 0, {rows}, 0, -1</GeoTransform>
+<VRTRasterBand dataType="Byte" band="1"><SimpleSource>
+<SourceFilename relativeToVRT="1">oversized.tif</SourceFilename><SourceBand>1</SourceBand>
+<SrcRect xOff="0" yOff="0" xSize="{cols}" ySize="{rows}"/><DstRect xOff="0" yOff="0" xSize="{cols}" ySize="{rows}"/>
+</SimpleSource></VRTRasterBand></VRTDataset>"#
+            ),
+        )
+        .unwrap();
 
         let mut points = Layer::new("pts");
         for (i, row) in [0usize, 128].into_iter().enumerate() {
@@ -917,12 +909,10 @@ mod tests {
         // A VRT forwards a merged window to its sources: over the oversized strip the VRT's own
         // 128x128 block says nothing about the source's limit, so its cells do not merge and each
         // 128-row window (128 KiB) stays within the 192 KiB limit that a merged 256-row window
-        // (256 KiB) would cross. Over the small strips it merges as the TIFF itself would.
+        // (256 KiB) would cross.
         crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "196608")], || {
-            let mut over = crate::open_raster_lazy(oversized_vrt.to_str().unwrap()).unwrap();
+            let mut over = crate::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
             assert!(!over.native_blocks_within_read_limit());
-            let mut within = crate::open_raster_lazy(strips_vrt.to_str().unwrap()).unwrap();
-            assert!(within.native_blocks_within_read_limit());
 
             let mut sources =
                 [SampleSource { raster: SampleRaster::Open(over), bands: vec![SampleBand { field_name: "v".into(), band: 1 }] }];

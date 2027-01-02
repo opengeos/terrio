@@ -780,6 +780,11 @@ impl WindowSource for Tiled {
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(self.block)
     }
+    /// A merged window reaches each tile as a window read, and only the tiles a read touches are
+    /// opened, so their limits are not checked and the cells do not merge.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        false
+    }
 
     fn read(&mut self, level: usize, w: Window, bands: &[usize]) -> Result<RasterData> {
         let l = self.levels.get(level).ok_or_else(|| bad(format!("no overview {}", level.saturating_sub(1))))?;

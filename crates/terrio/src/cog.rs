@@ -572,8 +572,9 @@ pub(crate) trait WindowSource: Send + Sync {
     }
     /// Whether a window merged from several native blocks reads within the chunk limits of the
     /// rasters it is forwarded to. Sources decoding no other raster's chunks (Zarr, netCDF) have
-    /// no such limit and answer true; sources forwarding windows (shared handles, VRTs, mosaics,
-    /// catalogs) answer for theirs and refuse to merge what they cannot check.
+    /// no such limit and answer true; a shared handle answers for the raster it reads, and other
+    /// sources forwarding windows (VRTs, mosaics, catalogs, views) refuse to merge what they
+    /// cannot check without opening files the sampled windows do not touch.
     fn native_blocks_within_read_limit(&mut self) -> bool {
         true
     }

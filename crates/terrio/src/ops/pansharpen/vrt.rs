@@ -506,6 +506,11 @@ impl WindowSource for Reader {
         // bounded internal blocks independently of those hints.
         Some((blocks::BLOCK, blocks::BLOCK))
     }
+    /// A merged window reaches the panchromatic and spectral sources as window reads, whose
+    /// limits the internal blocks say nothing about, so the cells do not merge.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        false
+    }
     fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
         let sharp = bands
             .iter()
