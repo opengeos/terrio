@@ -102,6 +102,7 @@ pub(super) fn avg3(a: u8, b: u8, c: u8) -> u8 {
 }
 
 /// Internal helper for fill prediction block.
+#[inline]
 pub(super) fn fill_prediction_block<const N: usize>(
     plane: &[u8],
     stride: usize,
@@ -574,6 +575,7 @@ pub(super) fn inverse_wht(input: &[i16; 16]) -> [i16; 16] {
 const MAX_COEFF_LEVEL: i32 = 2_047;
 
 /// Quantizes coefficient.
+#[inline]
 pub(super) fn quantize_coefficient(coeff: i16, quant: u16) -> (i16, i16) {
     if quant == 0 {
         return (0, 0);
@@ -623,6 +625,7 @@ impl DcTransform {
 /// preserves sub-pixel DC precision that combines with AC terms before the inverse-transform
 /// shift; because each step is at most one pixel level, residuals still converge without
 /// oscillating.
+#[inline]
 fn quantize_dc_coefficient(coeff: i16, quant: u16, transform: DcTransform, has_ac: bool) -> (i16, i16) {
     if quant == 0 || coeff == 0 {
         return (0, 0);
@@ -659,11 +662,13 @@ fn quantize_dc_coefficient(coeff: i16, quant: u16, transform: DcTransform, has_a
 }
 
 /// Returns whether any of the 16 intra-16x16 luma sub-blocks has a non-zero AC level.
+#[inline]
 pub(super) fn luma_has_ac(y_levels: &[[i16; 16]; 16]) -> bool {
     y_levels.iter().any(|levels| block_has_non_zero(levels, 1))
 }
 
 /// Quantizes a 4x4 DCT block.
+#[inline]
 pub(super) fn quantize_block(coeffs: &[i16; 16], dc_quant: u16, ac_quant: u16, first: usize) -> ([i16; 16], [i16; 16]) {
     let mut levels = [0i16; 16];
     let mut dequantized = [0i16; 16];
@@ -955,7 +960,19 @@ pub(super) fn uv_mode_rate(mode: u8) -> u32 {
     }
 }
 
+/// The sum of squared differences of two rows of one length. A row of the widest WebP image
+/// (16383 samples) fits in 32 bits, in which the compiler sums several samples at a time.
+#[inline(always)]
+fn row_sse(a: &[u8], b: &[u8]) -> u64 {
+    let squares = a.iter().zip(b).map(|(&a, &b)| {
+        let diff = i32::from(a) - i32::from(b);
+        (diff * diff) as u32
+    });
+    u64::from(squares.sum::<u32>())
+}
+
 /// Internal helper for block sse.
+#[inline]
 pub(super) fn block_sse(
     source: &[u8],
     source_stride: usize,
@@ -970,10 +987,7 @@ pub(super) fn block_sse(
     for row in 0..height {
         let src_offset = (y + row) * source_stride + x;
         let recon_offset = row * reconstructed_stride;
-        for col in 0..width {
-            let diff = source[src_offset + col] as i32 - reconstructed[recon_offset + col] as i32;
-            sse += (diff * diff) as u64;
-        }
+        sse += row_sse(&source[src_offset..src_offset + width], &reconstructed[recon_offset..recon_offset + width]);
     }
     sse
 }
@@ -991,10 +1005,7 @@ pub(super) fn plane_sse_region(
     for row in 0..height {
         let src_offset = row * source_stride;
         let dec_offset = row * decoded_stride;
-        for col in 0..width {
-            let diff = source[src_offset + col] as i32 - decoded[dec_offset + col] as i32;
-            sse += (diff * diff) as u64;
-        }
+        sse += row_sse(&source[src_offset..src_offset + width], &decoded[dec_offset..dec_offset + width]);
     }
     sse
 }
@@ -1500,5 +1511,37 @@ mod dc_quant_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+
+    /// Row sums equal the sum over the samples, on planes of different strides and up to the widest
+    /// image with the largest differences.
+    #[test]
+    fn squared_differences_equal_the_sum_over_the_samples() {
+        for (width, height) in [(1, 3), (7, 5), (16, 16), (33, 2), (16_383, 2)] {
+            let (a_stride, b_stride) = (width + 5, width + 2);
+            let a: Vec<u8> = (0..a_stride * height).map(|i| (i * 31 % 251) as u8).collect();
+            let b: Vec<u8> = (0..b_stride * height).map(|i| (i * 17 % 256) as u8).collect();
+            let mut expected = 0u64;
+            for row in 0..height {
+                for col in 0..width {
+                    expected += u64::from(a[row * a_stride + col].abs_diff(b[row * b_stride + col])).pow(2);
+                }
+            }
+            assert_eq!(plane_sse_region(&a, a_stride, &b, b_stride, width, height), expected);
+            assert_eq!(block_sse(&a, a_stride, 0, 0, &b, b_stride, width, height), expected);
+        }
+        let (black, white) = (vec![0u8; 16_383], vec![255u8; 16_383]);
+        assert_eq!(plane_sse_region(&black, 16_383, &white, 16_383, 16_383, 1), 16_383 * 255 * 255);
+        // A block inside a plane.
+        let plane: Vec<u8> = (0..=255).collect();
+        assert_eq!(
+            block_sse(&plane, 16, 4, 2, &[30; 16], 4, 4, 4),
+            (0..4).flat_map(|r| (0..4).map(move |c| (16 * (2 + r) + 4 + c - 30i64).pow(2) as u64)).sum::<u64>()
+        );
     }
 }
