@@ -121,6 +121,12 @@ jobs:
         side: ${{ github.event_name == 'pull_request' && fromJSON('["main", "pr"]') || fromJSON('["main"]') }}
     env:
       SIDE: ${{ matrix.side }}
+      # glibc copies and fills large blocks with `rep movsb` and `rep stosb`, of which Callgrind
+      # counts an instruction per byte, or with vectors, depending on the blocks' addresses too: a
+      # 64 KiB tile copied the other way is a step of 60,000 instructions, 2% of a short command.
+      # Without ERMS it always copies with vectors. Set through the runner, which hides the
+      # shell's variables from the benchmarks. It is part of the key of main's saved counts.
+      GUNGRAUN_ENVS: GLIBC_TUNABLES=glibc.cpu.hwcaps=-ERMS
     steps:
       # The commit `ref` names when the workflow runs by hand with it, else the event's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,7 +147,7 @@ jobs:
           path: |
             ${{ runner.temp }}/out/main.json
             ${{ runner.temp }}/out/main.cpu
-          key: bench-main-vector-copies-${{ steps.commit.outputs.sha }}
+          key: bench-main-${{ env.GUNGRAUN_ENVS }}-${{ steps.commit.outputs.sha }}
       - if: steps.saved.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
@@ -198,19 +204,13 @@ jobs:
           awk 'NF == 0 { exit } { print }' /proc/cpuinfo > "$out/$SIDE.cpuinfo"
         env:
           GUNGRAUN: ${{ steps.gungraun.outputs.version }}
-          # glibc copies and fills large blocks with `rep movsb` and `rep stosb`, of which Callgrind
-          # counts an instruction per byte, or with vectors, depending on the blocks' addresses too: a
-          # 64 KiB tile copied the other way is a step of 60,000 instructions, 2% of a short command.
-          # Without ERMS it always copies with vectors. Set through the runner, which hides the
-          # shell's variables from the benchmarks.
-          GUNGRAUN_ENVS: GLIBC_TUNABLES=glibc.cpu.hwcaps=-ERMS
       - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/out/main.json
             ${{ runner.temp }}/out/main.cpu
-          key: bench-main-vector-copies-${{ steps.commit.outputs.sha }}
+          key: bench-main-${{ env.GUNGRAUN_ENVS }}-${{ steps.commit.outputs.sha }}
       # For the comment on a pull request, and for the history on main.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
