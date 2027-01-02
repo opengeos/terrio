@@ -512,7 +512,9 @@ Command-group progress:
     - [x] Items of rasters, as rio-stac creates them, and of point clouds. Done: `terrio stac raster`
       and `terrio stac pointcloud` (Python's `create_stac_raster` and `create_stac_pointcloud`,
       JavaScript's `stacItem`) write STAC 1.1 items with statistics, or from the header alone, local or
-      remote, and on request the projection, raster, EO, pointcloud and classification extensions.
+      remote, and on request the projection, raster, EO, pointcloud and classification extensions. Those
+      of many datasets, read several at a time, are written to one GeoJSON, NDJSON or STAC GeoParquet
+      file, or to a folder.
     - [x] Validation of STAC documents. Done: `terrio stac validate` (Python's `validate_stac`)
       checks items, collections, catalogs and lists of them against the schemas of their STAC
       version and extensions, and that their links exist. It needs the optional `stac-validate` feature.

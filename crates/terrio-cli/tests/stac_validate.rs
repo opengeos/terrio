@@ -234,6 +234,35 @@ fn several_inputs_and_wildcards() {
 }
 
 #[test]
+fn written_lists_of_items_are_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    item(d);
+    std::fs::copy(d.join("a.tif"), d.join("b.tif")).unwrap();
+    let ok = |args: &[&str]| {
+        let out = run(d, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let write = |output: &str, options: &[&str]| ok(&[&["stac", "raster", "*.tif", "-o", output], options].concat());
+    for output in ["x.parquet", "x.ndjson", "x.geojson"] {
+        write(output, &["-d", "2024-06-01", "--with-proj", "--with-raster", "--with-eo"]);
+        assert!(ok(&["stac", "validate", output, "--check-links"]).contains("ItemCollection of 2, 2 links exist"));
+    }
+    write("items/", &["-d", "2024-06-01"]);
+    assert!(ok(&["stac", "validate", "items/*.json", "--check-links"]).contains("2 of 2 valid"));
+    // A property that its schema refuses is found in the row or line that has it.
+    for output in ["bad.parquet", "bad.ndjson"] {
+        write(output, &["-d", "2024-06-01", "-p", "gsd=-1"]);
+        let out = run(d, &["stac", "validate", output]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.code() == Some(1) && text.contains("features[1].properties.gsd"), "{text}");
+    }
+    write("i.parquet", &["--start-datetime", "2024-01-01", "--end-datetime", "2024-02-01"]);
+    ok(&["stac", "validate", "i.parquet"]);
+}
+
+#[test]
 fn mcp_calls_read_only_the_document_and_do_not_quote_it() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

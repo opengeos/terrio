@@ -3,6 +3,7 @@
 import http.server
 import json
 import threading
+from collections import UserList
 
 import numpy as np
 import pytest
@@ -192,3 +193,66 @@ def test_item_of_a_point_cloud(tmp_path):
         assert terrio.validate_stac(classified)["valid"]
     plain = terrio.create_stac_pointcloud(path, datetime="2024-06-01")
     assert list(plain["properties"]) == ["datetime"]
+
+
+def test_items_of_a_list(raster, tmp_path):
+    paths = [tmp_path / "a.tif", tmp_path / "b.tif"]
+    for path in paths:
+        raster.write(str(path))
+    items = terrio.create_stac_raster(paths, datetime="2024-06-01")
+    assert items["type"] == "FeatureCollection"
+    assert [item["id"] for item in items["features"]] == ["a", "b"]
+    for name in ("x.geojson", "x.ndjson", "x.parquet"):
+        written = terrio.create_stac_raster(paths, tmp_path / name, datetime="2024-06-01")
+        assert written["features"][1]["assets"]["data"]["href"] == "./b.tif"
+    assert json.loads((tmp_path / "x.geojson").read_text()) == written
+    lines = (tmp_path / "x.ndjson").read_text().splitlines()
+    assert [json.loads(line) for line in lines] == written["features"]
+    assert len(terrio.open_vector(str(tmp_path / "x.parquet"))[0]) == 2
+    terrio.create_stac_raster(
+        paths, tmp_path / "items", format="folder", jobs=1, datetime="2024-06-01"
+    )
+    assert sorted(p.name for p in (tmp_path / "items").iterdir()) == ["a.json", "b.json"]
+
+    web = terrio.create_stac_raster(
+        paths, tmp_path / "web.ndjson", datetime="2024-06-01", asset_base_url="https://a.com/dems/"
+    )
+    assert web["features"][1]["assets"]["data"]["href"] == "https://a.com/dems/b.tif"
+
+    # What is returned is what is written, of one path too.
+    one = terrio.create_stac_raster(
+        paths[0], tmp_path / "one.json", format="geojson", datetime="2024-06-01"
+    )
+    assert one["type"] == "FeatureCollection"
+    assert json.loads((tmp_path / "one.json").read_text()) == one
+
+    # Any sequence is a list of paths, and text is one path.
+    same = terrio.create_stac_raster(UserList(paths), datetime="2024-06-01")
+    assert same == items
+    assert terrio.create_stac_raster(str(paths[0]), datetime="2024-06-01")["type"] == "Feature"
+
+    with pytest.warns(UserWarning, match=r"no item was created of .*missing\.tif"):
+        some = terrio.create_stac_raster([*paths, tmp_path / "missing.tif"], datetime="2024-06-01")
+    assert len(some["features"]) == 2
+    with pytest.raises(terrio.TerrioError):
+        terrio.create_stac_raster([tmp_path / "missing.tif"], datetime="2024-06-01")
+    with pytest.raises(ValueError, match="give dst"):
+        terrio.create_stac_raster(paths, format="ndjson", datetime="2024-06-01")
+    with pytest.raises(ValueError, match="are for paths"):
+        terrio.create_stac_raster(raster, format="ndjson", id="a", datetime="2024-06-01")
+
+
+def test_items_do_not_replace_the_files_of_a_store(raster, tmp_path):
+    store = tmp_path / "zarr.zarr"
+    terrio.write_raster(raster, str(store), driver="Zarr", options={"format": "ZARR_V3"})
+    before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
+    assert store / "zarr.json" in before
+    for src in (store, [store]):
+        for dst in (store, store / "zarr.json"):
+            with pytest.raises(ValueError, match="overwrite the input"):
+                terrio.create_stac_raster(src, dst, datetime="2024-01-01")
+    assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
+    item = terrio.create_stac_raster(
+        store, tmp_path / "items", format="folder", datetime="2024-01-01"
+    )
+    assert item["assets"]["data"]["href"] == "./../zarr.zarr"

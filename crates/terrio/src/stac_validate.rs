@@ -147,8 +147,15 @@ pub fn validate_stac(location: &str, options: &StacValidationOptions) -> Result<
     validate_from(&document, &location, asked, options)
 }
 
-/// A document's JSON, or an ItemCollection of the items of newline-delimited JSON.
+/// A document's JSON, or an ItemCollection of the items of STAC GeoParquet or newline-delimited JSON.
 fn parse(bytes: Vec<u8>) -> std::result::Result<Value, String> {
+    let collection = |items: Vec<Value>| serde_json::json!({ "type": "FeatureCollection", "features": items });
+    if bytes.starts_with(b"PAR1") {
+        #[cfg(feature = "parquet")]
+        return crate::stac_geoparquet::from_bytes(bytes).map(collection).map_err(|e| e.to_string());
+        #[cfg(not(feature = "parquet"))]
+        return Err("STAC GeoParquet needs terrio's 'parquet' feature".into());
+    }
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let mut values = serde_json::Deserializer::from_slice(text).into_iter::<Value>();
     let first = values.next().unwrap_or_else(|| serde_json::from_slice(text)).map_err(|e| e.to_string())?;
@@ -156,7 +163,7 @@ fn parse(bytes: Vec<u8>) -> std::result::Result<Value, String> {
     for value in values {
         items.push(value.map_err(|e| e.to_string())?);
     }
-    Ok(if items.len() == 1 { items.remove(0) } else { serde_json::json!({ "type": "FeatureCollection", "features": items }) })
+    Ok(if items.len() == 1 { items.remove(0) } else { collection(items) })
 }
 
 /// Validates a STAC document in memory. `location` is where it is or will be, from which its

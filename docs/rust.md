@@ -317,6 +317,11 @@ an open `PointCloudReader`. The options' `projection`, `raster`, `eo`, `pointclo
 extensions, which are off by default. See [`terrio stac raster`](cli.md#stac-raster) and
 [`terrio stac pointcloud`](cli.md#stac-pointcloud).
 
+`terrio::stac_items::create_stac_items` returns the items of several datasets, and `write_stac_items` writes
+them to one GeoJSON, NDJSON or STAC GeoParquet file, or to a folder ([the formats](cli.md#stac-outputs)).
+Each also returns the datasets that failed. `StacBatch` sets how many are read at once, the URL of the
+folder they are published in, and a function told of the progress.
+
 With the `stac-validate` feature (off by default), `terrio::stac_validate::validate_stac(path, &options)`
 checks a STAC document against its JSON Schemas, and `validate_stac_document` one in memory, as
 [`terrio stac validate`](cli.md#stac-validate) does. Schemas that are not part of terrio are downloaded only with the option `download_schemas`, and
