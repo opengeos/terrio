@@ -140,7 +140,10 @@ fn the_prefix_opens_and_the_paging_option_applies() {
     assert!(requests.lock().unwrap().iter().all(|query| query.contains("f=pbf")));
     let mut options = terrio::VectorOpenOptions::default();
     options.set("FEATURE_SERVER_PAGING", "NO").unwrap();
+    let _ = terrio::warnings::take();
     assert_eq!(ids(&terrio::open_vector(&format!("{base}/query?f=pbf"), &options).unwrap()), [1, 2]);
+    // The driver reads the option, so nothing says it is ignored.
+    assert_eq!(terrio::warnings::take(), Vec::<String>::new());
 }
 
 #[test]

@@ -290,6 +290,12 @@ class VectorOracleTests(unittest.TestCase):
 
         self.assertEqual(compare(["a", "b", "c"], ["c", "b", "a"]), [])
         self.assertIn("feature 1 has no match", compare(["a", "b", "c"], ["c", "x", "a"])[0])
+        # Every ring of the other layer is checked, those past the limit too.
+        ring = "POLYGON ((0 0,0 1,1 1,0 0))"
+        _ds1, l1 = self._make_layer([ring, "POINT (1 2)"])
+        _ds2, l2 = self._make_layer(["POINT (1 2)", ring.replace("0 0))", "0 0.00000001))")])
+        diffs = gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=1, coord_tol=1e-6)
+        self.assertIn("feature 1", diffs[0])
         # Two equal rows need two matches.
         self.assertIn("feature 1 has no match", compare(["a", "a", "c"], ["c", "b", "a"])[0])
 

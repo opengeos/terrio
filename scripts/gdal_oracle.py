@@ -653,7 +653,7 @@ def compare_vector_layers(
         # A limit samples the expected layer: the features may be anywhere in the other one.
         for idx, af in enumerate(actual):
             ag = af.GetGeometryRef()
-            if check_ring_closure and (max_features is None or idx < max_features):
+            if check_ring_closure:
                 ring_issues = rings_closed(ag)
                 if ring_issues:
                     diffs.append(f"feature {idx} {ring_issues[0]}")

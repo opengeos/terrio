@@ -385,7 +385,8 @@ impl RasterProfile {
     }
 
     /// Derives metadata for a warped/reprojected output: clears source GCPs, geolocation arrays,
-    /// source affine/geotransform flags, `NBITS` packing domains, exact integer nodata, and
+    /// source affine/geotransform flags, every non-default metadata domain (`NBITS` packing
+    /// among them), exact integer nodata, and
     /// stale statistics; drops source `.prj` text when `reprojected` is true; retains color
     /// tables only when `keep_color_table` is true and `out_type` is `U8` or `U16`.
     pub(crate) fn derive_for_warp(&self, out_type: crate::raster::DataType, reprojected: bool, keep_color_table: bool) -> Self {
@@ -414,7 +415,8 @@ impl RasterProfile {
     /// Derives metadata for a pixel data-type cast from `src_type` to `out_type`.
     ///
     /// When the type changes, strips stale statistics, clears color tables (converting
-    /// `Palette` to `Gray`), clears `NBITS` packing domains and exact 64-bit integer nodata,
+    /// `Palette` to `Gray`), clears every non-default metadata domain (`NBITS` packing among
+    /// them) and exact 64-bit integer nodata,
     /// and clears `complex` if `out_type` cannot hold complex components.
     pub(crate) fn derive_for_type_cast(&self, src_type: crate::raster::DataType, out_type: crate::raster::DataType) -> Self {
         use crate::raster::DataType::{F32, F64, I16, I32};
@@ -1065,7 +1067,9 @@ impl VectorOpenOptions {
         if self.gml != Default::default() && driver != Some(VectorDriver::GML) {
             warn("GML");
         }
-        if self.feature_server_paging.is_some() && !matches!(driver, Some(VectorDriver::ESRIJSON | VectorDriver::GeoJSON)) {
+        if self.feature_server_paging.is_some()
+            && !matches!(driver, Some(VectorDriver::ESRIJSON | VectorDriver::ESRIPBF | VectorDriver::GeoJSON))
+        {
             crate::warnings::warn(format!("driver {driver_name} ignores unsupported open option FEATURE_SERVER_PAGING"));
         }
     }
