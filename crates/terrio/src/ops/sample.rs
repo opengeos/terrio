@@ -539,11 +539,12 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
 
         let (bw, bh) = native_block.unwrap_or((cell_w, cell_h));
         // Merge only whole native blocks whose single chunks fit the TIFF chunk limit. A shrunk
-        // cell, or one of an oversized strip, is read as main would read it; merging such cells
-        // can make the row reader's full-width rows cross the limit their separate reads meet.
-        // Sources that forward the merged windows to other rasters answer for those rasters'
-        // limits and refuse to merge what they cannot check.
-        let whole_native_cells = native_block.is_none_or(|block| block == (cell_w, cell_h)) && lazy.native_blocks_within_read_limit();
+        // cell, one of an oversized strip, or a source with no known native grid is read as main
+        // would read it: merging such cells can make the row reader's full-width rows cross the
+        // limit their separate reads meet, or widen a window over chunks no point needs. Sources
+        // that forward the merged windows to other rasters answer for those rasters' limits and
+        // refuse to merge what they cannot check.
+        let whole_native_cells = native_block.is_some_and(|block| block == (cell_w, cell_h)) && lazy.native_blocks_within_read_limit();
         let merged_cells =
             if whole_native_cells { coalesce_cells(cells, max_pixels, (bw, bh), chunk_budget) } else { cells.into_values().collect() };
         let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
