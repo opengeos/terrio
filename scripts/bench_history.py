@@ -11,7 +11,7 @@ This script keeps them on the orphan `bench-data` branch, checked out at `--data
   records, which the dashboard (docs/bench/index.html) reads.
 
 An environment is what changes the counts besides the code: the Rust toolchain, the gungraun and
-Valgrind versions and the CPU flags that run-time dispatch reads and Valgrind shows (such as AVX2).
+Valgrind versions, the glibc tunables and the CPU flags that run-time dispatch reads and Valgrind shows (such as AVX2).
 Counts are compared within an environment. Only the first run of a new one is compared with the
 latest run of another, at higher thresholds: a larger step is reported as a regression that may come
 from the environment, as a new Rust release would else hide what the code did meanwhile. The CPU
@@ -72,7 +72,7 @@ ENVIRONMENT_FACTOR = 2.5
 # CPUID itself, whatever the host has: AVX-512, ADX, FSRM, GFNI, SHA-NI, VAES and VPCLMULQDQ are always
 # absent (3.22 and 3.26), so hosts that differ by these run the same code and count alike.
 DISPATCH_FLAGS = "aes avx avx2 bmi1 bmi2 erms f16c fma lzcnt abm movbe pclmulqdq popcnt sse4_1 sse4_2 ssse3".split()
-ENV_FIELDS = ("rustc", "gungraun", "valgrind", "arch", "cpu_flags")
+ENV_FIELDS = ("rustc", "gungraun", "valgrind", "arch", "glibc_tunables", "cpu_flags")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -89,7 +89,8 @@ def _run(*cmd, cwd=None):
 
 
 def read_env(path):
-    """The `key=value` lines bench.yml writes next to the results (rustc, valgrind, gungraun, arch)."""
+    """The `key=value` lines bench.yml writes next to the results (rustc, valgrind, gungraun, arch,
+    glibc_tunables)."""
     out = {}
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         key, sep, value = line.partition("=")
@@ -132,6 +133,7 @@ def environment(cpuinfo="/proc/cpuinfo", given=None):
         "gungraun": gungraun,
         "valgrind": valgrind.removeprefix("valgrind-") if valgrind else None,
         "arch": given.get("arch") or platform.machine(),
+        "glibc_tunables": given.get("glibc_tunables"),
         "cpu_vendor": vendor,
         "cpu_flags": dispatch_flags(flags),
         "cpu_model": model,

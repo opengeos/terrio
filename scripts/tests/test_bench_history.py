@@ -28,6 +28,7 @@ ENV_A = {
     "valgrind": "3.22.0",
     "arch": "x86_64",
     "cpu_vendor": "AuthenticAMD",
+    "glibc_tunables": "glibc.cpu.hwcaps=-ERMS",
     "cpu_flags": "avx avx2 bmi1 bmi2 fma",
     "cpu_model": "AMD EPYC 7763 64-Core Processor",
 }
@@ -395,12 +396,19 @@ def test_environment_from_cpuinfo(tmp_path):
     )
     tools = tmp_path / "main.env"
     tools.write_text("rustc=rustc 1.92.0 (ded5c06cf 2025-12-08)\nvalgrind=valgrind-3.22.0\ngungraun=0.20.1\narch=x86_64\n", encoding="utf-8")
+    without_tunables = bh.environment(cpuinfo, bh.read_env(tools))
+    with tools.open("a", encoding="utf-8") as f:
+        f.write("glibc_tunables=glibc.cpu.hwcaps=-ERMS\n")
     env = bh.environment(cpuinfo, bh.read_env(tools))
     assert env["cpu_flags"] == "avx avx2 bmi2 fma sse4_2"  # dispatch flags Valgrind shows only
     assert env["valgrind"] == "3.22.0" and env["rustc"].startswith("rustc 1.92.0")
     # The model is recorded but does not split environments.
     assert bh.env_key({**env, "cpu_model": "AMD EPYC 9V74"}) == bh.env_key(env)
     assert bh.env_key({**env, "cpu_flags": "avx"}) != bh.env_key(env)
+    # glibc's way of copying changes the counts: runs with and without it are not one environment.
+    assert env["glibc_tunables"] == "glibc.cpu.hwcaps=-ERMS"
+    assert bh.env_key(without_tunables) != bh.env_key(env)
+    assert bh.env_changes(without_tunables, env) == "glibc_tunables ? → glibc.cpu.hwcaps=-ERMS"
 
 
 def git(repo, *args):

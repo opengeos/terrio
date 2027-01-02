@@ -1793,6 +1793,11 @@ cargo bench -p terrio --bench instructions -- --baseline=main        # on the br
 cargo bench -p terrio-cli --bench commands                           # the commands, likewise
 ```
 
+The workflow sets `GUNGRAUN_ENVS=GLIBC_TUNABLES=glibc.cpu.hwcaps=-ERMS`; set it too for counts that
+compare with its own. glibc copies a large block with `rep movsb`, of which Callgrind counts an
+instruction per byte, or with vectors, depending on the addresses too: without the setting, a tile of
+64 KiB copied the other way adds or removes about 60,000 instructions, 2% of a short command.
+
 Instructions are not time: memory stalls, SIMD width and contention are not counted. Confirm a
 flagged change with a timing on real data before acting on it.
 
@@ -1810,7 +1815,7 @@ and `issues: write` and runs only on the schedule or by hand on main, runs
   rebuilds `history.json`, every record in the order of main's first-parent history, with the
   release tags. A commit already recorded in that environment keeps its first record.
 - **Environment.** The Rust toolchain (`rustc -V`), the gungraun and Valgrind versions, the
-  architecture, and the CPU flags run-time dispatch reads (AVX2, BMI2, FMA, ERMS...; AVX-512,
+  architecture, the glibc tunables, and the CPU flags run-time dispatch reads (AVX2, BMI2, FMA, ERMS...; AVX-512,
   GFNI, VAES, SHA-NI and others are left out, as Valgrind hides them from the program). Any of
   these changes the counts without the code changing. The CPU vendor and model are recorded and
   shown, but runners of one feature set count alike, since Callgrind simulates fixed caches (an
