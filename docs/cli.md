@@ -482,14 +482,86 @@ mask-report difference.
 ## stac
 
 `terrio stac` creates the [STAC](https://stacspec.org) 1.1 Items of [rasters](#stac-raster) and
-[point clouds](#stac-pointcloud), one at a time, and [validates](#stac-validate) items, collections and
-catalogs.
+[point clouds](#stac-pointcloud), in [several formats](#stac-outputs), and [validates](#stac-validate)
+items, collections and catalogs.
+
+### STAC outputs
+
+`stac raster` and `stac pointcloud` describe one dataset or many: several paths or URLs, wildcards, or
+a text file of them (`@tiles.txt`). The output's name gives its format, or `--format` does:
+
+| Output | `--format` | What is written |
+| --- | --- | --- |
+| `a.json`, `a.geojson` of one dataset | `item` | The item |
+| `a.json`, `a.geojson` of several | `geojson` | An ItemCollection: all items in one GeoJSON file, for a GIS |
+| `a.ndjson`, `a.jsonl`, `a.geojsonl` | `ndjson` | An item per line, for loading into a STAC API (pgstac) |
+| `a.parquet`, `a.geoparquet` | `parquet` | [STAC GeoParquet](https://github.com/radiantearth/stac-geoparquet-spec) 1.1, for DuckDB, GeoPandas and large catalogs |
+| `items/`, or an existing folder | `folder` | A `.json` file per item, named by its id |
+
+```sh
+terrio stac raster 'dems/*.tif' -o dems.parquet --datetime 2026-01-01 --with-proj
+terrio stac pointcloud @tiles.txt -o tiles.ndjson --with-pointcloud
+terrio stac raster dems/a.tif dems/b.tif -o items/
+terrio stac raster 'dems/*.tif' -o dems.parquet --asset-base-url https://example.com/dems/
+```
+
+- Options such as `--datetime` apply to every item; `--id` and `--asset-href` are for one dataset.
+- `--asset-base-url URL` links each asset to that folder and its file name, instead of the local file: for
+  items made from local copies of files that are, or will be, published.
+- A dataset that cannot be described does not keep the others from being written: it is listed at the end,
+  and the exit status is 1. Nothing is written when all fail. A folder that is written again keeps the item
+  that such a dataset had there.
+- An output in a dataset that is a folder, such as a Zarr store, is refused, as it could replace the
+  store's own files.
+- A wildcard or list makes a collection even when it names one dataset. Without `-o`, the ItemCollection,
+  or with `--format ndjson` its lines, are printed.
+- A GeoParquet column has one type. Where the units of `proj:projjson` are names (`"degree"`) and objects,
+  all are written as objects, which is the same CRS.
+- STAC GeoParquet has a row per item, with its properties as columns, its times as timestamps, and its
+  assets and links as nested columns. A field that only some of the items have is null for the others:
+  `stac validate` takes it as absent, and other readers can give it as null.
+  The STAC Collection is not included in the file.
+- A GeoParquet field with values of several types is written as text, with a warning. Where the `nodata` of
+  some rasters is `-9999` and of others `"nan"`, the numbers become `"-9999.0"`, which `stac validate` and
+  some readers refuse: write such rasters to separate files, or use another format. Objects without any
+  field are also written as text. Integers beside fractional numbers are written as floating-point
+  numbers, or as text where one is past 2^53, which these cannot hold.
+- Times in GeoParquet are UTC with microseconds: other offsets are converted, a date is its midnight, and
+  further decimals are dropped. `proj:geometry` is WKB.
+- A GeoParquet file with items across the antimeridian does not declare its bounding boxes as a `covering`,
+  which would make readers that filter by area skip them. They compare the geometries instead.
+
+#### Speed and memory
+
+`--jobs N` (`-j N`) sets how many datasets are read at once. The items and their order are the same at
+any setting. On a terminal, a count of the datasets done is shown.
+
+| Read | Default jobs | Memory to allow per job |
+| --- | --- | --- |
+| Headers only (`--stats none`, or point clouds without `--with-pointcloud` or `--with-classification`) | 8 | 0.1 GB |
+| Every pixel of tiled GeoTIFFs | 8, or the cores if fewer | 0.25 GB |
+| Every point (`--with-pointcloud`, `--with-classification`) of LAS, LAZ, COPC or PLY files | one per core | 0.25 GB |
+| Every point of E57 files | 1 | the size of the file |
+
+These figures include reading every point or pixel for the statistics. LAZ files are read in pieces, on
+one core each, so memory does not grow with their size: tiles of 81 to
+210 MB (12 to 29 million points) each took 5 to 12 seconds and at most 0.1 GB, or 0.15 GB for a remote
+COPC file. On a 24-core computer, 24 tiles of 81 MB took 30 seconds with `-j 4` and 7 seconds with
+`-j 24`, which used 1.3 GB in all. The memory above leaves room for denser files.
+
+- Lower `--jobs` to leave cores for other programs, or for files on a hard disk or a slow network drive,
+  which are read faster a few at a time. `--threads N` limits the cores that they share, and the
+  default jobs that follow the cores, but not the datasets read at once otherwise: each can use one more.
+- A remote LAS or LAZ file that is not COPC is first downloaded to the temporary folder: allow disk space
+  for one per job.
+- Rasters in formats that are not read in pieces, such as PNG, take the memory of all their pixels.
 
 ### stac pointcloud
 
 ```sh
 terrio stac pointcloud tile.copc.laz                                  # print it
 terrio stac pointcloud tile.laz -o items/tile.json --with-pointcloud --with-proj   # beside the data
+terrio stac pointcloud 'tiles/*.laz' -o tiles.parquet --with-pointcloud  # many, as STAC GeoParquet
 terrio stac pointcloud https://example.com/tile.copc.laz --datetime 2024-06-01 \
   --collection lidar --collection-url ../collection.json
 ```
@@ -566,8 +638,8 @@ does not say which was used. A raster of at most 1024 x 1024 pixels is always re
   then add one time that stands for it, such as the middle of a flight season; otherwise the item's
   `datetime` is null. A date is its midnight, UTC, so an interval that includes the last day ends at
   `2024-06-30T23:59:59Z`.
-- `--output`/`-o` writes the item, linking a local dataset relative to it; `--overwrite` replaces an
-  existing file. `--asset-href` gives another link. Without it, the location is written as given, the
+- `--output`/`-o` writes the item or [items](#stac-outputs), linking a local dataset relative to it;
+  `--overwrite` replaces an existing file. `--asset-href` gives another link. Without it, the location is written as given, the
   query of a signed URL included, with a warning since it may hold an access token.
 - `--id` (by default the file name without its extension), `--asset-name` (`data`), `--asset-role`
   (`data`), `--asset-media-type` (by default the format's; COGs are recognized), `--collection`,
@@ -619,7 +691,8 @@ be read.
   schemas; those set for a URL prefix are sent there. Schemas are never read from local files.
   `--check-links` does not turn this on, nor does this turn on `--check-links`.
 - Inputs can have wildcards or be listed in a file, `@items.txt`, as for [`warp`](#warp).
-- Newline-delimited JSON is validated as a list of its items.
+- Newline-delimited JSON and STAC GeoParquet are validated as lists of their items. Fields that are null in
+  a GeoParquet file are taken as absent.
 - `--check-links` also checks that each asset and link exists, local or remote; of a remote
   file, one byte is read.
   Links that are templates or need a request other than `GET`, such as a `POST` search, are passed over;
@@ -866,6 +939,7 @@ writes none, with a warning).
 | `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
 | `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=YES\|NO\|AUTO`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES=AUTO\|NO\|YES\|ONLY` and `GEOPARQUET_VERSION=AUTO\|1.1\|2.0` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
 | `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; COG: `LEVEL`; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
+| `--metadata KEY=VALUE`, `--mo KEY=VALUE` | GeoTIFF/COG rasters | Dataset metadata items set over the raster's own (`gdal_translate -mo`; repeatable, last value wins; `AREA_OR_POINT` sets the raster type) |
 | `--minzoom N`, `--maxzoom N` | both | Zoom levels of PMTiles, MBTiles and MVT outputs |
 | `--kmz-resource PATH[=FILE]` | vectors | Pack an icon or companion file into a KMZ archive |
 | `--cityjson-version 1.1\|2.0` | vectors | CityJSON output version (default `2.0`) |
@@ -1291,8 +1365,8 @@ terrio translate INPUT OUTPUT [options]
 
 `--srcwin`, `--projwin` (+ `--projwin-srs`), `-b` (repeatable), `--ot`, `--scale [SRC_MIN SRC_MAX
 [DST_MIN DST_MAX]]`, `--exponent`, `--outsize W H` (pixels or `%`), `--tr`, `-r`, `--overview`
-(`--ovr`), `--a-nodata`, `--a-srs`, `--a-ullr`, and the output format options. Type conversion
-rounds and clamps as GDAL does.
+(`--ovr`), `--a-nodata`, `--a-srs`, `--a-ullr`, `--metadata` (`--mo`, repeatable), and the output
+format options. Type conversion rounds and clamps as GDAL does.
 
 The input's dataset metadata items (its default domain) are copied to outputs that can store them
 (GeoTIFF's `GDAL_METADATA` tag, a PAM `.aux.xml` sidecar, and so on), as `gdal_translate` copies
@@ -1307,7 +1381,9 @@ values, the grid, the bands or the georeferencing, and `--overview AUTO` or `AUT
 level, `gdal_translate` takes the items from the overview's own dataset where the format has one
 (a GeoTIFF overview lists little more than `AREA_OR_POINT`); `translate` copies the input's.
 `gdal_translate` has no option to leave the items out (`-nomd` is `gdalwarp`'s), so neither has
-`translate`. Band descriptions and band items are copied
+`translate`. `--metadata KEY=VALUE` (`--mo`, repeatable, shared across GeoTIFF and COG raster
+outputs) adds or replaces dataset metadata items over the raster's own, with the last value winning
+for duplicate keys and `AREA_OR_POINT` setting the raster type. Band descriptions and band items are copied
 as before; band `STATISTICS_*` items are dropped when the values or the grid change.
 
 A window read at its own size is copied pixel for pixel only on whole-pixel offsets, or by
@@ -5122,7 +5198,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.69"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.71"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

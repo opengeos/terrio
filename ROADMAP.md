@@ -512,7 +512,9 @@ Command-group progress:
     - [x] Items of rasters, as rio-stac creates them, and of point clouds. Done: `terrio stac raster`
       and `terrio stac pointcloud` (Python's `create_stac_raster` and `create_stac_pointcloud`,
       JavaScript's `stacItem`) write STAC 1.1 items with statistics, or from the header alone, local or
-      remote, and on request the projection, raster, EO, pointcloud and classification extensions.
+      remote, and on request the projection, raster, EO, pointcloud and classification extensions. Those
+      of many datasets, read several at a time, are written to one GeoJSON, NDJSON or STAC GeoParquet
+      file, or to a folder.
     - [x] Validation of STAC documents. Done: `terrio stac validate` (Python's `validate_stac`)
       checks items, collections, catalogs and lists of them against the schemas of their STAC
       version and extensions, and that their links exist. It needs the optional `stac-validate` feature.
@@ -818,7 +820,7 @@ WebAssembly (the `terrio-js` npm package):
       and copied by GDAL 3.13.3 on real rasters (the `cog-area-matched` conformance suite) and
       by GDAL 3.12.2 through rasterio (`python/tests/test_cog_area_matched.py`).
 - [ ] Streamed and bounded-memory writing of area-matched overviews.
-- [ ] Dataset metadata items on raster writes in the CLI and MCP, as `gdal_translate -mo` sets
+- [x] Dataset metadata items on raster writes in the CLI and MCP, as `gdal_translate -mo` sets
       them. Rust (`RasterWriteOptions::metadata`), Python (`Raster.write(metadata=)`) and
       JavaScript (`toBytes`'s `metadata`) take them since
       [#1268](https://github.com/opengeos/terrio/pull/1268).

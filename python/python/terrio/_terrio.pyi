@@ -2926,9 +2926,11 @@ def refresh_overviews(
     ignore_cog_layout_break: bool = False,
 ) -> list[tuple[int, int]]: ...
 def create_stac_pointcloud(
-    src: str | os.PathLike[str],
+    src: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     dst: str | os.PathLike[str] | None = None,
     *,
+    format: Literal["item", "geojson", "ndjson", "parquet", "folder"] | None = None,
+    jobs: int | None = None,
     id: str | None = None,
     datetime: str | None = None,
     start_datetime: str | None = None,
@@ -2943,6 +2945,7 @@ def create_stac_pointcloud(
     extensions: Sequence[str] | None = None,
     asset_name: str = "data",
     asset_href: str | None = None,
+    asset_base_url: str | None = None,
     asset_media_type: str | None = None,
     asset_roles: Sequence[str] | None = None,
     stats: Literal["exact", "none"] = "exact",
@@ -2950,9 +2953,11 @@ def create_stac_pointcloud(
     geom_precision: int | None = None,
 ) -> dict[str, Any]: ...
 def create_stac_raster(
-    src: str | os.PathLike[str] | Raster,
+    src: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | Raster,
     dst: str | os.PathLike[str] | None = None,
     *,
+    format: Literal["item", "geojson", "ndjson", "parquet", "folder"] | None = None,
+    jobs: int | None = None,
     id: str | None = None,
     datetime: str | None = None,
     start_datetime: str | None = None,
@@ -2967,6 +2972,7 @@ def create_stac_raster(
     extensions: Sequence[str] | None = None,
     asset_name: str = "data",
     asset_href: str | None = None,
+    asset_base_url: str | None = None,
     asset_media_type: str | None = None,
     asset_roles: Sequence[str] | None = None,
     stats: Literal["exact", "sample", "none"] = "exact",

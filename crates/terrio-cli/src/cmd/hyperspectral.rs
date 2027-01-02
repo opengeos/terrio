@@ -141,6 +141,10 @@ pub struct ExportArgs {
     /// GeoTIFF/COG compression: NONE, LZW, DEFLATE, PACKBITS or ZSTD.
     #[arg(long)]
     compress: Option<String>,
+    /// A dataset metadata item `KEY=VALUE`, set over the output's own (`gdal_translate -mo`;
+    /// repeatable, GeoTIFF and COG).
+    #[arg(long, visible_alias = "mo", value_name = "KEY=VALUE")]
+    metadata: Vec<String>,
 }
 
 fn invalid(msg: impl std::fmt::Display) -> Error {
@@ -236,6 +240,7 @@ pub fn extract(args: ExtractArgs) -> Result<()> {
 
 /// Runs `terrio hsexport`.
 pub fn export(args: ExportArgs) -> Result<()> {
+    let metadata = terrio::ops::vector_edit::parse_metadata_items(&args.metadata)?;
     let mut cube = hyperspectral::open(&args.input, &args.open.to_options()?)?;
     cube = apply_spectral_selection(cube, &args.wavelengths, args.wavelength_range.as_deref(), &args.bands, &args.method)?;
     if let Some(bbox) = &args.bbox {
@@ -247,15 +252,25 @@ pub fn export(args: ExportArgs) -> Result<()> {
     let ext = std::path::Path::new(&args.output).extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase());
 
     match fmt.as_deref().or(ext.as_deref()) {
-        Some("nc" | "nc4" | "netcdf") => cube.write_netcdf(&args.output),
-        Some("zarr") => cube.write_zarr(&args.output),
+        Some("nc" | "nc4" | "netcdf") => {
+            if !metadata.is_empty() {
+                return Err(Error::Unsupported("metadata items are written to GeoTIFF and COG files, not NetCDF exports".into()));
+            }
+            cube.write_netcdf(&args.output)
+        }
+        Some("zarr") => {
+            if !metadata.is_empty() {
+                return Err(Error::Unsupported("metadata items are written to GeoTIFF and COG files, not Zarr exports".into()));
+            }
+            cube.write_zarr(&args.output)
+        }
         other => {
             let driver = match other {
                 Some("cog") => Some(RasterDriver::Cog),
                 Some("gtiff" | "tif" | "tiff") | None => None,
                 Some(name) => Some(RasterDriver::from_name(name).ok_or_else(|| invalid(format!("unknown output format '{name}'")))?),
             };
-            let opts = RasterWriteOptions { driver, compression: args.compress, ..Default::default() };
+            let opts = RasterWriteOptions { driver, compression: args.compress, metadata, ..Default::default() };
             cube.write_raster(&args.output, &opts)
         }
     }

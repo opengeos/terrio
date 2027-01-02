@@ -337,7 +337,7 @@ jobs:
       - run: cargo nextest run -p terrio --features ndarray --test ndarray --test float_reads --no-fail-fast
       # The `stac-validate` feature, off by default, in the library, command line and Python module.
       - run: cargo clippy -p terrio -p terrio-cli -p terrio-py --features stac-validate --lib --test stac_validate -- -D warnings
-      - run: cargo nextest run -p terrio -p terrio-cli --features stac-validate --lib --test stac_validate -E 'test(/^stac_validate::/) | binary(stac_validate)' --no-fail-fast
+      - run: cargo nextest run -p terrio -p terrio-cli --features stac-validate --lib --test stac_validate -E 'test(/^stac_(validate|geoparquet)::/) | binary(stac_validate)' --no-fail-fast
       - name: Disk use of the build
         if: always()
         run: |

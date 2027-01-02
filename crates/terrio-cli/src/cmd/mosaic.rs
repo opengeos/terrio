@@ -86,6 +86,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         // The inputs read by windows where they can be.
         return super::quiet_write(output, || mosaic_to_path(inputs, &o, output, &a.out.options()?));
     }
+    a.out.refuse_metadata_for_vrt()?;
     // The XML would replace the pixels of a source it names.
     if terrio::ops::overwrites(output, inputs) {
         return Err(terrio::Error::InvalidArgument("a virtual mosaic cannot overwrite one of its sources".into()));

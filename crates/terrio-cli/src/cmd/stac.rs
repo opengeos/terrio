@@ -3,13 +3,12 @@
 //     rio_stac/scripts/cli.py
 // No code is translated from these sources.
 
-//! `terrio stac`: the STAC Item of a raster, as `rio stac` creates it, and of a point cloud, and the
+//! `terrio stac`: the STAC Items of rasters, as `rio stac` creates them, and of point clouds, and the
 //! validation of STAC documents (`stac_validate.rs`).
 
-use serde_json::Value;
-use terrio::stac_item::{
-    ItemStatistics, StacItemOptions, create_stac_pointcloud, create_stac_raster, write_stac_pointcloud, write_stac_raster,
-};
+use std::io::IsTerminal;
+use terrio::stac_item::{ItemStatistics, StacItemOptions};
+use terrio::stac_items::{StacBatch, StacDataset, StacItems, StacItemsFormat, create_stac_items, write_stac_items};
 use terrio::{Error, Result};
 
 #[derive(clap::Args)]
@@ -21,19 +20,20 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 #[command(defer = true, next_display_order = None)]
 enum Command {
-    /// Create the STAC Item of a point cloud.
+    /// Create the STAC Items of point clouds.
     ///
-    /// Describes its footprint and date in STAC 1.1, from its header. `--with-pointcloud` adds the
+    /// Describes each item's footprint and date in STAC 1.1, from its header. `--with-pointcloud` adds the
     /// point count, dimensions and statistics, `--with-classification` the points of each class,
-    /// `--with-proj` the CRS. Prints the item, or writes it with `-o`.
+    /// `--with-proj` the CRS. Prints the items, or writes them with `-o` as GeoJSON, NDJSON, STAC
+    /// GeoParquet or a folder.
     #[command(name = "pointcloud")]
     PointCloud(PointCloudArgs),
-    /// Create the STAC Item of a raster (like rio stac).
+    /// Create the STAC Items of rasters (like rio stac).
     ///
-    /// Describes its footprint, date and bands, with their statistics, in STAC 1.1. `--with-proj`,
+    /// Describes each item's footprint, date and bands, with their statistics, in STAC 1.1. `--with-proj`,
     /// `--with-raster` and `--with-eo` add extensions. `--stats sample` estimates the statistics from
     /// a small overview or from blocks spread over the raster, `--stats none` reads only the header.
-    /// Prints the item, or writes it with `-o`.
+    /// Prints the items, or writes them with `-o` as GeoJSON, NDJSON, STAC GeoParquet or a folder.
     Raster(RasterArgs),
     /// Validate STAC items, collections and catalogs.
     ///
@@ -94,8 +94,10 @@ impl From<PointStats> for ItemStatistics {
 
 #[derive(clap::Args)]
 struct RasterArgs {
-    /// The raster to describe: a path, URL or cloud object.
-    input: String,
+    /// The rasters to describe: paths, URLs or cloud objects. A local file name can have the
+    /// wildcards * and ?, and @FILE reads the inputs from a text file, one per line.
+    #[arg(required = true)]
+    inputs: Vec<String>,
     /// When the data were acquired: a date-time, a date, or START/END; UTC without an offset. By
     /// default, the file's ACQUISITIONDATETIME or TIFFTAG_DATETIME.
     #[arg(long, short = 'd', value_name = "DATETIME")]
@@ -115,8 +117,11 @@ struct RasterArgs {
 
 #[derive(clap::Args)]
 struct PointCloudArgs {
-    /// The point cloud (LAS, LAZ, COPC, EPT, PLY, E57) to describe: a path, URL or cloud object.
-    input: String,
+    /// The point clouds (LAS, LAZ, COPC, EPT, PLY, E57) to describe: paths, URLs or cloud objects. A
+    /// local file name can have the wildcards * and ?, and @FILE reads the inputs from a text file,
+    /// one per line.
+    #[arg(required = true)]
+    inputs: Vec<String>,
     /// When the data were acquired: a date-time, a date, or START/END; UTC without an offset. By
     /// default, the GPS times of the points when they are dates, else the header's creation date.
     /// Without statistics, only a COPC header gives the times of the points.
@@ -138,6 +143,32 @@ struct PointCloudArgs {
     item: ItemArgs,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Format {
+    /// One item, as JSON.
+    Item,
+    /// An ItemCollection: all items in one GeoJSON file.
+    Geojson,
+    /// An item per line, for loading into a STAC API (pgstac).
+    Ndjson,
+    /// STAC GeoParquet: a row per item.
+    Parquet,
+    /// A folder with a JSON file per item, named by its id.
+    Folder,
+}
+
+impl From<Format> for StacItemsFormat {
+    fn from(f: Format) -> Self {
+        match f {
+            Format::Item => Self::Item,
+            Format::Geojson => Self::GeoJson,
+            Format::Ndjson => Self::NdJson,
+            Format::Parquet => Self::GeoParquet,
+            Format::Folder => Self::Folder,
+        }
+    }
+}
+
 // The options of any item.
 #[derive(clap::Args)]
 struct ItemArgs {
@@ -148,10 +179,18 @@ struct ItemArgs {
     /// The end of that interval. A date is its midnight, UTC, at which the day starts.
     #[arg(long, value_name = "DATETIME", requires = "start_datetime")]
     end_datetime: Option<String>,
-    /// The local file to write the item to. A local dataset is linked relative to it. By default,
-    /// the item is printed.
+    /// The local file or folder to write to. Local datasets are linked relative to it. By default,
+    /// the item, or an ItemCollection of several, is printed.
     #[arg(short = 'o', long)]
     output: Option<String>,
+    /// The output's format. By default, that of its name: .json or .geojson, .ndjson, .parquet, or a
+    /// folder (ending with /).
+    #[arg(short = 'f', long, value_enum)]
+    format: Option<Format>,
+    /// Datasets to read at once. By default up to 8, or for the statistics of point clouds one per
+    /// core (E57 files, which are held in memory, one at a time).
+    #[arg(short = 'j', long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1024))]
+    jobs: Option<u32>,
     /// Replace an existing output.
     #[arg(long, requires = "output")]
     overwrite: bool,
@@ -184,6 +223,10 @@ struct ItemArgs {
     /// included.
     #[arg(long, value_name = "HREF")]
     asset_href: Option<String>,
+    /// The URL of the folder the datasets are, or will be, published in: each asset links to it and
+    /// its file name. For local copies, of one dataset or many.
+    #[arg(long, value_name = "URL", conflicts_with = "asset_href")]
+    asset_base_url: Option<String>,
     /// The asset's media type. By default, that of the dataset's format.
     #[arg(long, value_name = "TYPE")]
     asset_media_type: Option<String>,
@@ -199,13 +242,10 @@ struct ItemArgs {
     geom_precision: Option<u8>,
 }
 
-type Create = fn(&str, &StacItemOptions) -> Result<Value>;
-type Write = fn(&str, &str, &StacItemOptions) -> Result<Value>;
-
 fn run_raster(a: RasterArgs) -> Result<()> {
     let options =
         StacItemOptions { datetime: a.datetime, statistics: a.stats.into(), raster: a.with_raster, eo: a.with_eo, ..Default::default() };
-    create_item(&a.input, options, a.item, create_stac_raster, write_stac_raster)
+    create_items(a.inputs, options, a.item, StacDataset::Raster)
 }
 
 fn run_pointcloud(a: PointCloudArgs) -> Result<()> {
@@ -219,11 +259,15 @@ fn run_pointcloud(a: PointCloudArgs) -> Result<()> {
         classification: a.with_classification,
         ..Default::default()
     };
-    create_item(&a.input, options, a.item, create_stac_pointcloud, write_stac_pointcloud)
+    create_items(a.inputs, options, a.item, StacDataset::PointCloud)
 }
 
-/// Creates or writes the item with the options of its kind of data, `kind`, and those of any item.
-fn create_item(input: &str, kind: StacItemOptions, a: ItemArgs, create: Create, write: Write) -> Result<()> {
+/// Creates or writes the items with the options of their kind of data, `kind`, and those of any item.
+fn create_items(given: Vec<String>, kind: StacItemOptions, a: ItemArgs, dataset: StacDataset) -> Result<()> {
+    let inputs = super::expand_file_lists(&given)?;
+    // A pattern or list that names one dataset still makes a collection.
+    let several = inputs.len() > 1 || inputs != given;
+    let format = a.format.map(StacItemsFormat::from);
     let mut properties = serde_json::Map::new();
     for property in &a.properties {
         let (name, value) = property
@@ -250,17 +294,61 @@ fn create_item(input: &str, kind: StacItemOptions, a: ItemArgs, create: Create, 
         precision: a.geom_precision,
         ..kind
     };
-    // Written to standard output, the item is in no folder that its links could be relative to.
-    let Some(output) = a.output.filter(|output| !super::writes_stdout(output)) else {
-        let item = super::quiet(|| create(input, &options))?;
-        println!("{}", serde_json::to_string_pretty(&item).map_err(|e| Error::InvalidData(e.to_string()))?);
-        return Ok(());
+    let jobs = a.jobs.and_then(|n| std::num::NonZeroUsize::new(n as usize));
+    // A count of the datasets done, on a terminal, over itself at most ten times a second.
+    let shown = std::sync::Mutex::new(None::<(usize, std::time::Instant)>);
+    let show = |done: usize, of: usize| {
+        let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+        // Threads can come here in another order than they were counted.
+        if shown.is_none_or(|(last, t)| done > last && (done == of || t.elapsed().as_millis() >= 100)) {
+            *shown = Some((done, std::time::Instant::now()));
+            eprint!("\r{done} of {of}");
+            if done == of {
+                // Clears the count, for what follows.
+                eprint!("\r{:40}\r", "");
+            }
+        }
     };
-    if !a.overwrite && std::path::Path::new(&output).exists() {
-        let shown = terrio::vfs::shown_local_path(&output);
-        return Err(Error::InvalidArgument(format!("'{shown}' already exists: give --overwrite to replace it")));
+    let progress: Option<&(dyn Fn(usize, usize) + Sync)> = (inputs.len() > 1 && std::io::stderr().is_terminal()).then_some(&show);
+    let batch = StacBatch { jobs, asset_base_url: a.asset_base_url.as_deref(), progress };
+    // Written to standard output, the items are in no folder that their links could be relative to.
+    let output = a.output.as_ref().filter(|output| !super::writes_stdout(output));
+    let made = match output {
+        Some(output) => {
+            let format = format.map_or_else(|| StacItemsFormat::from_output(output, several), Ok)?;
+            super::quiet(|| write_stac_items(&inputs, output, dataset, Some(format), a.overwrite, &batch, &options))?
+        }
+        None if matches!(format, Some(StacItemsFormat::GeoParquet | StacItemsFormat::Folder)) => {
+            return Err(Error::InvalidArgument("this format is not printed: give a file or folder as --output".into()));
+        }
+        None if several && format == Some(StacItemsFormat::Item) => {
+            return Err(Error::InvalidArgument("the format 'item' is for one dataset: use geojson for several".into()));
+        }
+        None => super::quiet(|| create_stac_items(&inputs, dataset, &batch, &options))?,
+    };
+    let StacItems { items, mut failures } = made;
+    // The one dataset's error is the command's.
+    if !several && let Some(failure) = failures.pop() {
+        return Err(failure.error);
     }
-    super::quiet(|| write(input, &output, &options))?;
-    println!("wrote {output}");
+    match output {
+        Some(_) if items.is_empty() => {}
+        Some(output) if several => println!("wrote {} items to {output}", items.len()),
+        Some(output) => println!("wrote {output}"),
+        None if format == Some(StacItemsFormat::NdJson) => items.iter().for_each(|item| println!("{item}")),
+        None => {
+            let single = !several && format != Some(StacItemsFormat::GeoJson);
+            let mut made = StacItems { items, failures: Vec::new() };
+            let document = if single { made.items.remove(0) } else { made.into_collection() };
+            println!("{}", serde_json::to_string_pretty(&document).map_err(|e| Error::InvalidData(e.to_string()))?);
+        }
+    }
+    if !failures.is_empty() {
+        eprintln!("{} of {} datasets have no item:", failures.len(), inputs.len());
+        for failure in &failures {
+            eprintln!(" - {}: {}", terrio::vsi::redact_diagnostic_location(&failure.input), failure.error);
+        }
+        super::set_exit_code(1);
+    }
     Ok(())
 }

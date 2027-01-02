@@ -1169,3 +1169,34 @@ fn reclassify_at_file_mapping_is_refused_over_mcp_and_allowed_in_ui() {
     assert!(ui.status.success(), "{}", String::from_utf8_lossy(&ui.stderr));
     assert_eq!(terrio::open_raster(dst_ui.to_str().unwrap()).unwrap().raster.data.to_f64_vec(), vec![10.0, 20.0, 10.0, 20.0]);
 }
+
+#[test]
+fn raster_write_tools_set_dataset_metadata_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let cfg = terrio::RasterConfig { cols: 4, rows: 4, data_type: terrio::DataType::U8, cell_size: 1.0, ..Default::default() };
+    let mut r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, vec![3.0; 16]).unwrap(), false);
+    r.raster.crs.epsg = Some(4326);
+    let src = d.join("in.tif");
+    terrio::write_raster_dataset(&r, src.to_str().unwrap(), &Default::default()).unwrap();
+    let translated = d.join("translated.tif");
+    let converted = d.join("converted.tif");
+
+    let replies = session(&[
+        call(
+            1,
+            "translate",
+            &[src.to_str().unwrap(), translated.to_str().unwrap(), "--mo", "SOURCE=mcp", "--metadata", "AREA_OR_POINT=Point"],
+        ),
+        call(2, "convert", &[src.to_str().unwrap(), converted.to_str().unwrap(), "-f", "COG", "--mo", "PIPELINE=era5"]),
+    ]);
+    assert_eq!(replies[&1]["result"]["isError"], false, "{:?}", replies[&1]);
+    assert_eq!(replies[&2]["result"]["isError"], false, "{:?}", replies[&2]);
+
+    let t_meta = terrio::open_raster(translated.to_str().unwrap()).unwrap().raster.metadata;
+    assert!(t_meta.iter().any(|(k, v)| k == "SOURCE" && v == "mcp"), "{t_meta:?}");
+    assert!(t_meta.iter().any(|(k, v)| k == "AREA_OR_POINT" && v == "Point"), "{t_meta:?}");
+
+    let c_meta = terrio::open_raster(converted.to_str().unwrap()).unwrap().raster.metadata;
+    assert!(c_meta.iter().any(|(k, v)| k == "PIPELINE" && v == "era5"), "{c_meta:?}");
+}

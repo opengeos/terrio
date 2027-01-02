@@ -21,19 +21,19 @@ const IEEE_754_TOTAL_ORDER: [u8; 3] = [0x2c, 0, 0];
 
 /// A writer of a Parquet file that declares the `TYPE_DEFINED_ORDER` for its Float and Double
 /// columns. It holds back the footer's tail until `finish`.
-pub(super) struct ColumnOrderWriter<W: Write> {
+pub(crate) struct ColumnOrderWriter<W: Write> {
     inner: W,
     held: Vec<u8>,
     columns: usize,
 }
 
 impl<W: Write> ColumnOrderWriter<W> {
-    pub(super) fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self { inner, held: Vec::new(), columns: 0 }
     }
 
     /// The number of leaf columns of the file, known before its footer is written.
-    pub(super) fn set_columns(&mut self, columns: usize) {
+    pub(crate) fn set_columns(&mut self, columns: usize) {
         self.columns = columns;
     }
 
@@ -44,7 +44,7 @@ impl<W: Write> ColumnOrderWriter<W> {
     }
 
     /// Rewrites the column orders, writes the held bytes and returns the output.
-    pub(super) fn finish(mut self) -> io::Result<W> {
+    pub(crate) fn finish(mut self) -> io::Result<W> {
         let declared = declare_type_defined_order(&mut self.held, self.columns);
         // A `parquet` update that lays the footer out differently would leave the statistics
         // unreadable by Arrow C++ without a word: tests fail instead.

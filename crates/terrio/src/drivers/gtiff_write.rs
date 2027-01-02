@@ -3060,19 +3060,23 @@ pub(crate) fn encode_sample_le(t: DataType, v: f64, out: &mut Vec<u8>) {
 
 /// Whether the raster declares point samples (in its metadata items as written).
 fn pixel_is_point(r: &Raster, opts: &TiffOptions) -> bool {
-    dataset_items(r, opts).iter().any(|(k, v)| k == "AREA_OR_POINT" && v.eq_ignore_ascii_case("Point"))
+    dataset_items(r, opts).iter().any(|(k, v)| k.eq_ignore_ascii_case("AREA_OR_POINT") && v.eq_ignore_ascii_case("Point"))
 }
 
 /// The dataset's default-domain metadata items as written: the raster's own, with those of
-/// `opts.metadata` set over them in their place, or after them when new.
+/// `opts.metadata` set over them in their place (matched without regard to ASCII case, replacing
+/// both key and value as GDAL's `SetMetadataItem` does), or after them when new.
 fn dataset_items<'a>(r: &'a Raster, opts: &TiffOptions) -> std::borrow::Cow<'a, [(String, String)]> {
     if opts.metadata.is_empty() {
         return std::borrow::Cow::Borrowed(&r.metadata);
     }
     let mut items = r.metadata.clone();
     for (k, v) in &opts.metadata {
-        match items.iter_mut().find(|(key, _)| key == k) {
-            Some(item) => item.1.clone_from(v),
+        match items.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(k)) {
+            Some(item) => {
+                item.0.clone_from(k);
+                item.1.clone_from(v);
+            }
             None => items.push((k.clone(), v.clone())),
         }
     }
@@ -3162,10 +3166,11 @@ fn geo_tags(
         .collect();
     // COPY_SRC_MDD filters source items, not metadata explicitly supplied by the caller.
     let items = if opts.drop_default_items.0 {
-        // Explicit overrides have the same last-value-wins policy as dataset_items.
+        // Explicit overrides have the same case-insensitive last-value-wins policy as dataset_items.
         let mut items: Vec<(String, String)> = Vec::new();
         for (key, value) in &opts.metadata {
-            if let Some(item) = items.iter_mut().find(|(name, _)| name == key) {
+            if let Some(item) = items.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                item.0.clone_from(key);
                 item.1.clone_from(value);
             } else {
                 items.push((key.clone(), value.clone()));
@@ -3231,7 +3236,7 @@ fn gdal_metadata_xml(
     if !drop_default_items.0 {
         for (k, v) in dataset {
             // Written as the GeoKey RasterPixelIsPoint, as GDAL writes it.
-            if k == "AREA_OR_POINT" {
+            if k.eq_ignore_ascii_case("AREA_OR_POINT") {
                 continue;
             }
             item(k, v, None, None, None);
@@ -8967,6 +8972,34 @@ mod tests {
         }
         let o = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::AAIGrid), ..options };
         assert!(crate::write_raster(&r, dir.path().join("m.asc").to_str().unwrap(), &o).is_err());
+
+        // Case-insensitive replacement (key and value) and lowercase `area_or_point=Point`,
+        // matching GDAL's `gdal_translate -mo`.
+        let mut georef = r.clone();
+        georef.crs.epsg = Some(4326);
+        let ci_opts = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::GTiff),
+            metadata: vec![
+                ("a".into(), "lower".into()),
+                ("b".into(), "mid".into()),
+                ("B".into(), "upper".into()),
+                ("area_or_point".into(), "Point".into()),
+            ],
+            ..Default::default()
+        };
+        let ci_expected: Vec<(String, String)> =
+            [("a", "lower"), ("B", "upper"), ("AREA_OR_POINT", "Point")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let ci_tif = dir.path().join("ci.tif");
+        crate::write_raster(&georef, ci_tif.to_str().unwrap(), &ci_opts).unwrap();
+        assert_eq!(crate::geotiff::read_geotiff(&ci_tif).unwrap().raster.metadata, ci_expected);
+        let no_src = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            creation_options: vec![("COPY_SRC_MDD".into(), "NO".into())],
+            ..ci_opts
+        };
+        let ci_cog = dir.path().join("ci_cog.tif");
+        crate::write_raster(&georef, ci_cog.to_str().unwrap(), &no_src).unwrap();
+        assert_eq!(crate::geotiff::read_geotiff(&ci_cog).unwrap().raster.metadata, ci_expected);
     }
 
     /// A writer over an existing file removes its stale `.msk` sidecar once it finishes (as GDAL

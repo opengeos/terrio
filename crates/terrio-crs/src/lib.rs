@@ -2818,8 +2818,12 @@ impl Side {
                         && o.iter().zip(ops).all(|(a, b)| a.accuracy == b.accuracy && a.steps == b.steps)
                 })
         };
-        for (g, ops) in models {
-            if *g == ETRS89_3D && !own(g) && national(ops) {
+        let (last, models): (Vec<_>, Vec<_>) = models.into_iter().partition(|(g, ops)| *g == ETRS89_3D && !own(g) && national(ops));
+        // Without ballparks, from or to ETRS89 it is left when no transformation reaches the national
+        // realizations (to Monte Mario (Rome) + NGF-IGN69 height).
+        let last = last.into_iter().filter(|_| searched.no_ballpark() && other.datum_code() == ETRS89_DATUM);
+        for ((g, ops), is_last) in models.into_iter().map(|m| (m, false)).chain(last.map(|m| (m, true))) {
+            if is_last && !s.models.is_empty() {
                 continue;
             }
             if own(g) {
@@ -2837,6 +2841,10 @@ impl Side {
                 // PROJ still ranks the national models before the others, with the grids of more
                 // accurate transformations to ETRS89 (MGI to ETRS89 (8)) superseded beside them.
                 ranked = Some(std::mem::replace(&mut r, leg().not_through_etrs89()));
+            }
+            // Without ballparks, a geoid model no transformation reaches is none of the CRS's.
+            if r.is_refused() {
+                continue;
             }
             s.ranked.push(ranked);
             s.defs.push(gd);
@@ -2969,8 +2977,9 @@ fn def_of(code: u32) -> Option<Def> {
 }
 
 impl Heights {
-    fn new(src: &Def, dst: &Def, all: bool) -> Self {
-        let searched = route::SearchedAreas::new(src, dst);
+    /// With `no_ballpark`, without PROJ's ballparks ([`TransformOptions::allow_ballpark`]).
+    fn new(src: &Def, dst: &Def, all: bool, no_ballpark: bool) -> Self {
+        let searched = route::SearchedAreas::new(src, dst).without_ballparks(no_ballpark);
         let (from, to) = (Side::new(src, dst, true, all, searched), Side::new(dst, src, false, all, searched));
         let ends = if from.models.is_empty() || to.models.is_empty() { None } else { GeographicEnds::new(src, dst) };
         let mut h =
@@ -3221,12 +3230,14 @@ impl<'a> ModelRanking<'a> {
     /// whose CRS and that side's there is a ballpark alone: of operations of unknown accuracy, the
     /// one of the smaller area (from S-JTSK/05 (Ferro) + DHHN2016 height to ETRS89, the one of
     /// Czechia), but for those it gives priority (from AGD66 + AVWS height, GDA2020 to WGS 84 (2)).
-    /// Also where no geoid model holds the point.
+    /// Also where no geoid model holds the point. Never without ballparks: kept heights are PROJ's
+    /// ballpark vertical transformation, so that a geoid model is its only way.
     fn kept_before(&self, source: bool, model @ (i, ops): &Model) -> bool {
         let (h, p) = (self.heights, self.p);
         let (lon, lat) = (p.lon.to_degrees(), p.lat.to_degrees());
         let (side, other) = if source { (&h.src, &h.dst) } else { (&h.dst, &h.src) };
-        let Some(leg) = side.ranked_route(*i).filter(|_| other.models.is_empty()) else { return false };
+        let alone = other.models.is_empty() && !h.searched.no_ballpark();
+        let Some(leg) = side.ranked_route(*i).filter(|_| alone) else { return false };
         let accuracy = match source {
             true => leg.accuracy_at(&side.defs[0], self.x, self.y, p),
             false => leg.accuracy_at(&side.defs[*i], lon, lat, p),
@@ -3578,13 +3589,18 @@ impl Transformer {
             (true, true, Some(e), Some(_)) => Some(e),
             _ => None,
         };
+        let no_ballpark = opts.allow_ballpark == Some(false);
         let codes = (s.vertical().and_then(|v| v.code), d.vertical().and_then(|v| v.code));
         let (vertical_ops, same_vertical_datum, vertical_codes) = match codes {
             (Some(a), Some(b)) if a != b => {
                 let datum = |c: u32| epsg::vertical(c).map(|v| v.datum).filter(|d| *d != 0);
                 let same = datum(a).is_some() && datum(a) == datum(b);
                 let ops = if same { Vec::new() } else { epsg::vertical_transformations(a, b) };
-                (with_vertical_routes(ops, &s.horizontal(), false, route::SearchedAreas::new(&s, &d)), same, (!same).then_some((a, b)))
+                (
+                    with_vertical_routes(ops, &s.horizontal(), false, route::SearchedAreas::new(&s, &d).without_ballparks(no_ballpark)),
+                    same,
+                    (!same).then_some((a, b)),
+                )
             }
             _ => (Vec::new(), false, None),
         };
@@ -3606,7 +3622,7 @@ impl Transformer {
             && !modelled(&d)
             && !vertical_ops.iter().any(|(o, _)| o.available());
         let mut route = if ballpark_heights { route::Route::with_ballpark_heights(&s, &d) } else { route::Route::new(&s, &d) };
-        if opts.allow_ballpark == Some(false) && !route.disallow_ballpark() {
+        if no_ballpark && !route.disallow_ballpark() {
             return Err(Error::NoOperation("cannot find coordinate operations with ALLOW_BALLPARK=NO".into()));
         }
         let motion = match (s.datum_code(), opts.source_coordinate_epoch, opts.target_coordinate_epoch) {
@@ -3618,7 +3634,7 @@ impl Transformer {
             }
             _ => None,
         };
-        let heights = has_heights.then(|| Box::new(Heights::new(&s, &d, false)));
+        let heights = has_heights.then(|| Box::new(Heights::new(&s, &d, false, no_ballpark)));
         let src_horizontal = s.horizontal();
         let identity = src.same_as(dst) && motion.is_none();
         let matching_geographic_coordinates = cartesian_src.is_none() && cartesian_dst.is_none() && s.same_geographic_coordinates(&d);
@@ -4451,7 +4467,8 @@ impl Transformer {
             Some(src) => src.unproject_geocentric(x, y, z).ok_or_else(fail)?,
             None => (x, y, z),
         };
-        let h = self.all_heights.get_or_init(|| Box::new(Heights::new(&self.src, &self.dst, true)));
+        let h =
+            self.all_heights.get_or_init(|| Box::new(Heights::new(&self.src, &self.dst, true, self.policy.allow_ballpark == Some(false))));
         // No geoid model on either side: heights are kept.
         if h.src.models.is_empty() && h.dst.models.is_empty() {
             return self.best_operation_grids_at(gx, gy, gz);
@@ -4529,7 +4546,7 @@ impl Transformer {
                 epsg::vertical_transformations_all(a, b),
                 &self.src_horizontal,
                 true,
-                route::SearchedAreas::new(&self.src, &self.dst),
+                route::SearchedAreas::new(&self.src, &self.dst).without_ballparks(self.policy.allow_ballpark == Some(false)),
             )
         })
     }
@@ -4755,7 +4772,14 @@ impl Transformer {
             self.check_vertical_policy(!h.dst.models.is_empty() && !kept_by_rank)?;
             route::note(None, false, route::OpKind::Vertical);
         }
-        let q = walk(&ranking.path(i, 0, false).1, ranking.area([source, None]), &mut route::AppliedOps::new()).ok_or_else(fail)?;
+        let q = walk(&ranking.path(i, 0, false).1, ranking.area([source, None]), &mut route::AppliedOps::new()).ok_or_else(|| {
+            match h.searched.no_ballpark() {
+                true => Error::NoOperation(
+                    "ALLOW_BALLPARK=NO: no transformation but a ballpark applies to this point (a grid may be missing)".into(),
+                ),
+                false => fail(),
+            }
+        })?;
         let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         record_horizontal();
         if missing_src_geoid {
@@ -4823,6 +4847,7 @@ impl Transformer {
             // needs no grid: PROJ then lists it alone, without the ballpark, and `proj_trans`
             // checks no area for a single operation (Belfast height to Malin Head height (1),
             // #1012 item 69).
+            .filter(|(_, (_, route))| !route.as_ref().is_some_and(route::Route::is_refused))
             .filter(|(_, (op, _))| {
                 op.contains(dlon, dlat)
                     || (ops.len() == 1 && !op.needs_grids() && self.compound_area.is_some_and(|a| route::contains(&op.bounds, &a)))
