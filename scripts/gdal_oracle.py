@@ -563,9 +563,15 @@ def _unmatched_pair(expected: list, actual: list, equal: Any) -> tuple[int, int]
         every pair matches.
     """
     left = [i for i, (e, a) in enumerate(zip(expected, actual)) if not equal(e, a)]
-    owner: dict[int, int] = {}
+    unpaired = set(left)
+    owner = {i: i for i in range(min(len(expected), len(actual))) if i not in unpaired}
+
+    def candidates(_: int) -> Any:
+        # The rows left over first; then those paired at their places, which may move too.
+        return itertools.chain(left, range(len(actual)))
+
     for i in left:
-        if not _match_row(i, lambda _: left, lambda e, a: equal(expected[e], actual[a]), owner):
+        if not _match_row(i, candidates, lambda e, a: equal(expected[e], actual[a]), owner):
             return i, next(j for j in (i, *left) if j not in owner)
     return None
 

@@ -296,6 +296,13 @@ class VectorOracleTests(unittest.TestCase):
         _ds2, l2 = self._make_layer(["POINT (1 2)", ring.replace("0 0))", "0 0.00000001))")])
         diffs = gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=1, coord_tol=1e-6)
         self.assertIn("feature 1", diffs[0])
+        # So does a pair that matches at its place, whose rows another order of the layer parts.
+        row = lambda v: (v,)  # noqa: E731
+        near = lambda e, a: abs(e[0] - a[0]) <= 1e-9  # noqa: E731
+        expected = [row(1.0000001000), row(1.0000001016)]
+        for actual in ([row(1.0000001008), row(1.0000000992)], [row(1.0000000992), row(1.0000001008)]):
+            self.assertIsNone(gdal_oracle._unmatched_pair(expected, actual, near))
+        self.assertEqual(gdal_oracle._unmatched_pair(expected, [row(1.0000001008), row(2.0)], near), (1, 1))
         # An earlier match moves when a later row has no other, in a sample and in a whole layer.
         for limit in (2, None):
             _ds1, l1 = self._make_layer(["POINT (0.0000008 0)", "POINT (0.0000016 0)"])

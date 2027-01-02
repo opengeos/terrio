@@ -53,7 +53,8 @@ def main():
             if proc.returncode:
                 results.append({"name": name, "error": proc.stderr})
                 return
-            result = compare(reference, actual, 0)
+            # The grids are compared: a warp leaves out the items of netCDF files (docs/gdal.md).
+            result = compare(reference, actual, 0, check_metadata=False)
             result["name"] = name
             results.append(result)
 
