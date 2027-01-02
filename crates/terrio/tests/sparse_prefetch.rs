@@ -211,7 +211,7 @@ fn heavily_decimated_reads_fetch_only_sampled_blocks() {
 }
 
 #[test]
-fn sample_prefetch_leaves_row_streamed_strips_to_their_row_reader() {
+fn sample_prefetch_fetches_only_rows_of_row_streamed_strips() {
     use terrio::ops::sample::{SampleBand, SampleInput, SampleRaster, SampleSource, sample, sample_lazy};
 
     // One uncompressed 8 MiB strip. A one-row sample needs about 2 KiB of it, while its chunk
@@ -229,13 +229,28 @@ fn sample_prefetch_leaves_row_streamed_strips_to_their_row_reader() {
     };
     let bytes = terrio::memory::write_raster_bytes(&ds, "one_strip.tif", &write).unwrap();
     let file = SparseFile::with_block_size(bytes.len() as u64, 4096);
-    let lazy = open_sparse_with_limits(&bytes, &file, terrio::TiffReadLimits { chunk_bytes: 512 << 10 });
+    let mut lazy = open_sparse_with_limits(&bytes, &file, terrio::TiffReadLimits { chunk_bytes: 512 << 10 });
     assert_eq!(lazy.block_size(), Some((cols, rows)), "the fixture must be one strip");
+
+    // The public prefetch contract holds for a row-streamed strip too: once prefetch succeeds,
+    // the window read has its row bytes and does not stop on a missing chunk.
+    let contract_window = terrio::Window::new(10, 100, 1, 1);
+    let contract = terrio::sparse::read_with(
+        &file,
+        8,
+        |offset, len| Ok(bytes[offset as usize..(offset + len) as usize].to_vec()),
+        || {
+            lazy.prefetch_window(contract_window, &terrio::WindowOptions::default())?;
+            lazy.read_window(contract_window, &terrio::WindowOptions::default())
+        },
+    )
+    .unwrap();
+    assert_eq!(contract.raster.data.to_f64_vec(), vec![((100 * cols + 10) % 251) as f64]);
 
     let mut points = terrio::Layer::new("points");
     points.features.push(terrio::Feature {
         fid: 1,
-        geometry: Some(terrio::Geometry::point(10.5, rows as f64 - 100.5)),
+        geometry: Some(terrio::Geometry::point(10.5, rows as f64 - 101.5)),
         attributes: vec![],
     });
     let expected = sample(&points, &[SampleInput { field_name: "v".into(), raster: &ds, band: 1 }]).unwrap();

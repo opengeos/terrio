@@ -561,7 +561,13 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
         }
 
         let (bw, bh) = native_block.unwrap_or((cell_w, cell_h));
-        let merged_cells = coalesce_cells(cells, max_pixels, (bw, bh), chunk_budget);
+        // Merge only whole native blocks that individually fit the TIFF chunk limit. A shrunk
+        // cell, or one of an oversized strip, is read as main would read it; merging such cells
+        // can make the row reader's full-width rows cross the limit their separate reads meet.
+        let whole_native_cells =
+            native_block.is_none_or(|block| block == (cell_w, cell_h) && lazy.native_blocks_within_read_limit(max_group_bands));
+        let merged_cells =
+            if whole_native_cells { coalesce_cells(cells, max_pixels, (bw, bh), chunk_budget) } else { cells.into_values().collect() };
         let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
 
         let mut start = 0usize;
@@ -781,6 +787,54 @@ mod tests {
         let deferred = SampleRaster::from_path_in_batch("/nonexistent/deferred.tif".into(), MAX_PREOPENED_SAMPLE_RASTERS + 1).unwrap();
         assert!(matches!(deferred, SampleRaster::Path(p) if p == "/nonexistent/deferred.tif"));
         assert!(SampleRaster::from_path_in_batch("/nonexistent/eager.tif".into(), MAX_PREOPENED_SAMPLE_RASTERS).is_err());
+    }
+
+    #[test]
+    fn shrunk_strip_cells_do_not_merge_past_the_row_read_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (1_024usize, 128usize);
+        let mut values = vec![0u8; cols * rows];
+        for row in 0..rows {
+            values[row * cols] = (row + 1) as u8;
+        }
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut ds = RasterDataset::new(Raster::from_data_native(cfg, crate::raster::RasterData::U8(values)).unwrap(), true);
+        ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+        let path = dir.path().join("one_strip.tif");
+        let write = crate::RasterWriteOptions {
+            compression: Some("NONE".into()),
+            creation_options: vec![("BLOCKYSIZE".into(), rows.to_string())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write).unwrap();
+        drop(ds);
+
+        let mut points = Layer::new("pts");
+        let point_rows = vec![0usize, 7];
+        for (i, row) in point_rows.iter().enumerate() {
+            points.features.push(Feature {
+                fid: (i + 1) as u64,
+                geometry: Some(Geometry::point(0.5, rows as f64 - *row as f64 - 0.5)),
+                attributes: vec![],
+            });
+        }
+
+        // The 128-row, 128 KiB strip exceeds a 4 KiB chunk limit. Under a 64 KiB memory budget
+        // the sampler's cells shrink to four rows. The two points are in adjacent cells, at rows
+        // 0 and 7; merging them would need eight full-width rows (8 KiB) and fail, while keeping
+        // the main-branch cell windows reads one 1 KiB row at a time.
+        crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "4096")], || {
+            crate::dataset::fallible::with_usable_memory(Some(64 << 10), || {
+                let mut sources = [SampleSource {
+                    raster: SampleRaster::Path(path.to_str().unwrap().to_string()),
+                    bands: vec![SampleBand { field_name: "v".into(), band: 1 }],
+                }];
+                let got = sample_lazy(&points, &mut sources).unwrap();
+                for (feature, row) in got.features.iter().zip(&point_rows) {
+                    assert_eq!(feature.attributes, vec![FieldValue::Float((row + 1) as f64)]);
+                }
+            });
+        });
     }
 
     #[test]
