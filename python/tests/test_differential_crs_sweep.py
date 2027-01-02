@@ -228,13 +228,16 @@ def test_registry_epsg_exhaustive_sweep():
                 wkt2_roundtrip_failures.append((code, f"from_wkt(WKT2) failed: {exc}"))
             else:
                 if not t_wkt2.equals(tcrs, ignore_axis_order=True):
-                    # Allow known EPSG v12 vs v13 datum-name skew on older PROJ.
-                    if proj_matches_epsg13:
+                    # Allow known EPSG v12 vs v13 datum-name skew on older PROJ, as long as the
+                    # projection parameters are the same.
+                    wkt2_p4 = t_wkt2.to_proj4().strip()
+                    if not (
+                        not proj_matches_epsg13
+                        and wkt2_p4
+                        and _norm_proj4_params(wkt2_p4) == _norm_proj4_params(got_p4)
+                    ):
                         wkt2_roundtrip_failures.append(
-                            (
-                                code,
-                                f"WKT2 equals(from_epsg) failed: {t_wkt2.to_proj4()} vs {got_p4}",
-                            )
+                            (code, f"WKT2 equals(from_epsg) failed: {wkt2_p4} vs {got_p4}")
                         )
 
         # 3. PROJJSON export: whenever terrio writes PROJJSON, it must parse as valid JSON and

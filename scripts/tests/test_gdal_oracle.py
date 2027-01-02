@@ -181,7 +181,7 @@ class RasterOracleTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_GDAL, "GDAL Python bindings and NumPy are unavailable")
 class VectorOracleTests(unittest.TestCase):
-    def _make_layer(self, wkt_geoms, *, epsg=4326, subtype=None, fids=None):
+    def _make_layer(self, wkt_geoms, *, epsg=4326, subtype=None, fids=None, payloads=None):
         from osgeo import ogr, osr
 
         ds = ogr.GetDriverByName("MEM").CreateDataSource("")
@@ -194,7 +194,7 @@ class VectorOracleTests(unittest.TestCase):
         layer.CreateField(fd)
         for idx, wkt in enumerate(wkt_geoms):
             feat = ogr.Feature(layer.GetLayerDefn())
-            feat.SetField("payload", '{"ok":true}')
+            feat.SetField("payload", '{"ok":true}' if payloads is None else payloads[idx])
             feat.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
             if fids is not None:
                 feat.SetFID(fids[idx])
@@ -279,6 +279,25 @@ class VectorOracleTests(unittest.TestCase):
             self.assertFalse(equal(a, b, json_text=True), (a, b))
         # Text that only looks like JSON is text.
         self.assertFalse(equal("[1, 2]", "[1,2]"))
+
+    def test_sort_keys_keep_integers_exact(self):
+        import gdal_oracle
+        from osgeo import ogr
+
+        key = gdal_oracle._sort_key_value
+        self.assertLess(key(9007199254740992), key(9007199254740993))
+        # Integers beyond the range of a float, in and out of JSON, next to floats.
+        huge = 10**400
+        self.assertLess(key(1.5), key(huge))
+        self.assertLess(key("[9007199254740992]"), key("[9007199254740993]"))
+        self.assertLess(key("[1.5]"), key(f"[{huge}]"))
+        self.assertEqual(key(1.0000000001), key(1))
+
+        texts = [f"[{huge}]", f"[{huge + 1}]", "[0.5]"]
+        points = ["POINT (1 2)"] * 3
+        _ds1, l1 = self._make_layer(points, payloads=texts, subtype=ogr.OFSTJSON)
+        _ds2, l2 = self._make_layer(points, payloads=texts[::-1], subtype=ogr.OFSTJSON)
+        self.assertEqual(gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False), [])
 
     def test_unordered_rows_with_one_rounded_key_match_in_either_order(self):
         import gdal_oracle

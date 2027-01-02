@@ -459,6 +459,18 @@ def _attr_equal(
     return a == b
 
 
+def _number_key(v: int | float) -> int | float:
+    """Round a floating-point number for sorting, and keep an integer exact.
+
+    Args:
+        v: The number.
+
+    Returns:
+        The sort key. Integers beyond the range of a float stay comparable with floats.
+    """
+    return v if isinstance(v, int) else round(v, 6)
+
+
 def _canonical_json_key(v: Any) -> Any:
     if isinstance(v, dict):
         return ("d", tuple(sorted((k, _canonical_json_key(val)) for k, val in v.items())))
@@ -467,7 +479,7 @@ def _canonical_json_key(v: Any) -> Any:
     if isinstance(v, bool):
         return ("b", int(v))
     if isinstance(v, (int, float)):
-        return ("n", round(float(v), 6))
+        return ("n", _number_key(v))
     return ("s", str(v))
 
 
@@ -477,7 +489,7 @@ def _sort_key_value(v: Any, *, null_empty_str_equal: bool = False) -> tuple[int,
     if isinstance(v, bool):
         return (1, int(v))
     if isinstance(v, (int, float)):
-        return (2, round(float(v), 6))
+        return (2, _number_key(v))
     j_ok, jv = _try_parse_json(v)
     if j_ok:
         return (3, _canonical_json_key(jv))
