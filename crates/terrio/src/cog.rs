@@ -570,6 +570,13 @@ pub(crate) trait WindowSource: Send + Sync {
     fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
         None
     }
+    /// Whether a window merged from several native blocks reads within the chunk limits of the
+    /// rasters it is forwarded to. Sources decoding no other raster's chunks (Zarr, netCDF) have
+    /// no such limit and answer true; sources forwarding windows (shared handles, VRTs, mosaics,
+    /// catalogs) answer for theirs and refuse to merge what they cannot check.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        true
+    }
     /// The source as [`LazyRaster::write`] reads it a strip of rows at a time, several strips at
     /// once; `None` when it is read whole.
     fn streamed(&self) -> Option<&dyn StreamedSource> {
@@ -696,6 +703,9 @@ impl SharedRaster {
 impl WindowSource for SharedRaster {
     fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
         Some(&self.reader)
+    }
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        self.lock().is_ok_and(|mut reader| reader.native_blocks_within_read_limit())
     }
     fn primary_input_paths(&self) -> Result<Vec<String>> {
         self.lock()?.primary_input_paths()
@@ -2243,15 +2253,15 @@ impl LazyRaster {
             .saturating_mul(t.data_type.size_bytes() as u64)
     }
 
-    /// Whether one native block of the bands a group reads stays within the TIFF chunk limit.
-    /// Non-TIFF sources have no TIFF chunk limit and answer true.
-    pub(crate) fn native_blocks_within_read_limit(&self) -> bool {
-        match &self.inner {
-            Inner::Tiff(t) => self.decoded_block_bytes(t.levels[0].block) <= t.limits.chunk_bytes as u64,
-            Inner::Source(_, source) => {
-                source.shared_reader().is_none_or(|reader| reader.lock().is_ok_and(|reader| reader.native_blocks_within_read_limit()))
-            }
-            Inner::Memory(_) => true,
+    /// Whether one native block stays within the TIFF chunk limit. Non-TIFF window readers
+    /// answer for the rasters they forward reads to ([`WindowSource::native_blocks_within_read_limit`]).
+    pub(crate) fn native_blocks_within_read_limit(&mut self) -> bool {
+        if let Inner::Tiff(t) = &self.inner {
+            return self.decoded_block_bytes(t.levels[0].block) <= t.limits.chunk_bytes as u64;
+        }
+        match &mut self.inner {
+            Inner::Source(_, source) => source.native_blocks_within_read_limit(),
+            _ => true,
         }
     }
 

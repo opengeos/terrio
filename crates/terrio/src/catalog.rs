@@ -1098,6 +1098,12 @@ impl WindowSource for CatalogSource {
     fn block_size(&self) -> Option<(usize, usize)> {
         Some((256, 256))
     }
+    /// A merged window reaches each tile as a window read. Checking every tile's limit needs the
+    /// whole index scanned and its sources opened, which a sample of a few tiles should not pay
+    /// for, so a catalog's cells do not merge.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        false
+    }
     fn streamed(&self) -> Option<&dyn crate::cog::StreamedSource> {
         Some(self)
     }

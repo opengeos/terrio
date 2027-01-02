@@ -541,7 +541,9 @@ pub fn sample_lazy_with_options(points: &Layer, sources: &mut [SampleSource], op
         // Merge only whole native blocks whose single chunks fit the TIFF chunk limit. A shrunk
         // cell, or one of an oversized strip, is read as main would read it; merging such cells
         // can make the row reader's full-width rows cross the limit their separate reads meet.
-        let whole_native_cells = native_block.is_none_or(|block| block == (cell_w, cell_h) && lazy.native_blocks_within_read_limit());
+        // Sources that forward the merged windows to other rasters answer for those rasters'
+        // limits and refuse to merge what they cannot check.
+        let whole_native_cells = native_block.is_none_or(|block| block == (cell_w, cell_h)) && lazy.native_blocks_within_read_limit();
         let merged_cells =
             if whole_native_cells { coalesce_cells(cells, max_pixels, (bw, bh), chunk_budget) } else { cells.into_values().collect() };
         let group_opts: Vec<WindowOptions> = type_groups.iter().map(|g| WindowOptions { bands: g.bands.clone(), overview: None }).collect();
@@ -856,6 +858,76 @@ mod tests {
         crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "102400")], || {
             assert!(crate::open_raster_lazy(planar.to_str().unwrap()).unwrap().native_blocks_within_read_limit());
             assert!(!crate::open_raster_lazy(pixel.to_str().unwrap()).unwrap().native_blocks_within_read_limit());
+        });
+    }
+
+    #[test]
+    fn vrt_sources_apply_their_own_native_block_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (1_024usize, 256usize);
+        let mut values = vec![0u8; cols * rows];
+        for row in 0..rows {
+            values[row * cols] = (row + 1) as u8;
+        }
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut ds = RasterDataset::new(Raster::from_data_native(cfg, crate::raster::RasterData::U8(values)).unwrap(), true);
+        ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+        let write = |block_rows: usize, name: &str| {
+            let path = dir.path().join(name);
+            crate::write_raster_dataset(
+                &ds,
+                path.to_str().unwrap(),
+                &crate::RasterWriteOptions {
+                    compression: Some("NONE".into()),
+                    creation_options: vec![("BLOCKYSIZE".into(), block_rows.to_string())],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            path
+        };
+        // One 256-row strip of 256 KiB and sixteen 16 KiB strips.
+        let oversized = write(256, "oversized.tif");
+        let strips = write(16, "strips.tif");
+        let vrt = |tif: &std::path::Path, name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\"><GeoTransform>0, 1, 0, {rows}, 0, -1</GeoTransform>                    <VRTRasterBand dataType=\"Byte\" band=\"1\"><SimpleSource>                    <SourceFilename relativeToVRT=\"1\">{}</SourceFilename><SourceBand>1</SourceBand>                    <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>                    </SimpleSource></VRTRasterBand></VRTDataset>",
+                    tif.file_name().unwrap().to_str().unwrap()
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let oversized_vrt = vrt(&oversized, "oversized.vrt");
+        let strips_vrt = vrt(&strips, "strips.vrt");
+
+        let mut points = Layer::new("pts");
+        for (i, row) in [0usize, 128].into_iter().enumerate() {
+            points.features.push(Feature {
+                fid: (i + 1) as u64,
+                geometry: Some(Geometry::point(0.5, rows as f64 - row as f64 - 0.5)),
+                attributes: vec![],
+            });
+        }
+
+        // A VRT forwards a merged window to its sources: over the oversized strip the VRT's own
+        // 128x128 block says nothing about the source's limit, so its cells do not merge and each
+        // 128-row window (128 KiB) stays within the 192 KiB limit that a merged 256-row window
+        // (256 KiB) would cross. Over the small strips it merges as the TIFF itself would.
+        crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "196608")], || {
+            let mut over = crate::open_raster_lazy(oversized_vrt.to_str().unwrap()).unwrap();
+            assert!(!over.native_blocks_within_read_limit());
+            let mut within = crate::open_raster_lazy(strips_vrt.to_str().unwrap()).unwrap();
+            assert!(within.native_blocks_within_read_limit());
+
+            let mut sources =
+                [SampleSource { raster: SampleRaster::Open(over), bands: vec![SampleBand { field_name: "v".into(), band: 1 }] }];
+            let sampled = sample_lazy(&points, &mut sources).unwrap();
+            let field = |f: &Feature| f.attributes[0].as_f64();
+            assert_eq!(sampled.features.iter().map(field).collect::<Vec<_>>(), vec![Some(1.0), Some(129.0)]);
         });
     }
 

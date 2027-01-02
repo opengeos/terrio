@@ -2072,6 +2072,21 @@ impl WindowSource for Mosaic {
     fn overviews(&self) -> Vec<(usize, usize)> {
         Vec::new()
     }
+    /// A merged window reaches each item as a window read. An open item answers for its own
+    /// chunks; a TIFF-family or unrecognized item still closed cannot be checked without opening
+    /// every item of the collection, so the mosaic does not merge then. Other drivers have no
+    /// TIFF chunk limit.
+    fn native_blocks_within_read_limit(&mut self) -> bool {
+        self.items.iter_mut().all(|(item, opened)| {
+            if let Some(raster) = opened {
+                return raster.native_blocks_within_read_limit();
+            }
+            !matches!(
+                crate::formats::RasterDriver::for_extension(&item.href),
+                Some(crate::formats::RasterDriver::GTiff) | Some(crate::formats::RasterDriver::VRT) | None
+            )
+        })
+    }
 
     fn read(&mut self, _level: usize, w: Window, bands: &[usize]) -> Result<RasterData> {
         let (dw, dh) = (w.width, w.height);
