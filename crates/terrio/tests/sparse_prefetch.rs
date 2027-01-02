@@ -232,19 +232,17 @@ fn sample_prefetch_fetches_only_rows_of_row_streamed_strips() {
     let mut lazy = open_sparse_with_limits(&bytes, &file, terrio::TiffReadLimits { chunk_bytes: 512 << 10 });
     assert_eq!(lazy.block_size(), Some((cols, rows)), "the fixture must be one strip");
 
-    // The public prefetch contract holds for a row-streamed strip too: once prefetch succeeds,
-    // the window read has its row bytes and does not stop on a missing chunk.
+    // The public prefetch contract holds for a row-streamed strip too: retry only the prefetch
+    // until its ranges are fetched, then the one window read has them without another sparse miss.
     let contract_window = terrio::Window::new(10, 100, 1, 1);
-    let contract = terrio::sparse::read_with(
+    terrio::sparse::read_with(
         &file,
         8,
         |offset, len| Ok(bytes[offset as usize..(offset + len) as usize].to_vec()),
-        || {
-            lazy.prefetch_window(contract_window, &terrio::WindowOptions::default())?;
-            lazy.read_window(contract_window, &terrio::WindowOptions::default())
-        },
+        || lazy.prefetch_window(contract_window, &terrio::WindowOptions::default()),
     )
     .unwrap();
+    let contract = lazy.read_window(contract_window, &terrio::WindowOptions::default()).unwrap();
     assert_eq!(contract.raster.data.to_f64_vec(), vec![((100 * cols + 10) % 251) as f64]);
 
     let mut points = terrio::Layer::new("points");
@@ -254,17 +252,22 @@ fn sample_prefetch_fetches_only_rows_of_row_streamed_strips() {
         attributes: vec![],
     });
     let expected = sample(&points, &[SampleInput { field_name: "v".into(), raster: &ds, band: 1 }]).unwrap();
-    let mut sources = [SampleSource { raster: SampleRaster::Open(lazy), bands: vec![SampleBand { field_name: "v".into(), band: 1 }] }];
-    let before = file.fetched().0;
+    // Measure the sampling transfer on a cold sparse file: the contract check above has already
+    // fetched part of this one.
+    let sample_file = SparseFile::with_block_size(bytes.len() as u64, 4096);
+    let sample_reader = open_sparse_with_limits(&bytes, &sample_file, terrio::TiffReadLimits { chunk_bytes: 512 << 10 });
+    let mut sources =
+        [SampleSource { raster: SampleRaster::Open(sample_reader), bands: vec![SampleBand { field_name: "v".into(), band: 1 }] }];
+    let before = sample_file.fetched().0;
     let got = terrio::sparse::read_with(
-        &file,
+        &sample_file,
         8,
         |offset, len| Ok(bytes[offset as usize..(offset + len) as usize].to_vec()),
         || sample_lazy(&points, &mut sources),
     )
     .unwrap();
     assert_eq!(got.features[0].attributes, expected.features[0].attributes);
-    let sampled = file.fetched().0 - before;
+    let sampled = sample_file.fetched().0 - before;
     assert!(sampled < 256 << 10, "sampling one row fetched {sampled} bytes; whole-strip prefetch would fetch about 8 MiB");
 }
 

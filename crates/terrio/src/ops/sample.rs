@@ -765,6 +765,63 @@ mod tests {
     }
 
     #[test]
+    fn shared_tiff_handles_apply_the_native_block_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows, bands) = (1_024usize, 128usize, 8usize);
+        let mut values = vec![0u8; cols * rows * bands];
+        for band in 0..bands {
+            for row in 0..rows {
+                values[band * cols * rows + row * cols] = ((band + row) % 251) as u8;
+            }
+        }
+        let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, nodata: 255.0, ..Default::default() };
+        let mut ds = RasterDataset::new(Raster::from_data_native(cfg, crate::raster::RasterData::U8(values)).unwrap(), true);
+        ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+        let path = dir.path().join("shared_blocks.tif");
+        let write = crate::RasterWriteOptions {
+            compression: Some("NONE".into()),
+            creation_options: vec![("BLOCKYSIZE".into(), "64".into()), ("INTERLEAVE".into(), "PIXEL".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write).unwrap();
+
+        let mut points = Layer::new("pts");
+        for (i, row) in [0usize, 64].into_iter().enumerate() {
+            points.features.push(Feature {
+                fid: (i + 1) as u64,
+                geometry: Some(Geometry::point(0.5, rows as f64 - row as f64 - 0.5)),
+                attributes: vec![],
+            });
+        }
+        let expected = sample(&points, &[SampleInput { field_name: "v".into(), raster: &ds, band: 1 }]).unwrap();
+
+        // One pixel-interleaved row is exactly the 8 KiB limit; a 64-row strip exceeds it. The
+        // adjacent strip cells must stay unmerged so each point's window reads one row. A shared
+        // handle delegates the native-block limit to the TIFF reader it wraps instead of treating
+        // itself as a non-TIFF source.
+        crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "8192")], || {
+            let direct = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+            let mut direct_sources =
+                [SampleSource { raster: SampleRaster::Open(direct), bands: vec![SampleBand { field_name: "v".into(), band: 1 }] }];
+            let direct = sample_lazy(&points, &mut direct_sources).unwrap();
+            assert_eq!(
+                direct.features.iter().map(|f| &f.attributes).collect::<Vec<_>>(),
+                expected.features.iter().map(|f| &f.attributes).collect::<Vec<_>>()
+            );
+
+            let mut shared_holder = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+            let shared = shared_holder.shared();
+            let mut shared_sources =
+                [SampleSource { raster: SampleRaster::Open(shared), bands: vec![SampleBand { field_name: "v".into(), band: 1 }] }];
+            let shared = sample_lazy(&points, &mut shared_sources).unwrap();
+            assert_eq!(
+                shared.features.iter().map(|f| &f.attributes).collect::<Vec<_>>(),
+                expected.features.iter().map(|f| &f.attributes).collect::<Vec<_>>()
+            );
+        });
+    }
+
+    #[test]
     fn shrunk_strip_cells_do_not_merge_past_the_row_read_limit() {
         let dir = tempfile::tempdir().unwrap();
         let (cols, rows) = (1_024usize, 8usize);
