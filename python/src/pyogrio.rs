@@ -368,92 +368,9 @@ fn summary<'a>(geometries: impl Iterator<Item = &'a Geometry>) -> (Option<String
     (name, bounds)
 }
 
-/// ISO WKB, little endian, as GDAL exports geometries to pyogrio: Z kept, M dropped (pyogrio
-/// reads measured geometries without their measures), rings closed, and an empty exterior ring
-/// written as an empty polygon.
+/// ISO WKB, little endian, as GDAL exports geometries to pyogrio: curves linearized, Z kept, M
+/// dropped (pyogrio reads measured geometries without their measures), rings closed, and an empty
+/// exterior ring written as an empty polygon. Delegates to terrio's shared ISO WKB encoder.
 fn iso_wkb(g: &Geometry, out: &mut Vec<u8>) {
-    if g.is_curved() {
-        return iso_wkb(&g.to_linear(), out);
-    }
-    let z = terrio::vector::geometry_has_z(g);
-    let head = |out: &mut Vec<u8>, code: u32| {
-        out.push(1);
-        out.extend_from_slice(&(code + if z { 1000 } else { 0 }).to_le_bytes());
-    };
-    let coord = |out: &mut Vec<u8>, c: &terrio::vector::Coord| {
-        out.extend_from_slice(&c.x.to_le_bytes());
-        out.extend_from_slice(&c.y.to_le_bytes());
-        if z {
-            out.extend_from_slice(&c.z.unwrap_or(0.0).to_le_bytes());
-        }
-    };
-    let points = |out: &mut Vec<u8>, cs: &[terrio::vector::Coord]| {
-        out.extend_from_slice(&(cs.len() as u32).to_le_bytes());
-        cs.iter().for_each(|c| coord(out, c));
-    };
-    let ring = |out: &mut Vec<u8>, r: &terrio::vector::Ring| {
-        let cs = &r.0;
-        let needs_close = terrio::vector::ring_needs_closing(cs);
-        out.extend_from_slice(&((cs.len() + usize::from(needs_close)) as u32).to_le_bytes());
-        cs.iter().for_each(|c| coord(out, c));
-        if needs_close {
-            coord(out, &cs[0]);
-        }
-    };
-    let polygon = |out: &mut Vec<u8>, e: &terrio::vector::Ring, holes: &[terrio::vector::Ring]| {
-        head(out, 3);
-        if e.0.is_empty() && holes.is_empty() {
-            out.extend_from_slice(&0u32.to_le_bytes());
-            return;
-        }
-        out.extend_from_slice(&((1 + holes.len()) as u32).to_le_bytes());
-        ring(out, e);
-        holes.iter().for_each(|h| ring(out, h));
-    };
-    match g {
-        Geometry::Point(c) => {
-            head(out, 1);
-            coord(out, c);
-        }
-        Geometry::LineString(cs) => {
-            head(out, 2);
-            points(out, cs);
-        }
-        Geometry::Polygon { exterior, interiors } => polygon(out, exterior, interiors),
-        Geometry::MultiPoint(cs) => {
-            head(out, 4);
-            out.extend_from_slice(&(cs.len() as u32).to_le_bytes());
-            for c in cs {
-                head(out, 1);
-                coord(out, c);
-            }
-        }
-        Geometry::MultiLineString(ls) => {
-            head(out, 5);
-            out.extend_from_slice(&(ls.len() as u32).to_le_bytes());
-            for l in ls {
-                head(out, 2);
-                points(out, l);
-            }
-        }
-        Geometry::MultiPolygon(ps) => {
-            head(out, 6);
-            out.extend_from_slice(&(ps.len() as u32).to_le_bytes());
-            for (e, holes) in ps {
-                polygon(out, e, holes);
-            }
-        }
-        Geometry::GeometryCollection(gs) => {
-            head(out, 7);
-            out.extend_from_slice(&(gs.len() as u32).to_le_bytes());
-            for g in gs {
-                iso_wkb(g, out);
-            }
-        }
-        Geometry::CircularString(_)
-        | Geometry::CompoundCurve(_)
-        | Geometry::CurvePolygon { .. }
-        | Geometry::MultiCurve(_)
-        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
-    }
+    terrio::vector::write_wkb_2d_or_z(g, out);
 }

@@ -668,17 +668,14 @@ and no effective registry identity exports the supplied ellipsoid with a warning
 An ordinary WKT retaining an outer EPSG identity uses the registry definition
 for transformations, while `to_proj4()` and `to_dict()` delegate to GDAL 3.13.3's
 `OSRExportToProj4` writer (`terrio._terrio.crs_to_proj4_gdal`) on the CRS
-definition as constructed (so edited WKT parameters export as written, and
-custom definitions that the native exporter cannot parse fall back to the WKT1
-adapter). Remove that outer authority when defining a custom CRS so transforms
+definition as constructed (so edited WKT parameters export as written). Remove that outer authority when defining a custom CRS so transforms
 do not resolve through the registry. Mapping constructors with `init` retain the
 authority and ignore non-switch parameters for compatibility; recognized boolean
 overrides are still validated and refused as described above.
 
 The native `crs_to_proj4_gdal` exporter handles all EPSG/ESRI/custom projection
 methods, prime meridians, and angular units (grads) directly in Rust, with
-result caching in Python; `_wkt_to_proj` remains only as a fallback when the
-native exporter raises `CRSError`.
+result caching in Python.
 
 Transforms retain authority-based operation selection for unbound WKT and dataset
 CRSs. WKT containing an explicit `TOWGS84`, `BOUNDCRS` or bound transformation keeps
@@ -1464,7 +1461,7 @@ PROJ's output:
   9.9.0's database where the datum is written from the registry, an identified code or a compound
   CRS's parts), as PROJ writes it, and read back (#1012 item 65); not for a WKT without one, as
   PROJ, nor for an EPSG code, whose registry WKT is GDAL's WKT 1, though PROJ writes it from its
-  database there;
+  database there (a Rust `SpatialRef` that holds only an `epsg` code has it, as PROJ's);
 - no `scope`, `area`, `bbox` or `usages`;
 - the WGS 84 and ETRS89 ensembles are written as their datum, without members (so GDAL's
   `IsSame` with the EPSG CRS is false; coordinates are the same);

@@ -299,41 +299,27 @@ fn view_inner(source: LazyRaster, bands: Vec<usize>, crop: Option<Window>, refer
         gt[4],
         gt[5],
     ]);
-    header.gcps = original
-        .gcps
-        .iter()
-        .cloned()
-        .map(|mut g| {
-            g.pixel -= crop.x as f64;
-            g.line -= crop.y as f64;
-            g
-        })
-        .collect();
-    if let Some(geolocation) = &mut header.geolocation {
-        geolocation.pixel_offset -= crop.x as f64;
-        geolocation.line_offset -= crop.y as f64;
+    let mut profile = original.profile().derive_for_band_subset(&bands);
+    if crop != Window::full(full_size.0, full_size.1) {
+        profile = profile.derive_for_crop(crop.x as f64, crop.y as f64, 1.0, 1.0, true);
     }
-    header.band_metadata = bands
+    profile.band_metadata = bands
         .iter()
-        .map(|b| {
-            let mut metadata = original.band_metadata.get(b - 1).cloned().unwrap_or_default();
-            let color = original.band_color_interp(*b);
+        .enumerate()
+        .map(|(out_idx, &b)| {
+            let mut metadata = profile.band_metadata.get(out_idx).cloned().unwrap_or_default();
+            let color = original.band_color_interp(b);
             metadata.color_interp = Some(if bands.len() == 1 && color == "Undefined" { "Gray" } else { color }.to_string());
             metadata
         })
         .collect();
-    header.raster.metadata = crate::ops::translate::select_band_items(&original.raster.metadata, &bands);
-    header.band_nodata = bands.iter().map(|b| source.band_nodata(*b)).collect();
-    header.band_integer_nodata = bands.iter().map(|b| source.band_integer_nodata(*b, None)).collect();
-    header.integer_nodata = header.band_integer_nodata.first().copied().flatten();
-    header.has_nodata = header.band_nodata.first().copied().flatten().is_some();
-    header.raster.nodata = header.band_nodata.first().copied().flatten().unwrap_or(-9999.);
-    if bands != [1] {
-        header.color_table.clear();
-    }
-    if crop != Window::full(full_size.0, full_size.1) {
-        clear_statistics(&mut header);
-    }
+    let band_nodata: Vec<Option<f64>> = bands.iter().map(|b| source.band_nodata(*b)).collect();
+    profile.set_band_nodata(band_nodata, -9999.);
+    profile.band_integer_nodata = bands.iter().map(|b| source.band_integer_nodata(*b, None)).collect();
+    profile.integer_nodata = profile.band_integer_nodata.first().copied().flatten();
+    header.raster.metadata = profile.dataset_metadata.clone();
+    header.geolocation = profile.geolocation.clone();
+    profile.apply_to(&mut header);
     let band_types = bands.iter().map(|b| source.band_data_type(*b)).collect();
     let overviews = source
         .overviews()
@@ -430,16 +416,12 @@ fn warp_inner(source: &mut LazyRaster, options: &WarpOptions, mask_pixels: bool)
     // band layout and keeps dataset/band items (including netCDF `BAND_<n>#` and `TERRIO#`
     // packing) as `read ! write` does, dropping only stale statistics and, on reproject,
     // source `.prj` text.
-    output.raster.metadata = original.raster.metadata.clone();
-    if options.dst_srs.is_some() {
-        // The text of the source's `.prj` is not the output's CRS (see `LazyRaster::assign_crs`).
-        output.raster.metadata.retain(|(k, _)| !k.ends_with("_prj_text"));
-    }
+    let warped_profile = original.profile().derive_for_warp(output.raster.data_type, options.dst_srs.is_some(), true);
+    output.raster.metadata = warped_profile.dataset_metadata;
     if output.raster.bands == original.raster.bands {
-        output.band_metadata = original.band_metadata.clone();
+        output.band_metadata = warped_profile.band_metadata;
     }
-    clear_statistics(&mut output);
-    output.color_table = original.color_table.clone();
+    output.color_table = warped_profile.color_table;
     if !mask_pixels && LazyRaster::has_mask(source) {
         let mut mask = mask_source(source)?;
         let mut mask_options = options.clone();

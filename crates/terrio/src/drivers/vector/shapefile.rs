@@ -186,7 +186,7 @@ impl OrganizePolygons {
 }
 
 /// Options for reading shapefiles.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShapefileOptions {
     /// How the rings of a polygon record make polygons. By default, the method the
     /// `TERRIO_ORGANIZE_POLYGONS` or `OGR_ORGANIZE_POLYGONS` environment variable names, and
@@ -2199,6 +2199,7 @@ pub fn to_zip_bytes(layer: &Layer, stem: &str) -> Result<Vec<u8>> {
 /// The shape type for the layer's geometries, as GDAL chooses it.
 fn shape_type(layer: &Layer, profile: &LayerProfile) -> Result<i32> {
     let has_z = profile.geometry.has_z;
+    let has_m = profile.geometry.has_m;
     let base = match profile.features_type() {
         None if profile.no_geometry() => return Ok(NULL_SHAPE),
         Some(GeometryType::Point) => 1,
@@ -2218,15 +2219,30 @@ fn shape_type(layer: &Layer, profile: &LayerProfile) -> Result<i32> {
             )));
         }
     };
-    Ok(if has_z { base + 10 } else { base })
+    Ok(if has_z {
+        base + 10
+    } else if has_m {
+        base + 20
+    } else {
+        base
+    })
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Bounds([f64; 6]);
+pub(crate) struct Bounds([f64; 8]);
 
 impl Bounds {
     pub(crate) fn empty() -> Self {
-        Self([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY])
+        Self([
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ])
     }
     fn add(&mut self, c: &Coord) {
         let b = &mut self.0;
@@ -2237,9 +2253,21 @@ impl Bounds {
         let z = c.z.unwrap_or(0.0);
         b[4] = b[4].min(z);
         b[5] = b[5].max(z);
+        if let Some(m) = c.m.filter(|m| m.is_finite() && *m > -1e38) {
+            b[6] = b[6].min(m);
+            b[7] = b[7].max(m);
+        }
     }
-    fn or_zero(self) -> [f64; 6] {
-        if self.0[0].is_finite() { self.0 } else { [0.0; 6] }
+    fn or_zero(self) -> [f64; 8] {
+        if !self.0[0].is_finite() {
+            return [0.0; 8];
+        }
+        let mut out = self.0;
+        if !out[6].is_finite() || !out[7].is_finite() {
+            out[6] = 0.0;
+            out[7] = 0.0;
+        }
+        out
     }
 }
 
@@ -2265,6 +2293,7 @@ fn encode_shapes(layer: &Layer) -> Result<(Vec<u8>, Vec<u8>)> {
 pub(crate) struct ShpEncoder {
     st: i32,
     has_z: bool,
+    has_m: bool,
     fields: Vec<DbfField>,
 }
 
@@ -2278,14 +2307,14 @@ impl ShpEncoder {
         if record_len > 65535 || header_len > 65535 {
             return Err(Error::Unsupported("too many fields for a shapefile".into()));
         }
-        Ok(Self { st, has_z: st > 10, fields })
+        Ok(Self { st, has_z: (11..=18).contains(&st), has_m: (21..=28).contains(&st), fields })
     }
 
     /// The `.shp` record of the `i`-th feature (from 0), written at byte `offset` of the file,
     /// with its `.shx` entry. Adds the feature's coordinates to `total`.
     pub(crate) fn record(&self, i: u64, f: &Feature, offset: u64, total: &mut Bounds) -> Result<(Vec<u8>, [u8; 8])> {
         let rec = match &f.geometry {
-            Some(g) => encode_shape(g, self.st, self.has_z, total),
+            Some(g) => encode_shape(g, self.st, self.has_z, self.has_m, total),
             None => NULL_SHAPE.to_le_bytes().to_vec(),
         };
         if (offset as usize + 8 + rec.len()) / 2 > i32::MAX as usize {
@@ -2310,7 +2339,9 @@ impl ShpEncoder {
         buf[24..28].copy_from_slice(&((len / 2) as u32).to_be_bytes());
         buf[28..32].copy_from_slice(&1000u32.to_le_bytes());
         buf[32..36].copy_from_slice(&self.st.to_le_bytes());
-        for (k, v) in [b[0], b[1], b[2], b[3], b[4], b[5], 0.0, 0.0].iter().enumerate() {
+        let zmin = if self.has_z { b[4] } else { 0.0 };
+        let zmax = if self.has_z { b[5] } else { 0.0 };
+        for (k, v) in [b[0], b[1], b[2], b[3], zmin, zmax, b[6], b[7]].iter().enumerate() {
             buf[36 + 8 * k..44 + 8 * k].copy_from_slice(&v.to_le_bytes());
         }
         buf
@@ -2395,7 +2426,7 @@ fn oriented(r: &Ring, exterior: bool) -> Vec<Coord> {
     cs
 }
 
-fn encode_shape(g: &Geometry, st: i32, has_z: bool, total: &mut Bounds) -> Vec<u8> {
+fn encode_shape(g: &Geometry, st: i32, has_z: bool, has_m: bool, total: &mut Bounds) -> Vec<u8> {
     let lin = g.as_linear();
     let parts: Vec<Vec<Coord>> = match lin.as_ref() {
         Geometry::Point(c) => vec![vec![c.clone()]],
@@ -2436,6 +2467,8 @@ fn encode_shape(g: &Geometry, st: i32, has_z: bool, total: &mut Bounds) -> Vec<u
             if let Some(m) = measure(c) {
                 put(&mut out, m);
             }
+        } else if has_m {
+            put(&mut out, measure(c).unwrap_or(-1e39));
         }
         return out;
     }
@@ -2475,6 +2508,18 @@ fn encode_shape(g: &Geometry, st: i32, has_z: bool, total: &mut Bounds) -> Vec<u
             for c in points {
                 put(&mut out, measure(c).unwrap_or(-1e39));
             }
+        }
+    } else if has_m {
+        let ms: Vec<f64> = points.iter().filter_map(|c| measure(c)).collect();
+        let (mmin, mmax) = if ms.is_empty() {
+            (0.0, 0.0)
+        } else {
+            (ms.iter().copied().fold(f64::INFINITY, f64::min), ms.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+        };
+        put(&mut out, mmin);
+        put(&mut out, mmax);
+        for c in points {
+            put(&mut out, measure(c).unwrap_or(-1e39));
         }
     }
     out
@@ -2679,7 +2724,7 @@ mod tests {
             Coord { x: 2.0, y: 2.0, z: Some(3.0), m: Some(8.0) },
         ];
         let shape = Geometry::LineString(coordinates);
-        let record = encode_shape(&shape, 13, true, &mut Bounds::empty());
+        let record = encode_shape(&shape, 13, true, false, &mut Bounds::empty());
         // One part, three XY/Z coordinates; M range starts after the Z array.
         let at = 60 + 4 + 24 * 3;
         let value = |i| f64::from_le_bytes(record[i..i + 8].try_into().unwrap());
@@ -4361,5 +4406,67 @@ mod tests {
             parse_shape(&outer_unknown_inner, OrganizePolygons::default()),
             Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![]), (xyz(&hole[..4]), vec![])]))
         );
+    }
+
+    #[test]
+    fn measured_m_only_and_zm_geometries_roundtrip_with_header_m_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let xym = |x, y, m| Coord { x, y, z: None, m: Some(m) };
+        let xyzm = |x, y, z, m| Coord { x, y, z: Some(z), m: Some(m) };
+
+        // 1. PointM (shape type 21)
+        let mut pt_layer = Layer::new("point_m");
+        pt_layer.add_feature(Some(Geometry::Point(xym(1.0, 2.0, 10.5))), &[]).unwrap();
+        pt_layer.add_feature(Some(Geometry::Point(xym(3.0, 4.0, 25.25))), &[]).unwrap();
+        let pt_path = dir.path().join("point_m.shp");
+        write(&pt_layer, pt_path.to_str().unwrap()).unwrap();
+        let shp_bytes = std::fs::read(&pt_path).unwrap();
+        assert_eq!(i32::from_le_bytes(shp_bytes[32..36].try_into().unwrap()), 21);
+        assert_eq!(f64::from_le_bytes(shp_bytes[84..92].try_into().unwrap()), 10.5);
+        assert_eq!(f64::from_le_bytes(shp_bytes[92..100].try_into().unwrap()), 25.25);
+        let back = read(pt_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap();
+        assert_eq!(back.features[0].geometry, Some(Geometry::Point(xym(1.0, 2.0, 10.5))));
+        assert_eq!(back.features[1].geometry, Some(Geometry::Point(xym(3.0, 4.0, 25.25))));
+
+        // 2. PolyLineM (shape type 23)
+        let mut line_layer = Layer::new("line_m");
+        let line = Geometry::LineString(vec![xym(0.0, 0.0, 5.0), xym(1.0, 2.0, 15.0), xym(3.0, 4.0, 30.0)]);
+        line_layer.add_feature(Some(line.clone()), &[]).unwrap();
+        let line_path = dir.path().join("line_m.shp");
+        write(&line_layer, line_path.to_str().unwrap()).unwrap();
+        let shp_bytes = std::fs::read(&line_path).unwrap();
+        assert_eq!(i32::from_le_bytes(shp_bytes[32..36].try_into().unwrap()), 23);
+        assert_eq!(f64::from_le_bytes(shp_bytes[84..92].try_into().unwrap()), 5.0);
+        assert_eq!(f64::from_le_bytes(shp_bytes[92..100].try_into().unwrap()), 30.0);
+        let back = read(line_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap();
+        assert_eq!(back.features[0].geometry, Some(line));
+
+        // 3. PolygonM (shape type 25)
+        let mut poly_layer = Layer::new("poly_m");
+        let ring = Ring::new(vec![xym(0.0, 0.0, 1.0), xym(0.0, 2.0, 2.0), xym(2.0, 2.0, 3.0), xym(2.0, 0.0, 4.0), xym(0.0, 0.0, 1.0)]);
+        poly_layer.add_feature(Some(Geometry::Polygon { exterior: ring, interiors: vec![] }), &[]).unwrap();
+        let poly_path = dir.path().join("poly_m.shp");
+        write(&poly_layer, poly_path.to_str().unwrap()).unwrap();
+        let shp_bytes = std::fs::read(&poly_path).unwrap();
+        assert_eq!(i32::from_le_bytes(shp_bytes[32..36].try_into().unwrap()), 25);
+        assert_eq!(f64::from_le_bytes(shp_bytes[84..92].try_into().unwrap()), 1.0);
+        assert_eq!(f64::from_le_bytes(shp_bytes[92..100].try_into().unwrap()), 4.0);
+        let back = read(poly_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap();
+        assert!(crate::vector::geometry_dims(back.features[0].geometry.as_ref().unwrap()) == (false, true));
+
+        // 4. PolyLineZM (shape type 13) records both Z and M bounds in header
+        let mut zm_layer = Layer::new("line_zm");
+        let zm = Geometry::LineString(vec![xyzm(0.0, 0.0, 100.0, 2.5), xyzm(1.0, 1.0, 250.0, 9.5)]);
+        zm_layer.add_feature(Some(zm.clone()), &[]).unwrap();
+        let zm_path = dir.path().join("line_zm.shp");
+        write(&zm_layer, zm_path.to_str().unwrap()).unwrap();
+        let shp_bytes = std::fs::read(&zm_path).unwrap();
+        assert_eq!(i32::from_le_bytes(shp_bytes[32..36].try_into().unwrap()), 13);
+        assert_eq!(f64::from_le_bytes(shp_bytes[68..76].try_into().unwrap()), 100.0);
+        assert_eq!(f64::from_le_bytes(shp_bytes[76..84].try_into().unwrap()), 250.0);
+        assert_eq!(f64::from_le_bytes(shp_bytes[84..92].try_into().unwrap()), 2.5);
+        assert_eq!(f64::from_le_bytes(shp_bytes[92..100].try_into().unwrap()), 9.5);
+        let back = read(zm_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap();
+        assert_eq!(back.features[0].geometry, Some(zm));
     }
 }

@@ -236,12 +236,17 @@ pub(crate) fn datum_ellps(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The semi-major axis and inverse flattening of a WKT 1's `SPHEROID` (of its geographic CRS).
+/// The geodetic CRS of a geographic, geocentric or projected CRS node: the node itself, or its
+/// base CRS. `None` for a compound or bound CRS, whose parts are read apart.
+fn geodetic_or_base(root: &wkt1::Node) -> Option<&wkt1::Node> {
+    let geodetic = [keywords::WKT1_GEOGRAPHIC, keywords::WKT1_GEOCENTRIC, keywords::GEOGRAPHIC_OR_GEODETIC_CRS];
+    if geodetic.iter().any(|keys| root.is(keys)) { Some(root) } else { root.geodetic_base() }
+}
+
+/// The semi-major axis and inverse flattening of a WKT 1/2 definition's ellipsoid.
 fn wkt_spheroid(w: &str) -> Option<(f64, f64)> {
     let root = crate::parsed::tree(w)?;
-    let geodetic = ["GEOGCS", "GEOCCS"].iter().any(|k| root.key.eq_ignore_ascii_case(k));
-    let geog = if geodetic { &root } else { root.child("GEOGCS")? };
-    geog.child("DATUM")?.child("SPHEROID")?.ellipsoid()
+    geodetic_or_base(&root)?.datum()?.first_in(keywords::ELLIPSOID)?.ellipsoid()
 }
 
 /// The datum shift PROJ's `pj_datum_set` gives a pipeline step's `+datum=` (`datums.cpp`).
@@ -2565,12 +2570,10 @@ pub(crate) fn is_bound_crs(w: &str) -> bool {
     w.trim_start().get(..8).is_some_and(|k| k.eq_ignore_ascii_case("BOUNDCRS"))
 }
 
-/// The `TOWGS84` parameters of a WKT 1 definition, when they shift.
+/// The `TOWGS84` parameters of a WKT definition, when they shift.
 fn wkt_towgs84(w: &str) -> Option<Vec<f64>> {
     let root = crate::parsed::tree(w)?;
-    let geogcs =
-        if root.key.eq_ignore_ascii_case("GEOGCS") || root.key.eq_ignore_ascii_case("GEOCCS") { &root } else { root.child("GEOGCS")? };
-    let t = geogcs.child("DATUM")?.child("TOWGS84")?;
+    let t = geodetic_or_base(&root)?.datum()?.child("TOWGS84")?;
     let v: Vec<f64> = (0..t.args.len()).filter_map(|i| t.num(i)).collect();
     (v.len() == 3 || v.len() == 7).then_some(v)
 }

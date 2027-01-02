@@ -506,7 +506,8 @@ def main():
             index_layer.CreateFeature(feature)
             feature = index_layer = index_ds = None
             reference = str(directory / "supplied-reference.tif")
-            gdal.Translate(reference, large, srcWin=[400, 200, 8, 8])
+            # The nodata value the catalog is opened with.
+            gdal.Translate(reference, large, srcWin=[400, 200, 8, 8], noData=-9999)
             large = None
             url = f"http://127.0.0.1:{server.server_port}/large.tif"
             lazy = bindings.open_raster(url, lazy=True)
@@ -534,7 +535,8 @@ def main():
                         crs=srs.ExportToWkt(),
                         nodata=-9999,
                     ).write(actual)
-                    result = compare(reference, actual, 0)
+                    # An array is written without the source's metadata items.
+                    result = compare(reference, actual, 0, check_metadata=False)
                     result.update(
                         constructor_http_bytes=constructor_bytes,
                         window_http_bytes=read_bytes,

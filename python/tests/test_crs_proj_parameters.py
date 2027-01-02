@@ -484,11 +484,11 @@ def test_repeated_parameter_exports_reuse_native_gdal_export(monkeypatch):
         return original(definition)
 
     monkeypatch.setattr(_terrio, "crs_to_proj4_gdal", observed)
-    root = crs._root
+    info = crs._info
     for _ in range(100):
         assert crs.to_dict()["zone"] == 33
         assert "+zone=33" in crs.to_proj4()
-        assert crs._root is root
+        assert crs._info is info
     assert calls == [crs.wkt]
 
 
@@ -877,3 +877,40 @@ def test_wkt2_us_survey_feet_exports_units_and_matches_encodings(spec):
     assert crs == CRS.from_wkt(wkt1)
     assert crs == CRS.from_proj4(spec)
     assert CRS.from_user_input(p) == CRS.from_proj4(spec)
+
+
+@pytest.mark.parametrize("wkt", ['GEOGCS["cut",DATUM["d"', "LOCAL_CS["])
+def test_unreadable_wkt_is_refused_before_any_proj4_export(wkt):
+    """Refuse a WKT the PROJ.4 exporter cannot read when the CRS is made."""
+    with pytest.raises(CRSError, match="Invalid WKT"):
+        CRS.from_wkt(wkt)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('PROJECTION["Transverse_Mercator"],', ""),
+        ('"Transverse_Mercator"', '"Unknown_Projection"'),
+        ('PARAMETER["central_meridian",3]', 'PARAMETER["central_meridian",1e400]'),
+        ('UNIT["metre",1]', 'UNIT["metre",0]'),
+        ('SPHEROID["WGS 84",6378137,298.257223563]', 'SPHEROID["bad",-1,0]'),
+        ('DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],', ""),
+    ],
+)
+def test_the_exporter_reads_every_wkt_a_crs_is_made_from(old, new):
+    """Read with the PROJ.4 exporter any WKT that parses, an invalid definition included."""
+    wkt = (
+        'PROJCS["p",GEOGCS["g",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'
+        'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+        'PROJECTION["Transverse_Mercator"],PARAMETER["central_meridian",3],UNIT["metre",1]]'
+    )
+    assert old in wkt
+    # A definition it could not read would raise CRSError.
+    terrio._terrio.crs_to_proj4_gdal(CRS.from_wkt(wkt.replace(old, new)).to_wkt())
+
+
+def test_a_crs_without_a_proj_string_exports_an_empty_one():
+    """Export nothing for an engineering CRS, which GDAL writes no PROJ string for."""
+    crs = CRS.from_wkt('LOCAL_CS["x",UNIT["metre",1]]')
+    assert crs.to_proj4() == ""
+    assert crs.to_dict() == {}

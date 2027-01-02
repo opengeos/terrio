@@ -1248,6 +1248,75 @@ impl SpatialRef {
         self.registered_geographic().unwrap_or_else(|| self.defined_geographic())
     }
 
+    /// Whether the CRS (or the horizontal component of a compound/bound CRS) is projected.
+    pub fn is_projected(&self) -> bool {
+        if let Some(w) = self.to_wkt()
+            && let Some(root) = parsed::tree(&w)
+            && let Some(horiz) = horizontal_root_node(&root)
+        {
+            return horiz.is(&["PROJCS", "PROJCRS", "PROJECTEDCRS", "DERIVEDPROJCRS"]);
+        }
+        !self.is_unknown() && !self.is_geographic()
+    }
+
+    /// Whether the CRS's stored WKT is WKT 2 (ISO 19162).
+    pub fn is_wkt2(&self) -> bool {
+        self.to_wkt().as_deref().and_then(|w| parsed::tree(w).map(|r| model::dialect(w, &r) == model::Dialect::Wkt2)).unwrap_or(false)
+    }
+
+    /// The horizontal axis unit `(name, factor)` (metres or radians) from the CRS's parsed WKT.
+    pub fn horizontal_unit(&self) -> Option<(String, f64)> {
+        let w = self.to_wkt()?;
+        let root = parsed::tree(&w)?;
+        let horiz = horizontal_root_node(&root)?;
+        let unit = horiz
+            .first_in(&["UNIT", "LENGTHUNIT", "ANGLEUNIT"])
+            .or_else(|| horiz.child("CS").and_then(|cs| cs.child("UNIT")))
+            .or_else(|| horiz.child("AXIS").and_then(|ax| ax.first_in(&["LENGTHUNIT", "ANGLEUNIT", "UNIT"])));
+        let Some(unit) = unit else {
+            if horiz.is(&["GEOGCS", "GEOGCRS", "GEODCRS", "GEOGRAPHICCRS", "GEODETICCRS"]) {
+                return Some(("degree".to_string(), std::f64::consts::PI / 180.0));
+            }
+            return None;
+        };
+        let name = unit.name().unwrap_or_default().to_string();
+        let mut factor = unit.num(1).unwrap_or(1.0);
+        if name.eq_ignore_ascii_case("degree") {
+            factor = std::f64::consts::PI / 180.0;
+        }
+        let norm: String = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+        let exact = match norm.as_str() {
+            "ussurveyfoot" | "footus" => Some(0.30480060960121924),
+            "foot" => Some(0.3048),
+            _ => None,
+        };
+        if let Some(exact) = exact
+            && (exact - factor).abs() < 1e-12
+        {
+            factor = exact;
+        }
+        Some((name, factor))
+    }
+
+    /// The horizontal datum or datum ensemble name from the CRS's parsed WKT, when present.
+    pub fn datum_name(&self) -> Option<String> {
+        let w = self.to_wkt()?;
+        let root = parsed::tree(&w)?;
+        let horiz = horizontal_root_node(&root)?;
+        let geog = if horiz.is(&["GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"]) {
+            horiz
+        } else {
+            horiz.first_in(&["GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS", "BASEGEOGRAPHICCRS", "BASEGEODETICCRS"])?
+        };
+        geog.first_in(&["DATUM", "ENSEMBLE", "GEODETICDATUM", "TRF", "DATUMENSEMBLE"])?.name().map(str::to_string)
+    }
+
+    /// Whether the CRS definition carries an explicit bound datum transformation (`TOWGS84`,
+    /// `BOUNDCRS`, or `ABRIDGEDTRANSFORMATION`).
+    pub fn has_explicit_transform(&self) -> bool {
+        self.to_wkt().as_deref().and_then(parsed::tree).is_some_and(|root| node_has_explicit_transform(&root))
+    }
+
     /// [`Self::is_geographic`] of a CRS that is its EPSG code's entry of the registry, by the
     /// method of its PROJ string: without its definition, whose datum transformations a first use
     /// parses. `None` for any other CRS.
@@ -2459,6 +2528,40 @@ fn open_definition_file(path: &str) -> Option<std::fs::File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
+/// Whether `text` parses as a syntactically valid WKT 1 or WKT 2 tree.
+pub fn is_valid_wkt(text: &str) -> bool {
+    parsed::tree(text).is_some()
+}
+
+fn horizontal_root_node(mut node: &wkt1::Node) -> Option<&wkt1::Node> {
+    loop {
+        if node.is(&["COMPD_CS", "COMPOUNDCRS"]) {
+            node = node.args.iter().find_map(|a| match a {
+                wkt1::Arg::Node(n) => Some(n),
+                _ => None,
+            })?;
+        } else if node.is(&["BOUNDCRS"]) {
+            let source = node.child("SOURCECRS")?;
+            node = source.args.iter().find_map(|a| match a {
+                wkt1::Arg::Node(n) => Some(n),
+                _ => None,
+            })?;
+        } else {
+            return Some(node);
+        }
+    }
+}
+
+fn node_has_explicit_transform(node: &wkt1::Node) -> bool {
+    if node.is(&["TOWGS84", "BOUNDCRS", "ABRIDGEDTRANSFORMATION"]) {
+        return true;
+    }
+    node.args.iter().any(|a| match a {
+        wkt1::Arg::Node(n) => node_has_explicit_transform(n),
+        _ => false,
+    })
+}
+
 fn looks_like_wkt(s: &str) -> bool {
     let head = keywords::root_key(s);
     [keywords::HORIZONTAL_CRS, keywords::COMPOUND_CRS, keywords::VERTICAL_CRS, keywords::ENGINEERING_CRS]
@@ -2466,8 +2569,11 @@ fn looks_like_wkt(s: &str) -> bool {
         .any(|keys| keywords::is(head, keys))
 }
 
-/// The name in a WKT definition's outermost node.
+/// The name in a WKT definition's outermost node (via the parsed WKT tree when valid).
 fn wkt_name(wkt: &str) -> Option<String> {
+    if let Some(name) = parsed::tree(wkt).and_then(|root| root.name().map(without_code).map(str::to_string)) {
+        return Some(name);
+    }
     let start = wkt.find('"')? + 1;
     let end = start + wkt[start..].find('"')?;
     Some(without_code(&wkt[start..end]).to_string())

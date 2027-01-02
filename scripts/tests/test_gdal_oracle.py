@@ -181,7 +181,7 @@ class RasterOracleTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_GDAL, "GDAL Python bindings and NumPy are unavailable")
 class VectorOracleTests(unittest.TestCase):
-    def _make_layer(self, wkt_geoms, *, epsg=4326, subtype=None, fids=None):
+    def _make_layer(self, wkt_geoms, *, epsg=4326, subtype=None, fids=None, payloads=None):
         from osgeo import ogr, osr
 
         ds = ogr.GetDriverByName("MEM").CreateDataSource("")
@@ -194,7 +194,7 @@ class VectorOracleTests(unittest.TestCase):
         layer.CreateField(fd)
         for idx, wkt in enumerate(wkt_geoms):
             feat = ogr.Feature(layer.GetLayerDefn())
-            feat.SetField("payload", '{"ok":true}')
+            feat.SetField("payload", '{"ok":true}' if payloads is None else payloads[idx])
             feat.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
             if fids is not None:
                 feat.SetFID(fids[idx])
@@ -253,6 +253,91 @@ class VectorOracleTests(unittest.TestCase):
         self.assertFalse(gdal_oracle._attr_equal(1_000_000_000, 1_000_000_001))
         self.assertTrue(gdal_oracle._attr_equal(1_000_000_000, 1_000_000_000))
         self.assertFalse(gdal_oracle._attr_equal(True, 1))
+
+    def test_unordered_comparison_handles_reordered_features_and_catches_zm_diffs(self):
+        import gdal_oracle
+
+        _ds1, l1 = self._make_layer(["POINT ZM (1 2 3 4)", "POINT ZM (5 6 7 8)"])
+        _ds2, l2 = self._make_layer(["POINT ZM (5 6 7 8)", "POINT ZM (1 2 3 4)"])
+        self.assertEqual(gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False), [])
+
+        _ds3, l3 = self._make_layer(["POINT ZM (5 6 7 9)", "POINT ZM (1 2 3 4)"])
+        diffs = gdal_oracle.compare_vector_layers(l1, l3, ordered=False, check_fids=False)
+        self.assertTrue(any("geometry/dimensions differ" in d for d in diffs), diffs)
+
+    def test_json_numbers_and_key_order_are_compared_exactly(self):
+        import gdal_oracle
+
+        equal = gdal_oracle._attr_equal
+        self.assertTrue(equal('{"a": [1, 2.50]}', '{"a":[1,2.5]}', json_text=True))
+        for a, b in [
+            ("[1]", "[1.0]"),
+            ("[9007199254740993]", "[9007199254740992]"),
+            ('{"a":1,"b":2}', '{"b":2,"a":1}'),
+            ("[true]", "[1]"),
+        ]:
+            self.assertFalse(equal(a, b, json_text=True), (a, b))
+        # Text that only looks like JSON is text.
+        self.assertFalse(equal("[1, 2]", "[1,2]"))
+
+    def test_an_unordered_sample_is_looked_for_in_the_whole_layer(self):
+        import gdal_oracle
+
+        def compare(expected, actual):
+            _ds1, l1 = self._make_layer(["POINT (1 2)"] * len(expected), payloads=expected)
+            _ds2, l2 = self._make_layer(["POINT (1 2)"] * len(actual), payloads=actual)
+            return gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=2)
+
+        self.assertEqual(compare(["a", "b", "c"], ["c", "b", "a"]), [])
+        self.assertIn("feature 1 has no match", compare(["a", "b", "c"], ["c", "x", "a"])[0])
+        # Every ring of the other layer is checked, those past the limit too.
+        ring = "POLYGON ((0 0,0 1,1 1,0 0))"
+        _ds1, l1 = self._make_layer([ring, "POINT (1 2)"])
+        _ds2, l2 = self._make_layer(["POINT (1 2)", ring.replace("0 0))", "0 0.00000001))")])
+        diffs = gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=1, coord_tol=1e-6)
+        self.assertIn("feature 1", diffs[0])
+        # So does a pair that matches at its place, whose rows another order of the layer parts.
+        row = lambda v: (v,)  # noqa: E731
+        near = lambda e, a: abs(e[0] - a[0]) <= 1e-9  # noqa: E731
+        expected = [row(1.0000001000), row(1.0000001016)]
+        for actual in ([row(1.0000001008), row(1.0000000992)], [row(1.0000000992), row(1.0000001008)]):
+            self.assertIsNone(gdal_oracle._unmatched_pair(expected, actual, near))
+        self.assertEqual(gdal_oracle._unmatched_pair(expected, [row(1.0000001008), row(2.0)], near), (1, 1))
+        # An earlier match moves when a later row has no other, in a sample and in a whole layer.
+        for limit in (2, None):
+            _ds1, l1 = self._make_layer(["POINT (0.0000008 0)", "POINT (0.0000016 0)"])
+            _ds2, l2 = self._make_layer(["POINT (0.0000008 0)", "POINT (0 0)"])
+            diffs = gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False, max_features=limit, coord_tol=1e-6)
+            self.assertEqual(diffs, [])
+        # Two equal rows need two matches.
+        self.assertIn("feature 1 has no match", compare(["a", "a", "c"], ["c", "b", "a"])[0])
+
+    def test_sort_keys_keep_integers_exact(self):
+        import gdal_oracle
+        from osgeo import ogr
+
+        key = gdal_oracle._sort_key_value
+        self.assertLess(key(9007199254740992), key(9007199254740993))
+        # Integers beyond the range of a float, in and out of JSON, next to floats.
+        huge = 10**400
+        self.assertLess(key(1.5), key(huge))
+        self.assertLess(key("[9007199254740992]"), key("[9007199254740993]"))
+        self.assertLess(key("[1.5]"), key(f"[{huge}]"))
+        self.assertEqual(key(1.0000000001), key(1))
+
+        texts = [f"[{huge}]", f"[{huge + 1}]", "[0.5]"]
+        points = ["POINT (1 2)"] * 3
+        _ds1, l1 = self._make_layer(points, payloads=texts, subtype=ogr.OFSTJSON)
+        _ds2, l2 = self._make_layer(points, payloads=texts[::-1], subtype=ogr.OFSTJSON)
+        self.assertEqual(gdal_oracle.compare_vector_layers(l1, l2, ordered=False, check_fids=False), [])
+
+    def test_unordered_rows_with_one_rounded_key_match_in_either_order(self):
+        import gdal_oracle
+
+        expected = [1.0, 1.0000000001, 2.0]
+        self.assertIsNone(gdal_oracle._unmatched_pair(expected, [1.0000000001, 1.0, 2.0], lambda e, a: e == a))
+        # A tolerance would match a neighbor: a second match needs a second row.
+        self.assertEqual(gdal_oracle._unmatched_pair([1, 1, 2], [1, 2, 2], lambda e, a: e == a), (1, 1))
 
 
 if __name__ == "__main__":

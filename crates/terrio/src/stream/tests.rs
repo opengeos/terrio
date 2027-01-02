@@ -4022,3 +4022,37 @@ fn geoparquet_reopen_preserves_selected_fields_and_profile() {
     }
     assert_eq!(profile, LayerProfile::of(&original));
 }
+
+/// The open options a stream's driver does not read are warned of once, for the driver the content
+/// gives rather than the extension.
+#[test]
+fn streams_warn_once_of_open_options_for_the_driver_that_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let esri = dir.path().join("esri.json").to_string_lossy().into_owned();
+    std::fs::write(
+        &esri,
+        r#"{"geometryType":"esriGeometryPoint","spatialReference":{"wkid":4326},"fields":[{"name":"a","type":"esriFieldTypeInteger"}],"features":[{"attributes":{"a":1},"geometry":{"x":1,"y":2}}]}"#,
+    )
+    .unwrap();
+    let geojson = dir.path().join("plain.json").to_string_lossy().into_owned();
+    std::fs::write(
+        &geojson,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
+    )
+    .unwrap();
+    let mut paths = vec![(esri, "ESRIJSON"), (geojson.clone(), "GeoJSON")];
+    #[cfg(feature = "sqlite")]
+    {
+        let gpkg = dir.path().join("p.gpkg").to_string_lossy().into_owned();
+        let layers = crate::open_vector(&geojson, &Default::default()).unwrap().layers;
+        crate::write_vector(&layers, &gpkg, &Default::default()).unwrap();
+        paths.push((gpkg, "GPKG"));
+    }
+    let mut options = VectorOpenOptions::default();
+    options.set_open_options([("ENCODING", "UTF-8")]).unwrap();
+    for (path, driver) in paths {
+        let _ = crate::warnings::take();
+        assert_eq!(open_layers(&path, &options, 10).unwrap().len(), 1);
+        assert_eq!(crate::warnings::take(), [format!("driver {driver} ignores unsupported Shapefile open option")], "{path}");
+    }
+}

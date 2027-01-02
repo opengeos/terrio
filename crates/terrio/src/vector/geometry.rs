@@ -826,19 +826,21 @@ impl Geometry {
     // ── GeoPackage WKB (GP header + ISO WKB) ─────────────────────────────────
 
     /// Encode to GeoPackage WKB (`GP` header + ISO WKB + optional XY envelope).
+    ///
+    /// Matches OGC GeoPackage and GDAL encoding: omits the envelope for `Point` geometries,
+    /// sets the empty-geometry flag bit when the bounding box is empty, and delegates WKB
+    /// serialization to the shared ISO WKB encoder (preserving Z, M, and ring closure).
     pub fn to_gpkg_wkb(&self, srs_id: i32) -> Vec<u8> {
-        let bb = self.bbox();
-        let env_flag: u8 = if bb.is_some() { 1 } else { 0 };
-        let mut out = Vec::new();
-        out.extend_from_slice(b"GP");
-        out.push(0x00); // version
-        out.push((env_flag << 1) | 0x01); // flags: env=XY, LE byte order
+        let bbox = self.bbox();
+        let point = matches!(self, Geometry::Point(_));
+        let envelope = if point { 0u8 } else { bbox.as_ref().map_or(0, |_| 1) };
+        let empty = bbox.is_none();
+        let mut out = vec![b'G', b'P', 0x00, 0x01 | (envelope << 1) | (u8::from(empty) << 4)];
         out.extend_from_slice(&srs_id.to_le_bytes());
-        if let Some(b) = bb {
-            out.extend_from_slice(&b.min_x.to_le_bytes());
-            out.extend_from_slice(&b.max_x.to_le_bytes());
-            out.extend_from_slice(&b.min_y.to_le_bytes());
-            out.extend_from_slice(&b.max_y.to_le_bytes());
+        if let (1, Some(b)) = (envelope, &bbox) {
+            for v in [b.min_x, b.max_x, b.min_y, b.max_y] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         }
         crate::drivers::vector::wkb::write_iso_wkb(&mut out, self);
         out

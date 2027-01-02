@@ -1279,8 +1279,10 @@ impl TiffOptions {
             o.sparse = false;
         }
         let driver_name = if cog { "COG" } else { "GTiff" };
+        let mut warned_keys: Vec<&str> = Vec::new();
         for (key, _) in &options.creation_options {
-            if !is_known_creation_option(key, cog) {
+            if !is_known_creation_option(key, cog) && !warned_keys.iter().any(|seen| seen.eq_ignore_ascii_case(key)) {
+                warned_keys.push(key.as_str());
                 crate::warnings::warn(format!("driver {driver_name} does not support creation option {key}"));
             }
         }

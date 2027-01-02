@@ -29,13 +29,9 @@ use super::parquet_options::{GeoParquetVersion, ParquetCompression, ParquetGeoTy
 use super::profile::LayerProfile;
 use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type_of};
 use crate::crs::SpatialRef;
-use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
 use crate::vector::{Coord, Curve, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring, Surface};
 use crate::{Error, Result};
-use arrow_array::builder::{
-    ArrayBuilder, BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
-    StringBuilder,
-};
+use arrow_array::builder::{BinaryBuilder, Float32Builder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
@@ -2219,7 +2215,14 @@ impl ParquetEncoder {
         let first = stored.as_ref().map_or(0, |s| fields.len() - s.joined);
         let built = first..fields.len() - joined.as_ref().map_or(0, |j| j.fields().count());
         let mut schema_fields: Vec<Field> = stored.iter().flat_map(|s| s.fields().cloned()).collect();
-        schema_fields.extend(built.clone().map(|i| Field::new(&fields[i].name, kinds[i].data_type(), true)));
+        schema_fields.extend(built.clone().map(|i| {
+            let mut field = Field::new(&fields[i].name, kinds[i].data_type(), true);
+            if matches!(kinds[i], Kind::Json) {
+                field = field
+                    .with_metadata(std::collections::HashMap::from([(crate::arrow::EXTENSION_NAME.to_string(), "arrow.json".to_string())]));
+            }
+            field
+        }));
         // The names of the fields joined may have changed.
         let names = fields[built.end..].iter().map(|f| &f.name);
         schema_fields.extend(joined.iter().flat_map(|j| j.fields()).zip(names).map(|(f, n)| f.clone().with_name(n)));
@@ -2272,7 +2275,7 @@ impl ParquetEncoder {
         // The fields written from the features, and those joined, are the last columns before the geometry.
         let written = self.built.clone().map(|i| (i, &layer.schema.fields()[i]));
         for (i, f) in written.filter(|(_, f)| f.field_type == FieldType::Json) {
-            if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
+            if let Some(element) = options.list_types.get(&f.name).and_then(|t| crate::arrow::list_element(*t)) {
                 self.kinds[i] = Kind::List(element);
                 fields[geometry + i - layer.schema.len()] = Field::new(&f.name, self.kinds[i].data_type(), true);
             }
@@ -2703,82 +2706,12 @@ enum Kind {
     Int64,
     Float64,
     Utf8,
+    Json,
     Bool,
     Binary,
     Date32,
     Timestamp,
-    List(ListElement),
-}
-
-/// The type of the elements of a list column.
-#[derive(Clone, Copy)]
-enum ListElement {
-    Bool,
-    Int16,
-    Int32,
-    Int64,
-    Float32,
-    Float64,
-    Utf8,
-}
-
-/// The element type GDAL 3.13.3 gives the column of a list field; `None` when `t` is no list.
-fn list_element(t: OgrType) -> Option<ListElement> {
-    Some(match (t.field_type, t.subtype) {
-        (OgrFieldType::IntegerList, OgrFieldSubType::Boolean) => ListElement::Bool,
-        (OgrFieldType::IntegerList, OgrFieldSubType::Int16) => ListElement::Int16,
-        (OgrFieldType::IntegerList, _) => ListElement::Int32,
-        (OgrFieldType::Integer64List, _) => ListElement::Int64,
-        (OgrFieldType::RealList, OgrFieldSubType::Float32) => ListElement::Float32,
-        (OgrFieldType::RealList, _) => ListElement::Float64,
-        (OgrFieldType::StringList, _) => ListElement::Utf8,
-        _ => return None,
-    })
-}
-
-impl ListElement {
-    /// The field of the elements, named as the Parquet format asks and GDAL does.
-    fn field(self) -> Arc<Field> {
-        let data_type = match self {
-            Self::Bool => DataType::Boolean,
-            Self::Int16 => DataType::Int16,
-            Self::Int32 => DataType::Int32,
-            Self::Int64 => DataType::Int64,
-            Self::Float32 => DataType::Float32,
-            Self::Float64 => DataType::Float64,
-            Self::Utf8 => DataType::Utf8,
-        };
-        Arc::new(Field::new("element", data_type, true))
-    }
-
-    fn build<'a>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef> {
-        match self {
-            Self::Bool => self.build_as::<bool, BooleanBuilder>(values),
-            Self::Int16 => self.build_as::<i16, Int16Builder>(values),
-            Self::Int32 => self.build_as::<i32, Int32Builder>(values),
-            Self::Int64 => self.build_as::<i64, Int64Builder>(values),
-            Self::Float32 => self.build_as::<f32, Float32Builder>(values),
-            Self::Float64 => self.build_as::<f64, Float64Builder>(values),
-            Self::Utf8 => self.build_as::<String, StringBuilder>(values),
-        }
-    }
-
-    fn build_as<'a, T, B>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef>
-    where
-        T: serde::de::DeserializeOwned,
-        B: ArrayBuilder + Default + Extend<Option<T>>,
-    {
-        let mut lists = ListBuilder::new(B::default()).with_field(self.field());
-        for v in values {
-            let list = match v {
-                None => None,
-                Some(FieldValue::Text(s)) => Some(serde_json::from_str::<Vec<Option<T>>>(s).map_err(|e| perr(&e))?),
-                Some(v) => return Err(perr(&format!("a list column cannot hold {v:?}"))),
-            };
-            lists.append_option(list);
-        }
-        Ok(Arc::new(lists.finish()))
-    }
+    List(crate::arrow::ListElement),
 }
 
 fn column_kind(profile: &LayerProfile, i: usize, f: &FieldDef) -> Kind {
@@ -2790,6 +2723,7 @@ fn column_kind(profile: &LayerProfile, i: usize, f: &FieldDef) -> Kind {
         FieldType::Float => Kind::Float64,
         FieldType::Boolean => Kind::Bool,
         FieldType::Blob => Kind::Binary,
+        FieldType::Json => Kind::Json,
         FieldType::Date if p.all_dates => Kind::Date32,
         FieldType::DateTime if p.all_datetimes => Kind::Timestamp,
         _ => Kind::Utf8,
@@ -2802,7 +2736,7 @@ impl Kind {
             Kind::Int32 => DataType::Int32,
             Kind::Int64 => DataType::Int64,
             Kind::Float64 => DataType::Float64,
-            Kind::Utf8 => DataType::Utf8,
+            Kind::Utf8 | Kind::Json => DataType::Utf8,
             Kind::Bool => DataType::Boolean,
             Kind::Binary => DataType::Binary,
             Kind::Date32 => DataType::Date32,
@@ -2830,7 +2764,7 @@ impl Kind {
             Kind::Timestamp => Arc::new(TimestampMillisecondArray::from(
                 values.map(|v| v.and_then(FieldValue::as_str).and_then(parse_datetime)).collect::<Vec<_>>(),
             )),
-            Kind::Utf8 => {
+            Kind::Utf8 | Kind::Json => {
                 let mut b = StringBuilder::new();
                 for v in values {
                     match v {

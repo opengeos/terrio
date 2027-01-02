@@ -1111,6 +1111,7 @@ pub(crate) mod codec {
 
     /// Keeps the layers the options ask for.
     pub(super) fn finish_vector(layers: Vec<Layer>, name: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Dataset> {
+        options.warn_unsupported_for_driver(driver);
         let names: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
         let mut layers = crate::dataset::select_layers(layers, name, options)?;
         // Preserve empty MVT datasets; explicit missing selections are checked above.
@@ -1149,15 +1150,29 @@ pub(crate) mod codec {
                 encode(&ds.raster, &opts)
             }
             RasterDriver::AAIGrid => {
+                let mut co = crate::drivers::options::CreationOptions::new(&options.creation_options);
+                co.allow(&["GEOREFERENCED"]);
+                co.warn_unknown(driver.name());
                 let mut out = Vec::new();
                 crate::drivers::esri_ascii_legacy::write_to(&mut out, &ds.raster, ds.nodata())?;
                 Ok(out)
             }
             #[cfg(feature = "sqlite")]
-            RasterDriver::GPKG => crate::drivers::gpkg::to_bytes(&ds.raster, ds.nodata(), table, options.compression.as_deref()),
+            RasterDriver::GPKG => {
+                let mut co = crate::drivers::options::CreationOptions::new(&options.creation_options);
+                co.allow(&["GEOREFERENCED"]);
+                let tile_format = options.compression.as_deref().or(co.get("TILE_FORMAT"));
+                let raster_table = co.get("RASTER_TABLE").unwrap_or(table);
+                co.warn_unknown(driver.name());
+                crate::drivers::gpkg::to_bytes(&ds.raster, ds.nodata(), raster_table, tile_format)
+            }
             #[cfg(feature = "jp2")]
             RasterDriver::JP2 => {
                 let inherited = options.inherited_from(ds, Some(driver));
+                let mut co = crate::drivers::options::CreationOptions::new(&inherited.creation_options);
+                co.allow(&["GEOREFERENCED"]);
+                co.allow(crate::drivers::JP2_CREATION_OPTIONS);
+                co.warn_unknown(driver.name());
                 let jp2 = crate::drivers::jp2::to_bytes(
                     &ds.raster,
                     crate::drivers::common::georeferenced(&inherited.creation_options),
@@ -1188,19 +1203,26 @@ pub(crate) mod codec {
             }
             #[cfg(feature = "netcdf-hdf5")]
             RasterDriver::NetCDF => {
-                let co =
-                    |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+                let mut co = crate::drivers::options::CreationOptions::new(&options.creation_options);
+                co.allow(&["GEOREFERENCED"]);
                 let o = crate::drivers::netcdf_write::Options {
-                    format: co("FORMAT"),
-                    compress: co("COMPRESS").or(options.compression.as_deref()),
-                    zlevel: co("ZLEVEL"),
-                    chunking: co("CHUNKING"),
-                    group: co("GROUP"),
+                    format: co.get("FORMAT"),
+                    compress: co.get("COMPRESS").or(options.compression.as_deref()),
+                    zlevel: co.get("ZLEVEL"),
+                    chunking: co.get("CHUNKING"),
+                    group: co.get("GROUP"),
                 };
+                co.warn_unknown(driver.name());
                 crate::drivers::netcdf_write::to_bytes(&ds.raster, ds.nodata(), ds.integer_nodata(), &o)
             }
             #[cfg(feature = "zarr")]
-            RasterDriver::Zarr => write_zarr(ds, options, table),
+            RasterDriver::Zarr => {
+                let mut co = crate::drivers::options::CreationOptions::new(&options.creation_options);
+                co.allow(&["GEOREFERENCED"]);
+                co.allow(crate::drivers::ZARR_CREATION_OPTIONS);
+                co.warn_unknown(driver.name());
+                write_zarr(ds, options, table)
+            }
             #[cfg(feature = "tiles")]
             RasterDriver::MBTiles | RasterDriver::PMTiles => {
                 let kind =
@@ -1216,6 +1238,7 @@ pub(crate) mod codec {
 
     /// Writes layers to bytes with the in-memory codecs.
     pub(crate) fn write_vector(layers: &[Layer], driver: VectorDriver, options: &VectorWriteOptions) -> Result<Vec<u8>> {
+        crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
         driver.ensure_built()?;
         #[cfg(feature = "tiles")]
         if matches!(driver, VectorDriver::MBTiles | VectorDriver::PMTiles) {
@@ -1431,6 +1454,20 @@ mod tests {
                 assert!(error.to_string().contains(".zip"), "{error}");
             }
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_tile_format_the_compression_overrides_is_not_an_unknown_option() {
+        let options = RasterWriteOptions {
+            compression: Some("PNG".into()),
+            creation_options: vec![("TILE_FORMAT".into(), "JPEG".into()), ("NO_SUCH".into(), "1".into())],
+            ..Default::default()
+        };
+        let _ = crate::warnings::take();
+        codec::write_raster(&raster(1, DataType::U8), RasterDriver::GPKG, &options, "t").unwrap();
+        let warnings = crate::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains("NO_SUCH")) && !warnings.iter().any(|w| w.contains("TILE_FORMAT")), "{warnings:?}");
     }
 
     #[test]

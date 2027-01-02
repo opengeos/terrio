@@ -796,7 +796,7 @@ impl Route {
             let own = src.rotation_only_to(dst)
                 || src.bound_to(dst).is_some()
                 || dst.bound_to(src).is_some()
-                || list.iter().any(|l| l.op.name.is_empty());
+                || list.iter().any(|l| l.op.is_own_shift());
             if !own && !list.is_empty() && !list.iter().any(|l| l.op.ballpark) {
                 list.push(Leg { op: Arc::new(ballpark_op(src, dst)), reverse: false });
             }

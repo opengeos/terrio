@@ -185,6 +185,14 @@ pub(crate) struct Op {
     pub name: String,
 }
 
+impl Op {
+    /// Whether this operation represents a CRS's own inline datum shift (`+towgs84`, `+nadgrids`,
+    /// or WKT 2 `BOUNDCRS`), which has no registered EPSG operation name and is not a ballpark.
+    pub(crate) fn is_own_shift(&self) -> bool {
+        self.name.is_empty() && !self.ballpark
+    }
+}
+
 /// Whether PROJ prefers an operation of this name among those of equal accuracy: one that uses
 /// the NADCON5 NAD83 to NAD83(HARN) transformations, GDA94 to WGS 84 (1) or GDA2020 to WGS 84
 /// (2) (PROJ's `isPriorityOp`, on the operation's whole name).

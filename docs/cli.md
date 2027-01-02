@@ -3566,7 +3566,7 @@ Replaces the geometries of the first layer (or `-l`) with points read from numer
 fields (text must hold a number, surrounding spaces allowed; null numbers are 0, as in GDAL),
 keeping every field. `--z` and `--m` add Z and M. `--dst-crs` assigns a CRS without
 reprojecting; without it the points have none, as in GDAL. Unlike GDAL, Integer64 fields are
-accepted. GeoPackage writers, WKB exports and GeoArrow exports preserve M values; writers for
+accepted. GeoPackage and Shapefile writers, WKB exports and GeoArrow exports preserve M values; writers for
 formats without measure support drop them (and Shapefile ZIP writing refuses M coordinates).
 
 Text coordinates accept NaN and infinity as GDAL 3.13.3 does; use finite coordinates for
@@ -3964,8 +3964,8 @@ share. `--append` to an existing layer keeps that layer's declaration, and other
 declare the type their features share. `--linear` approximates circular arcs at GDAL's default
 4° step; `--curve` promotes linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`,
 `MULTICURVE` or `MULTISURFACE`.
-Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
-WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
+Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage and
+Shapefile writers, WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
 them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
 its geometries.
 

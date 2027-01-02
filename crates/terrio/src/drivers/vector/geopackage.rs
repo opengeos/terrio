@@ -116,19 +116,7 @@ pub(super) fn now() -> String {
 
 /// The GeoPackage geometry encoding: the `GP` header with the envelope, then ISO WKB.
 pub(super) fn gpkg_geometry(g: &Geometry, srs_id: i32) -> Vec<u8> {
-    let bbox = g.bbox();
-    let point = matches!(g, Geometry::Point(_));
-    let envelope = if point { 0 } else { bbox.as_ref().map_or(0, |_| 1) };
-    let empty = bbox.is_none();
-    let mut out = vec![b'G', b'P', 0, 1 | (envelope << 1) | (u8::from(empty) << 4)];
-    out.extend_from_slice(&srs_id.to_le_bytes());
-    if let (1, Some(b)) = (envelope, &bbox) {
-        for v in [b.min_x, b.max_x, b.min_y, b.max_y] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    super::wkb::write_iso_wkb(&mut out, g);
-    out
+    g.to_gpkg_wkb(srs_id)
 }
 
 const UNDEFINED_WKT: &str =

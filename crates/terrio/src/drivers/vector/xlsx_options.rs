@@ -120,6 +120,27 @@ impl Default for XlsxOptions {
 }
 
 impl XlsxOptions {
+    /// Whether any XLSX-specific open option (beyond CSV-shared geometry names) differs from its default.
+    pub(crate) fn has_xlsx_only_open_options(&self) -> bool {
+        self.headers != XlsxHeaders::Auto
+            || self.field_types != XlsxFieldTypes::Auto
+            || self.header_rows.is_some()
+            || self.first_row != 1
+            || self.last_row.is_some()
+            || self.first_column != 0
+            || self.last_column.is_some()
+    }
+
+    /// Whether any XLSX open option differs from its default.
+    pub(crate) fn has_open_options(&self) -> bool {
+        self.has_xlsx_only_open_options()
+            || !self.x_possible_names.is_empty()
+            || !self.y_possible_names.is_empty()
+            || !self.z_possible_names.is_empty()
+            || !self.geom_possible_names.is_empty()
+            || !self.keep_geom_columns
+            || self.crs.is_some()
+    }
     /// Whether an option that lays out a written sheet is set.
     pub(crate) fn has_layout(&self) -> bool {
         self.header_bold

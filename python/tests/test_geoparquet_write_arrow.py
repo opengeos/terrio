@@ -125,7 +125,12 @@ def test_columns_parquet_does_not_hold_go_through_a_layer(tmp_path):
         terrio.write_vector(given, path)
         written = pq.read_table(path)
         assert written.schema.field("day").type == pa.date32()
-        assert written.schema.field("embedding").type == pa.string()
+        emb = written.schema.field("embedding")
+        if hasattr(pa, "json_"):
+            assert emb.type == pa.json_()
+        else:
+            assert emb.type == pa.string()
+            assert (emb.metadata or {}).get(b"ARROW:extension:name") == b"arrow.json"
 
 
 def test_other_formats_hold_the_types_of_a_layer(tmp_path):

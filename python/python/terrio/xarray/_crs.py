@@ -17,11 +17,61 @@ mapping of projection methods to CF grid mappings (pyproj: MIT license).
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from terrio._crs import names_init_file
-from terrio.rio.crs import CRS, _child, _parse_wkt
+from terrio.rio.crs import CRS
+
+
+def _parse_wkt(wkt: str) -> list[Any] | None:
+    """Parses WKT1 into nested lists for CF-1.8 attribute extraction."""
+    tokens = re.findall(r'"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*|[-+0-9.eE]+|[\[\](),]', wkt)
+    stack: list[list[Any]] = []
+    root: list[Any] | None = None
+    keyword: str | None = None
+    for tok in tokens:
+        if tok in "[(":
+            node: list[Any] = [keyword or ""]
+            if stack:
+                stack[-1].append(node)
+            stack.append(node)
+            keyword = None
+        elif tok in "])":
+            if keyword is not None and stack:
+                stack[-1].append(keyword)
+                keyword = None
+            if not stack:
+                return None
+            done = stack.pop()
+            if not stack:
+                root = done
+        elif tok == ",":
+            if keyword is not None and stack:
+                stack[-1].append(keyword)
+                keyword = None
+        elif tok.startswith('"'):
+            if stack:
+                stack[-1].append(tok[1:-1].replace('""', '"'))
+        elif re.match(r"[-+0-9.]", tok):
+            if stack:
+                try:
+                    stack[-1].append(float(tok))
+                except ValueError:
+                    stack[-1].append(tok)
+        else:
+            keyword = tok
+    return root
+
+
+def _child(node: list[Any], *names: str) -> list[Any] | None:
+    """The first child node with one of the upper-case keywords."""
+    for c in node[1:]:
+        if isinstance(c, list) and c and str(c[0]).upper() in names:
+            return c
+    return None
+
 
 # Datum names as PROJ reads them from WKT1 (GDAL's names, with underscores).
 _DATUM_NAMES = {

@@ -445,18 +445,38 @@ def normalize_text(v):
     return s
 
 
-def same_geometry(a, b):
-    """Whether two geometries match: matching area, length and bounds within tolerance.
+def as_multi(coords):
+    """A geometry's coordinates as the multi geometry of one part.
+
+    Args:
+        coords: A :func:`gdal_oracle._geometry_coords` node.
+
+    Returns:
+        The node of a multi geometry, for a point, line or polygon; other nodes as they are.
+    """
+    multi = {ogr.wkbPoint: ogr.wkbMultiPoint, ogr.wkbLineString: ogr.wkbMultiLineString, ogr.wkbPolygon: ogr.wkbMultiPolygon}
+    return (multi[coords[0]], *coords[1:3], [coords]) if coords[0] in multi else coords
+
+
+def same_geometry(a, b, *, exact_vertices=True):
+    """Whether two geometries match.
 
     Args:
         a: The source GDAL geometry, or None.
         b: The converted GDAL geometry, or None.
+        exact_vertices: Require the same Z/M dimensions and coordinate sequences, compared by
+            :mod:`gdal_oracle`. A single geometry and the multi geometry of it alone match, as
+            formats with one geometry type per layer write it. When False, compare the
+            envelope, area and length.
 
     Returns:
         True when they match.
     """
     if a is None or b is None or a.IsEmpty() or b.IsEmpty():
         return (a is None or a.IsEmpty()) == (b is None or b.IsEmpty())
+    if exact_vertices:
+        ca, cb = gdal_oracle._geometry_coords(a), gdal_oracle._geometry_coords(b)
+        return gdal_oracle._coords_equal(as_multi(ca), as_multi(cb), 1e-6)
     if not all(close(x, y, 1e-7) for x, y in zip(a.GetEnvelope(), b.GetEnvelope())):
         return False
     return close(a.GetArea(), b.GetArea(), 1e-6) and close(a.Length(), b.Length(), 1e-6)
@@ -465,8 +485,11 @@ def same_geometry(a, b):
 def compare_roundtrip(src, out, limit=200, missing_fields=None):
     """Compare what GDAL reads from a source and from terrio's conversion of it.
 
-    Features are matched by position when both keep the order, and otherwise by their
-    attribute values (formats with spatial indexes reorder features).
+    GeoPackage, FlatGeobuf and GeoParquet outputs are compared with
+    :func:`gdal_oracle.compare_vector_layers`. Where it reports a difference, which a changed
+    field type or feature order makes too, the features are matched by their attribute values,
+    with the same coordinates in every dimension. Other formats are compared by the envelope,
+    area and length of the features matched so.
 
     Args:
         src: The source dataset path.
@@ -479,6 +502,9 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         A list of differences.
     """
     a, b = open_vector(src), open_vector(out)
+    out_ext = os.path.splitext(str(out))[1].lower()
+    # Formats that keep exact vertex order, Z/M dimensions, and OGR subtypes without reorienting.
+    strict_vertex_format = out_ext in (".gpkg", ".fgb", ".parquet")
     diffs = []
     for i in range(min(a.GetLayerCount(), b.GetLayerCount())):
         la, lb = a.GetLayer(i), b.GetLayer(i)
@@ -502,6 +528,23 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
             ea, eb = la.GetExtent(), lb.GetExtent()
             if not all(close(x, y, 1e-7) for x, y in zip(ea, eb)):
                 diffs.append(f"{name}: extent {eb} vs {ea}")
+        if strict_vertex_format and not missing:
+            oracle_diffs = gdal_oracle.compare_vector_layers(
+                la,
+                lb,
+                check_fids=False,
+                check_field_types=False,
+                check_field_subtypes=False,
+                check_crs=False,
+                check_ring_closure=True,
+                check_exact_vertices=True,
+                ordered=(out_ext != ".fgb"),
+                null_empty_str_equal=True,
+                coord_tol=1e-6,
+                max_features=limit,
+            )
+            if not oracle_diffs:
+                continue
         sa = layer_features(la, limit)
         sb = layer_features(lb, 10**9 if lb.GetFeatureCount() < 100000 else limit)
         common = [f for f in fa if f in fb]
@@ -510,7 +553,15 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         for j, (attrs, geom) in enumerate(sa):
             cands = [sb[j]] if j < len(sb) else []
             cands += [c for c in sb if all(same_value(attrs[f], c[0].get(f)) for f in common)]
-            match = next((c for c in cands if all(same_value(attrs[f], c[0].get(f)) for f in common) and same_geometry(geom, c[1])), None)
+            match = next(
+                (
+                    c
+                    for c in cands
+                    if all(same_value(attrs[f], c[0].get(f)) for f in common)
+                    and same_geometry(geom, c[1], exact_vertices=strict_vertex_format)
+                ),
+                None,
+            )
             if match is None:
                 bad += 1
                 if bad == 1:

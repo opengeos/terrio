@@ -210,23 +210,23 @@ fn check(luts: &[BandLut], bands: usize, o: &EnhanceOptions) -> Result<()> {
 fn header(src: &RasterDataset, o: &EnhanceOptions) -> Result<RasterDataset> {
     let bands = src.band_count();
     let mut out = super::raster_header(super::Grid::of(&src.raster), o.output_type, bands, None, &src.crs())?;
-    if let Some(gt) = src.affine {
-        out.set_geo_transform(gt);
-    }
-    out.gcps = src.gcps.clone();
-    out.raster.metadata = src.raster.metadata.iter().filter(|(k, _)| !k.starts_with("STATISTICS_")).cloned().collect();
+    let mut profile = src.profile().derive_for_type_cast(src.raster.data_type, o.output_type);
+    profile.strip_statistics();
+    profile.clear_color_tables();
+    profile.metadata_domains.clear();
     let same = src.raster.data_type == o.output_type;
-    out.band_nodata = (1..=bands).map(|b| src.band_nodata(b).filter(|_| same)).collect();
-    out.has_nodata = out.band_nodata.first().copied().flatten().is_some();
-    if let Some(nd) = out.band_nodata.first().copied().flatten() {
-        out.raster.nodata = nd;
-    }
-    out.band_metadata = (0..bands)
+    let band_nodata: Vec<Option<f64>> = (1..=bands).map(|b| src.band_nodata(b).filter(|_| same)).collect();
+    profile.set_band_nodata(band_nodata, out.raster.nodata);
+    super::pixel::clear_exact_nodata(&mut profile);
+    profile.band_metadata = (0..bands)
         .map(|b| {
             let m = src.band_metadata.get(b).cloned().unwrap_or_default();
             crate::BandMetadata { description: m.description, color_interp: m.color_interp, ..Default::default() }
         })
         .collect();
+    // A new raster, not one of the source's format, whose default color interpretation it would take.
+    profile.driver = out.driver;
+    profile.apply_same_grid_to(&mut out);
     Ok(out.unreferenced_as(src))
 }
 
@@ -406,6 +406,30 @@ mod tests {
         let out = enhance(&ds, &luts, &EnhanceOptions { output_type: DataType::F64, ..Default::default() }).unwrap();
         assert_eq!(out.raster.data.to_f64_vec(), vec![nodata, 42.]);
         assert_eq!(out.band_nodata(1), Some(nodata));
+    }
+
+    /// The output of a source in a format without a default color interpretation is Gray, as
+    /// `gdalenhance` 3.13.3 writes it in GeoTIFF.
+    #[test]
+    fn the_output_is_gray_whatever_the_source_format() {
+        let grid = super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let mut ds = super::super::build_raster_data(grid, RasterData::U8(vec![1, 5]), 1, None, &Default::default()).unwrap();
+        ds.driver = crate::formats::RasterDriver::HFA;
+        let out = enhance(&ds, &linear_luts(1, 0., 255.).unwrap(), &EnhanceOptions::default()).unwrap();
+        assert_eq!(out.band_color_interp(1), "Gray");
+    }
+
+    #[test]
+    fn a_rounded_integer_nodata_is_declared_as_it_is_written() {
+        let exact = 9_007_199_254_740_993u64;
+        let grid = super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let mut ds =
+            super::super::build_raster_data(grid, RasterData::U64(vec![exact, 5]), 1, Some(exact as f64), &Default::default()).unwrap();
+        ds.integer_nodata = Some(i128::from(exact));
+        let luts = linear_luts(1, 0., 255.).unwrap();
+        let out = enhance(&ds, &luts, &EnhanceOptions { output_type: DataType::U64, ..Default::default() }).unwrap();
+        let RasterData::U64(pixels) = &out.raster.data else { panic!("{:?}", out.raster.data_type) };
+        assert_eq!(out.band_integer_nodata(1).unwrap_or(out.nodata().unwrap() as i128), i128::from(pixels[0]));
     }
 
     #[test]

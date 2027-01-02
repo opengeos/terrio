@@ -69,6 +69,9 @@ struct Anchors {
 
 fn anchors(s: &SpatialRef) -> Anchors {
     let none = Anchors { geodetic: false, vertical: false, vertical_epoch: None };
+    if s.epsg.is_some() && s.wkt.is_none() && s.proj4.is_none() {
+        return Anchors { geodetic: true, vertical: true, vertical_epoch: None };
+    }
     let Some(w) = s.wkt.as_deref().filter(|_| s.proj4.is_none()) else { return none };
     let Some(root) = crate::parsed::tree(w).filter(|root| crate::model::dialect(w, root) == crate::model::Dialect::Wkt2) else {
         return none;
@@ -381,7 +384,10 @@ fn spherical_cs(root: &Node) -> bool {
 /// A geodetic reference frame, from the WKT's datum and ellipsoid nodes and the PROJ string.
 fn datum(base: &Node, p: &Params, def: &Def, anchored: bool) -> Result<Value> {
     let node = base.datum();
-    let code = node.and_then(Node::epsg);
+    // WKT 2 `ENSEMBLE[...]` nodes carry no `ID["EPSG", ...]` child on the ensemble itself, so
+    // fall back to `def.datum_code()` so datum ensembles (such as WGS 84 in EPSG:8857/8858/8859)
+    // emit their canonical datum name and EPSG id rather than an unidentified ensemble frame.
+    let code = node.and_then(Node::epsg).or_else(|| node.is_some_and(|n| n.is(&["ENSEMBLE"])).then(|| def.datum_code()).flatten());
     let name =
         code.and_then(epsg::datum_name).or_else(|| node.and_then(Node::name).map(str::to_string)).unwrap_or_else(|| "unknown".into());
     let e = node.and_then(|d| d.first_in(crate::keywords::ELLIPSOID));

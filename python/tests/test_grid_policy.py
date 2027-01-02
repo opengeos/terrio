@@ -269,3 +269,14 @@ def test_transformer_operation_and_best_operation_grids(tmp_path, monkeypatch):
     assert grids_after[0]["name"] == "cached_tiny.gtx"
     assert grids_after[0]["available"] is True
     assert height("cached_tiny.gtx") == pytest.approx(122.5)
+
+
+def test_domain_error_is_raised_over_a_warning_turned_into_an_error(tmp_path):
+    """Raise the domain error, naming the point, when the refused grid's warning is an error."""
+    grid = tmp_path / "tiny.gtx"
+    grid.write_bytes(tiny_grid())
+    terrio.set_grid_search_paths([tmp_path])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(terrio.errors.TransformDomainError, match="cannot transform"):
+            height(str(grid))

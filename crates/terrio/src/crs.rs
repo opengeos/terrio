@@ -137,10 +137,25 @@ pub struct CrsSummary {
     pub projjson: Option<String>,
     /// Whether the CRS is geographic.
     pub is_geographic: bool,
+    /// Whether the CRS (or horizontal component) is projected.
+    pub is_projected: bool,
+    /// Whether the CRS's stored WKT is WKT 2 (ISO 19162).
+    pub is_wkt2: bool,
+    /// Horizontal axis unit `(name, factor)` in metres or radians.
+    pub horizontal_unit: Option<(String, f64)>,
+    /// Horizontal datum or ensemble name from WKT, when present.
+    pub datum_name: Option<String>,
+    /// Whether the CRS definition carries an explicit bound transformation (`TOWGS84`, `BOUNDCRS`, `ABRIDGEDTRANSFORMATION`).
+    pub has_explicit_transform: bool,
     /// Whether nothing is known about the CRS.
     pub is_unknown: bool,
     /// The coordinate-system axes, each text cut at a NUL.
     pub axes: Vec<AxisInfo>,
+}
+
+/// Whether `text` parses as a syntactically valid WKT 1 or WKT 2 tree.
+pub fn is_valid_wkt(text: &str) -> bool {
+    terrio_crs::is_valid_wkt(text)
 }
 
 impl SpatialRef {
@@ -458,8 +473,16 @@ impl SpatialRef {
             // A PROJ string ends at a NUL too, so that no value of the summary holds one.
             proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
                 .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
-            projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
+            projjson: if self.is_unknown() { None } else { described.as_ref().and_then(|d| d.to_projjson().ok()) },
             is_geographic: self.is_geographic(),
+            is_projected: self.as_core().is_projected(),
+            is_wkt2: self.as_core().is_wkt2(),
+            horizontal_unit: self
+                .as_core()
+                .horizontal_unit()
+                .map(|(name, factor)| (name.split('\0').next().unwrap_or_default().to_owned(), factor)),
+            datum_name: self.as_core().datum_name().map(|n| n.split('\0').next().unwrap_or_default().to_owned()),
+            has_explicit_transform: self.as_core().has_explicit_transform(),
             is_unknown: self.is_unknown(),
             axes,
         }
@@ -1142,6 +1165,15 @@ mod nul_tests {
         let wkt = "PROJCS[\"WGS_1984_UTM_Zone_31N\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",3.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]\0\0";
         let info = crate::raster::CrsInfo { epsg: None, wkt: Some(wkt.to_string()), proj4: None };
         assert_eq!(super::SpatialRef::from_raster_crs(&info).epsg, Some(32631));
+    }
+
+    /// Every text of a CRS summary ends at its first NUL, the unit's name too.
+    #[test]
+    fn a_summary_cuts_the_unit_name_at_a_nul() {
+        let wkt = "PROJCS[\"p\",GEOGCS[\"g\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"central_meridian\",3],UNIT[\"my\0unit\",2]]";
+        let crs = super::SpatialRef { wkt: Some(wkt.into()), ..Default::default() };
+        let unit = crs.summary(None).horizontal_unit.unwrap();
+        assert_eq!((unit.0.as_str(), unit.1), ("my", 2.0));
     }
 
     /// A CRS read from PROJJSON with a NUL in its name (PROJ 9.8.1's PROJJSON of Mollweide, from

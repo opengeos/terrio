@@ -326,7 +326,7 @@ pub fn to_string(layers: &[Layer]) -> Result<String> {
     let mut arcs: Vec<Value> = Vec::new();
     let mut add = |cs: &[Coord], close: bool| -> Value {
         let mut pts: Vec<Value> = cs.iter().map(position).collect();
-        if close && cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) != cs.last().map(|c| (c.x, c.y)) {
+        if close && crate::vector::ring_needs_closing_xy(cs) {
             pts.push(position(&cs[0]));
         }
         arcs.push(Value::Array(pts));
@@ -583,5 +583,18 @@ mod tests {
             panic!("expected ResourceLimit, got Ok");
         };
         assert!(matches!(err, Error::ResourceLimit(_)), "expected ResourceLimit, got: {err:?}");
+    }
+
+    /// TopoJSON arcs store X and Y only: a ring whose ends differ in Z alone is already closed.
+    #[test]
+    fn a_ring_that_closes_in_z_alone_gets_no_repeated_vertex() {
+        let ring = [(0., 0., 1.), (4., 0., 2.), (4., 4., 3.), (0., 4., 4.), (0., 0., 5.)]
+            .iter()
+            .map(|&(x, y, z)| Coord { x, y, z: Some(z), m: None })
+            .collect();
+        let mut layer = Layer::new("ring");
+        layer.add_feature(Some(Geometry::Polygon { exterior: Ring(ring), interiors: vec![] }), &[]).unwrap();
+        let doc: Value = serde_json::from_str(&to_string(&[layer]).unwrap()).unwrap();
+        assert_eq!(doc["arcs"][0].as_array().unwrap().len(), 5, "{doc}");
     }
 }

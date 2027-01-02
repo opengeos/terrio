@@ -18,6 +18,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tiff_infers_cog_layout, m)?)?;
     m.add_function(wrap_pyfunction!(gdal_compat, m)?)?;
     m.add_function(wrap_pyfunction!(crs_info, m)?)?;
+    m.add_function(wrap_pyfunction!(crs_is_wkt, m)?)?;
     m.add_function(wrap_pyfunction!(proj_boolean_parameters, m)?)?;
     m.add_function(wrap_pyfunction!(crs_projjson, m)?)?;
     m.add_function(wrap_pyfunction!(crs_to_projjson, m)?)?;
@@ -332,11 +333,22 @@ fn crs_info<'py>(py: Python<'py>, crs: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("proj4", c.proj4)?;
     d.set_item("name", c.name)?;
     d.set_item("is_geographic", c.is_geographic)?;
+    d.set_item("is_projected", c.is_projected)?;
+    d.set_item("is_wkt2", c.is_wkt2)?;
+    d.set_item("horizontal_unit", c.horizontal_unit)?;
+    d.set_item("datum_name", c.datum_name)?;
+    d.set_item("has_explicit_transform", c.has_explicit_transform)?;
     let axes: Vec<(String, String, String, String, f64)> =
         c.axes.into_iter().map(|a| (a.name, a.abbrev, a.direction, a.unit_name, a.unit_conversion_factor)).collect();
     d.set_item("axes", axes)?;
     d.set_item("projjson", c.projjson)?;
     Ok(d)
+}
+
+/// Whether `text` parses as a syntactically valid WKT 1 or WKT 2 tree.
+#[pyfunction]
+fn crs_is_wkt(text: &str) -> bool {
+    terrio::crs::is_valid_wkt(text)
 }
 
 /// Normalizes boolean PROJ parameters with the shared CRS parser.

@@ -127,3 +127,52 @@ fn a_wkt_proj_places_by_its_datum_pivot_is_placed_as_proj_does() {
         assert!(metres(proj, by_code) >= 1e-3, "{name}: PROJ {proj:?} placed by its code");
     }
 }
+
+/// A `TOWGS84` of a geographic WKT 1, whose root is the geodetic CRS itself, is the shift used, over
+/// the transformations of the datum its EPSG code names, as PROJ 9.9.1 uses it
+/// (`Transformer.from_crs(CRS(wkt), "EPSG:4326", always_xy=True)`, no grids). Tolerance: 1 mm.
+#[test]
+fn towgs84_of_a_geographic_wkt_is_used_over_its_epsg_datum() {
+    offline();
+    let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+    let wkt = |name: &str, datum: &str, spheroid: &str, shift: &str, code: &str| {
+        format!(
+            "GEOGCS[\"{name}\",DATUM[\"{datum}\",SPHEROID[{spheroid}],TOWGS84[{shift}]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]{code}]"
+        )
+    };
+    let airy = "\"Airy 1830\",6377563.396,299.3249646";
+    let (custom, zero) = ("100,200,300,0,0,0,0", "0,0,0");
+    let osgb = |shift, code| wkt("OSGB 1936", "OSGB_1936", airy, shift, code);
+    let code = ",AUTHORITY[\"EPSG\",\"4277\"]";
+    let compound = format!(
+        "COMPD_CS[\"c\",{},VERT_CS[\"EGM96 height\",VERT_DATUM[\"EGM96 geoid\",2005],UNIT[\"metre\",1],AXIS[\"Up\",UP]]]",
+        osgb(custom, code)
+    );
+    let shifted = (-0.9970626776150225, 52.00165905954944);
+    for (text, point, proj) in [
+        (osgb(custom, code), (-1., 52.), shifted),
+        (osgb(custom, ""), (-1., 52.), shifted),
+        (osgb(zero, code), (-1., 52.), (-1.0000000000000002, 52.00068252698598)),
+        // PROJ reads this compound's axes as latitude first; the horizontal shift is the same.
+        (compound, (-1., 52.), shifted),
+        (
+            wkt(
+                "NAD27",
+                "North_American_Datum_1927",
+                "\"Clarke 1866\",6378206.4,294.978698213898",
+                custom,
+                ",AUTHORITY[\"EPSG\",\"4267\"]",
+            ),
+            (-95., 40.),
+            (-94.99903752262229, 40.001164699040494),
+        ),
+        (
+            wkt("DHDN", "Deutsches_Hauptdreiecksnetz", "\"Bessel 1841\",6377397.155,299.1528128", custom, ",AUTHORITY[\"EPSG\",\"4314\"]"),
+            (9., 50.),
+            (9.002537258151003, 50.001427099619875),
+        ),
+    ] {
+        let got = Transformer::new(&SpatialRef::from_wkt(&text), &wgs84).unwrap().transform(point.0, point.1).unwrap();
+        assert!(metres(got, proj) < 1e-3, "{text}: {got:?}, PROJ {proj:?}");
+    }
+}

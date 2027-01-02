@@ -34,6 +34,11 @@ fn geographic_and_geocentric_crss() {
     // The ensembles are written as their datum, under its official name.
     assert_eq!(v["datum"]["name"], "World Geodetic System 1984");
     assert_eq!(export("EPSG:4258")["datum"]["name"], "European Terrestrial Reference System 1989");
+    // WKT 2 registry entries whose base CRS uses an ENSEMBLE node without an EPSG ID child
+    // (e.g. Equal Earth EPSG:8857/8859) still emit the canonical datum name and EPSG:6326 ID.
+    let eq_earth = export("EPSG:8859");
+    assert_eq!(eq_earth["base_crs"]["datum"]["name"], "World Geodetic System 1984");
+    assert_eq!(eq_earth["base_crs"]["datum"]["id"], json!({"authority": "EPSG", "code": 6326}));
     assert_eq!(directions(&export("EPSG:4979")["coordinate_system"]), ["north", "east", "up"]);
     let v = export("EPSG:4978");
     assert_eq!((&v["type"], &v["coordinate_system"]["subtype"]), (&json!("GeodeticCRS"), &json!("Cartesian")));
@@ -329,6 +334,13 @@ fn a_datum_anchor_epoch_is_written_and_read_back() {
     assert_eq!(again["datum"]["anchor_epoch"], json!(1993.0), "{again}");
     let without: Value = serde_json::from_str(&SpatialRef::from_wkt(&wkt("")).to_projjson().unwrap()).unwrap();
     assert!(without["datum"].get("anchor_epoch").is_none(), "{without}");
+    // Database-only EPSG SpatialRefs emit the registry anchor_epoch (matching PROJ 9.9.1).
+    let epsg_3067 = SpatialRef { epsg: Some(3067), ..Default::default() };
+    let pj_3067: Value = serde_json::from_str(&epsg_3067.to_projjson().unwrap()).unwrap();
+    assert_eq!(pj_3067["base_crs"]["datum"]["anchor_epoch"], json!(1997.0), "{pj_3067}");
+    let epsg_6318 = SpatialRef { epsg: Some(6318), ..Default::default() };
+    let pj_6318: Value = serde_json::from_str(&epsg_6318.to_projjson().unwrap()).unwrap();
+    assert_eq!(pj_6318["datum"]["anchor_epoch"], json!(2010.0), "{pj_6318}");
 }
 
 /// A WKT 2 compound CRS's vertical datum `ANCHOREPOCH` is written as the vertical reference

@@ -240,4 +240,118 @@ mod tests {
             "ops::create emitted spurious warning: {warned:?}"
         );
     }
+
+    #[test]
+    fn grouped_netcdf_and_in_memory_rasters_warn_on_unknown_creation_options() {
+        let raster = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(vec![1, 2, 3, 4]),
+        )
+        .unwrap();
+        let ds = crate::RasterDataset::new(raster, false);
+        let opts = crate::RasterWriteOptions { creation_options: vec![("BOGUS_OPT".into(), "1".into())], ..Default::default() };
+
+        #[cfg(feature = "netcdf-hdf5")]
+        {
+            let _ = crate::warnings::take();
+            let bytes = crate::drivers::netcdf_groups_to_bytes(&[("g1", &ds)], &opts).unwrap();
+            assert!(!bytes.is_empty());
+            let warned = crate::warnings::take();
+            assert!(
+                warned.iter().any(|w| w.contains("native netCDF writer ignores unsupported creation option BOGUS_OPT")),
+                "grouped netCDF: expected unknown creation option warning, got {warned:?}"
+            );
+        }
+
+        let mem_cases: &[(&str, RasterDriver, &str)] = &[
+            ("out.asc", RasterDriver::AAIGrid, "AAIGrid"),
+            #[cfg(feature = "sqlite")]
+            ("out.gpkg", RasterDriver::GPKG, "GPKG"),
+            #[cfg(feature = "netcdf-hdf5")]
+            ("out.nc", RasterDriver::NetCDF, "netCDF"),
+            #[cfg(feature = "zarr")]
+            ("out.zarr", RasterDriver::Zarr, "Zarr"),
+        ];
+        for &(filename, driver, name) in mem_cases {
+            let _ = crate::warnings::take();
+            let mut mem_opts = opts.clone();
+            mem_opts.driver = Some(driver);
+            let bytes = crate::memory::write_raster_bytes(&ds, filename, &mem_opts).unwrap();
+            assert!(!bytes.is_empty());
+            let warned = crate::warnings::take();
+            assert!(
+                warned.iter().any(|w| w.contains(&format!("native {name} writer ignores unsupported creation option BOGUS_OPT"))),
+                "memory {name}: expected unknown creation option warning, got {warned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_open_and_creation_options_warn_on_wrong_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layer = crate::Layer::new("pts").with_epsg(4326);
+        layer.add_feature(Some(crate::Geometry::point(1.0, 2.0)), &[]).unwrap();
+        let geojson_path = dir.path().join("pts.geojson");
+        crate::write_vector(std::slice::from_ref(&layer), geojson_path.to_str().unwrap(), &Default::default()).unwrap();
+
+        // Unknown / duplicate open options are refused by set_open_options.
+        let mut open_opts = crate::VectorOpenOptions::default();
+        assert!(open_opts.set_open_options([("NO_SUCH_OPEN_OPT", "1")]).is_err());
+        assert!(open_opts.set_open_options([("ENCODING", "UTF-8"), ("encoding", "LATIN1")]).is_err());
+
+        // Shapefile-only ENCODING passed to GeoJSON emits a GDAL-style warning instead of being silently ignored.
+        open_opts.set_open_options([("ENCODING", "UTF-8")]).unwrap();
+        let _ = crate::warnings::take();
+        let _ = crate::open_vector(geojson_path.to_str().unwrap(), &open_opts).unwrap();
+        let warned = crate::warnings::take();
+        assert!(
+            warned.iter().any(|w| w.contains("ignores unsupported Shapefile open option")),
+            "expected Shapefile open option warning on GeoJSON, got {warned:?}"
+        );
+
+        // GeoJSON-only RFC7946 passed to GPKG write emits a warning instead of being silently ignored.
+        #[cfg(feature = "sqlite")]
+        {
+            let gpkg_path = dir.path().join("pts.gpkg");
+            let mut wopts = crate::VectorWriteOptions::default();
+            wopts.geojson.rfc7946 = true;
+            let _ = crate::warnings::take();
+            crate::write_vector(std::slice::from_ref(&layer), gpkg_path.to_str().unwrap(), &wopts).unwrap();
+            let warned = crate::warnings::take();
+            assert!(
+                warned.iter().any(|w| w.contains("ignores unsupported GeoJSON creation option")),
+                "expected GeoJSON creation option warning on GPKG, got {warned:?}"
+            );
+        }
+    }
+
+    /// Tile archive options are ignored with a warning by the drivers without zoom levels, as GDAL
+    /// reports an unknown creation option, and the file is written.
+    #[test]
+    fn tile_archive_options_warn_on_other_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layer = crate::Layer::new("pts").with_epsg(4326);
+        layer.add_feature(Some(crate::Geometry::point(1.0, 2.0)), &[]).unwrap();
+        let mut options = crate::VectorWriteOptions::default();
+        options.tiles.min_zoom = Some(2);
+        let path = dir.path().join("pts.geojson");
+        let _ = crate::warnings::take();
+        crate::write_vector(std::slice::from_ref(&layer), path.to_str().unwrap(), &options).unwrap();
+        let warned = crate::warnings::take();
+        assert_eq!(warned, ["driver GeoJSON ignores unsupported tile archive creation option"]);
+        assert_eq!(crate::open_vector(path.to_str().unwrap(), &Default::default()).unwrap().layers[0].len(), 1);
+    }
+
+    /// Grouped netCDF is written by the same writer as one raster, which refuses the same options.
+    #[cfg(feature = "netcdf-hdf5")]
+    #[test]
+    fn grouped_netcdf_refuses_the_options_one_netcdf_refuses() {
+        let grid = crate::ops::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let data = crate::raster::RasterData::U8(vec![1]);
+        let ds = crate::ops::build_raster_data(grid, data, 1, None, &Default::default()).unwrap();
+        let options = crate::RasterWriteOptions { metadata: vec![("A".into(), "1".into())], ..Default::default() };
+        let one = options.check_written_by_tiff_writer(crate::formats::RasterDriver::NetCDF).unwrap_err().to_string();
+        let grouped = crate::drivers::netcdf_groups_to_bytes(&[("a", &ds)], &options).unwrap_err().to_string();
+        assert_eq!(grouped, one);
+    }
 }

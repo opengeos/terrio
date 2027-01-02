@@ -92,18 +92,39 @@ pub fn unscale(ds: &RasterDataset, o: &UnscaleOptions) -> Result<RasterDataset> 
         });
     }
     let mut out = super::derived(ds, data, nbands)?;
-    clear_packing(&mut out);
-    out.band_metadata = (0..nbands)
+    let mut profile = ds.profile().derive_for_type_cast(ds.raster.data_type, dst);
+    profile.color_table.clear();
+    profile.metadata_domains.clear();
+    clear_exact_nodata(&mut profile);
+    // The color interpretation stays, Palette too, as `gdal raster unscale` 3.13.3 writes it.
+    profile.band_metadata = (0..nbands)
         .map(|b| {
             let mut m = ds.band_metadata.get(b).cloned().unwrap_or_default();
             m.scale = None;
             m.offset = None;
+            m.color_table.clear();
             m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
             m
         })
         .collect();
-    copy_nodata(ds, &mut out);
-    Ok(out)
+    if ds.band_nodata.is_empty() {
+        profile.has_nodata = ds.nodata().is_some();
+        profile.nodata = ds.nodata().unwrap_or(out.raster.nodata);
+        profile.band_nodata.clear();
+    } else {
+        let nds: Vec<Option<f64>> = (1..=ds.raster.bands).map(|b| ds.band_nodata(b)).collect();
+        profile.set_band_nodata(nds, out.raster.nodata);
+    }
+    profile.apply_same_grid_to(&mut out);
+    clear_packing(&mut out);
+    Ok(out.unreferenced_as(ds))
+}
+
+/// Leaves the nodata value declared as the `f64` the pixels are computed in. An exact 64-bit value
+/// beyond 2^53 would differ from the rounded nodata pixels written, which would then read as valid.
+pub(super) fn clear_exact_nodata(profile: &mut crate::dataset::RasterProfile) {
+    profile.integer_nodata = None;
+    profile.band_integer_nodata.clear();
 }
 
 /// Converts each computed sample directly into its final typed band slot.
@@ -154,13 +175,6 @@ pub fn band_scale_offset(ds: &RasterDataset, band: usize) -> (f64, f64) {
     let scale = meta.and_then(|m| m.scale).or_else(|| internal("SCALE")).unwrap_or(1.0);
     let offset = meta.and_then(|m| m.offset).or_else(|| internal("OFFSET")).unwrap_or(0.0);
     (scale, offset)
-}
-
-/// Gives `out` the nodata values of `ds`'s bands.
-fn copy_nodata(ds: &RasterDataset, out: &mut RasterDataset) {
-    out.has_nodata = ds.nodata().is_some();
-    out.raster.nodata = ds.nodata().unwrap_or(out.raster.nodata);
-    out.band_nodata = if ds.band_nodata.is_empty() { Vec::new() } else { (1..=ds.raster.bands).map(|b| ds.band_nodata(b)).collect() };
 }
 
 /// Options for [`nodata_to_alpha`].
@@ -223,13 +237,17 @@ pub fn nodata_to_alpha(ds: &RasterDataset, o: &NodataToAlphaOptions) -> Result<R
     }
     let data = with_alpha!(U8: u8, I8: i8, U16: u16, I16: i16, U32: u32, I32: i32, U64: u64, I64: i64, F32: f32, F64: f64);
     let mut out = super::derived(ds, data, nbands + 1)?;
-    out.band_metadata = (0..nbands).map(|b| ds.band_metadata.get(b).cloned().unwrap_or_default()).collect();
+    let mut profile = ds.profile().preserve_for_copy();
+    profile.clear_nodata();
+    profile.metadata_domains.clear();
+    profile.band_metadata = (0..nbands).map(|b| profile.band_metadata.get(b).cloned().unwrap_or_default()).collect();
     // Unrelated metadata (such as scale/offset) must not hide a driver's default color.
-    for (b, metadata) in out.band_metadata.iter_mut().enumerate() {
+    for (b, metadata) in profile.band_metadata.iter_mut().enumerate() {
         metadata.color_interp.get_or_insert_with(|| ds.band_color_interp(b + 1).to_string());
     }
-    out.band_metadata.push(crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() });
-    Ok(out)
+    profile.band_metadata.push(crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() });
+    profile.apply_same_grid_to(&mut out);
+    Ok(out.unreferenced_as(ds))
 }
 
 /// A value read by `strtod` from the start of `s`: the value and the number of bytes read, or
@@ -630,14 +648,28 @@ pub fn reclassify(ds: &RasterDataset, o: &ReclassifyOptions) -> Result<RasterDat
         }
     }
     let mut out = super::derived(ds, data, r.bands)?;
-    clear_packing(&mut out);
+    let mut profile = ds.profile().derive_for_type_cast(ds.raster.data_type, dst);
+    profile.clear_color_tables();
+    profile.metadata_domains.clear();
+    clear_exact_nodata(&mut profile);
     // GDAL's derived bands carry nodata values only: no color table, descriptions or scales.
     // Its GeoTIFFs then call several bands Undefined, and a single band Gray.
-    if r.bands > 1 {
-        out.band_metadata = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; r.bands];
+    profile.band_metadata = if r.bands > 1 {
+        vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; r.bands]
+    } else {
+        Vec::new()
+    };
+    if ds.band_nodata.is_empty() {
+        profile.has_nodata = ds.nodata().is_some();
+        profile.nodata = ds.nodata().unwrap_or(out.raster.nodata);
+        profile.band_nodata.clear();
+    } else {
+        let nds: Vec<Option<f64>> = (1..=ds.raster.bands).map(|b| ds.band_nodata(b)).collect();
+        profile.set_band_nodata(nds, out.raster.nodata);
     }
-    copy_nodata(ds, &mut out);
-    Ok(out)
+    profile.apply_same_grid_to(&mut out);
+    clear_packing(&mut out);
+    Ok(out.unreferenced_as(ds))
 }
 
 #[cfg(test)]
@@ -648,6 +680,35 @@ mod tests {
     fn ds(bands: Vec<Vec<f64>>, w: usize, h: usize, dt: DataType, nodata: Option<f64>) -> RasterDataset {
         let grid = Grid { width: w, height: h, geo_transform: [10.0, 1.0, 0.0, 20.0, 0.0, -1.0] };
         build_raster(grid, bands, dt, nodata, &crate::crs::SpatialRef::default(), convert_value).unwrap()
+    }
+
+    /// As `gdal raster unscale` 3.13.3 writes a paletted band: still Palette, without the colors.
+    #[test]
+    fn unscale_keeps_the_palette_interpretation_without_the_color_table() {
+        let mut source = ds(vec![vec![1., 2.]], 2, 1, DataType::U8, None);
+        source.color_table = vec![[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255]];
+        source.band_metadata = vec![crate::BandMetadata { color_interp: Some("Palette".into()), ..Default::default() }];
+        let output = unscale(&source, &Default::default()).unwrap();
+        assert_eq!(output.band_metadata[0].color_interp.as_deref(), Some("Palette"));
+        assert!(output.color_table.is_empty() && output.band_metadata[0].color_table.is_empty());
+    }
+
+    /// Pixels pass through `f64`, which rounds 2^53 + 1: the nodata declared is the rounded value
+    /// written, so the nodata pixels still read as nodata.
+    #[test]
+    fn a_rounded_integer_nodata_is_declared_as_it_is_written() {
+        let exact = 9_007_199_254_740_993u64;
+        let grid = Grid { width: 2, height: 1, geo_transform: [10.0, 1.0, 0.0, 20.0, 0.0, -1.0] };
+        let data = crate::raster::RasterData::U64(vec![exact, 5]);
+        let mut source = crate::ops::build_raster_data(grid, data, 1, Some(exact as f64), &Default::default()).unwrap();
+        source.integer_nodata = Some(i128::from(exact));
+        let mapping = ReclassifyOptions { mapping: "NO_DATA=NO_DATA;DEFAULT=PASS_THROUGH".into(), ..Default::default() };
+        for out in [unscale(&source, &UnscaleOptions { output_type: Some(DataType::U64) }).unwrap(), reclassify(&source, &mapping).unwrap()]
+        {
+            let crate::raster::RasterData::U64(pixels) = &out.raster.data else { panic!("{:?}", out.raster.data_type) };
+            assert_eq!(pixels, &[exact - 1, 5]);
+            assert_eq!(out.band_integer_nodata(1).unwrap_or(out.nodata().unwrap() as i128), i128::from(pixels[0]));
+        }
     }
 
     #[test]

@@ -86,6 +86,23 @@ impl Default for CsvOptions {
 }
 
 impl CsvOptions {
+    /// Whether any CSV open option differs from its default.
+    pub(crate) fn has_open_options(&self) -> bool {
+        !self.x_possible_names.is_empty()
+            || !self.y_possible_names.is_empty()
+            || !self.z_possible_names.is_empty()
+            || !self.geom_possible_names.is_empty()
+            || !self.autodetect_type
+            || !self.keep_geom_columns
+            || self.separator.is_some()
+            || self.crs.is_some()
+    }
+
+    /// Whether any CSV creation option differs from its default.
+    pub(crate) fn has_creation_options(&self) -> bool {
+        self.separator.is_some() || self.geometry != CsvGeometry::AsWkt
+    }
+
     /// Sets an option by its GDAL name: the open options `X_POSSIBLE_NAMES`, `Y_POSSIBLE_NAMES`,
     /// `Z_POSSIBLE_NAMES`, `GEOM_POSSIBLE_NAMES` (comma-separated), `AUTODETECT_TYPE`,
     /// `KEEP_GEOM_COLUMNS` (YES/NO) and `SEPARATOR` (COMMA, SEMICOLON, TAB, PIPE or a character),

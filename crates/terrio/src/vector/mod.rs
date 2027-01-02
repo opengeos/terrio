@@ -105,15 +105,19 @@ pub fn geometry_has_z(g: &Geometry) -> bool {
 
 /// Encodes a geometry as little-endian ISO WKB (OGC 06-103r4), preserving Z and M dimensions.
 ///
-/// Unlike [`crate::vector::Geometry::to_wkb`], which writes only 2D and Z geometries, this writes
-/// ISO measured (`2001..=2007`) and ZM (`3001..=3007`) types as well, closes polygon rings on
-/// spatial mismatch (X, Y, Z), and encodes empty polygons with zero rings. Absent Z or M
-/// ordinates within a mixed-dimension geometry (including GeometryCollection members) are written
-/// as `0.0`, matching GeoPackage and FlatGeobuf encoding.
+/// Writes 2D (`1..=12`), Z (`1001..=1012`), M (`2001..=2012`), and ZM (`3001..=3012`) types,
+/// closes polygon rings on spatial mismatch (X, Y, Z), and encodes empty polygons with zero rings.
+/// Absent Z or M ordinates within a mixed-dimension geometry (including GeometryCollection members)
+/// are written as `0.0`, matching GeoPackage and FlatGeobuf encoding.
 pub fn to_wkb(g: &Geometry) -> Vec<u8> {
     let mut out = Vec::new();
     crate::drivers::vector::wkb::write_iso_wkb(&mut out, g);
     out
+}
+
+/// Appends a geometry as little-endian ISO WKB with curves linearized, Z preserved, and M stripped.
+pub fn write_wkb_2d_or_z(g: &Geometry, out: &mut Vec<u8>) {
+    crate::drivers::vector::wkb::write_iso_wkb_2d_or_z(out, g);
 }
 
 pub(crate) fn ordinate_eq(a: f64, b: f64) -> bool {
@@ -151,6 +155,15 @@ pub fn coord_spatial_eq(a: &Coord, b: &Coord) -> bool {
 /// differ in spatial position (X, Y or Z).
 pub fn ring_needs_closing(coords: &[Coord]) -> bool {
     coords.len() > 1 && !coord_spatial_eq(&coords[0], &coords[coords.len() - 1])
+}
+
+/// [`ring_needs_closing`] for a format that stores X and Y only: a ring whose ends differ in Z or M
+/// alone is closed there already, and closing it again would repeat its last vertex.
+pub(crate) fn ring_needs_closing_xy(coords: &[Coord]) -> bool {
+    match coords {
+        [first, .., last] => !(ordinate_eq(first.x, last.x) && ordinate_eq(first.y, last.y)),
+        _ => false,
+    }
 }
 
 /// Converts a ring coordinate sequence to Terrio's open-ring representation by dropping a redundant
