@@ -1,7 +1,7 @@
 //! Sample one or more real-valued raster bands at vector points, reprojecting their coordinates
 //! for each raster. Sampling is nearest-neighbour (the pixel containing the point).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::raster::RasterData;
@@ -309,16 +309,6 @@ struct CellRun {
     col_start: usize,
     col_end: usize,
     hits: CellHits,
-    /// Native raster blocks `(block row, block column)` the unmerged cell windows already covered.
-    blocks: BTreeSet<(usize, usize)>,
-}
-
-/// Native raster blocks intersected by a cell window's pixel bounding box.
-fn blocks_covered(hits: &CellHits, block: (usize, usize)) -> BTreeSet<(usize, usize)> {
-    let (bw, bh) = block;
-    let (x0, x1) = (hits.min_col / bw, hits.max_col / bw);
-    let (y0, y1) = (hits.min_row / bh, hits.max_row / bh);
-    (y0..=y1).flat_map(|by| (x0..=x1).map(move |bx| (by, bx))).collect()
 }
 
 /// Blocks in the rectangular bounding window of two merged cell windows.
@@ -329,14 +319,10 @@ fn bounding_block_count(min_col: usize, max_col: usize, min_row: usize, max_row:
     rows.saturating_mul(cols)
 }
 
-/// The bounding window of two cell windows when it stays in budget and does not cover a native
-/// raster block the separate windows did not already cover. Because every constituent block is
-/// inside that bounding window by construction, an equal union and rectangle count means exact coverage.
-fn merged_window_if_block_neutral(
+/// The bounding window of two cell windows when it stays in budget.
+fn merged_window(
     a: &CellHits,
-    a_blocks: &BTreeSet<(usize, usize)>,
     b: &CellHits,
-    b_blocks: &BTreeSet<(usize, usize)>,
     max_pixels: usize,
     block: (usize, usize),
     max_chunks: usize,
@@ -348,11 +334,7 @@ fn merged_window_if_block_neutral(
     if (max_col - min_col + 1).saturating_mul(max_row - min_row + 1) > max_pixels {
         return None;
     }
-    let covered = bounding_block_count(min_col, max_col, min_row, max_row, block);
-    if covered > max_chunks.max(1) || a_blocks.union(b_blocks).count() != covered {
-        return None;
-    }
-    Some((min_col, max_col, min_row, max_row))
+    (bounding_block_count(min_col, max_col, min_row, max_row, block) <= max_chunks.max(1)).then_some((min_col, max_col, min_row, max_row))
 }
 
 fn absorb_merged_window(hits: &mut CellHits, shape: (usize, usize, usize, usize), points: Vec<(usize, usize, usize)>) {
@@ -365,26 +347,23 @@ fn absorb_merged_window(hits: &mut CellHits, shape: (usize, usize, usize, usize)
 
 /// Coalesces horizontally contiguous touched cells `(cy, cx)..=(cy, cx_end)` and vertically
 /// contiguous runs sharing the same `(col_start, col_end)` cell span whenever their combined
-/// bounding window stays within `max_pixels` and `max_chunks` native blocks. A merge is rejected
-/// when its rectangular window would cover a native raster block the separate cell windows did
-/// not already cover, so coalescing never adds an untouched native block.
+/// bounding window stays within `max_pixels` and `max_chunks` native blocks. Call this only when
+/// the cell grid is the native block grid: adjacent touched cells are then adjacent blocks, so a
+/// rectangular merge cannot cover an untouched native block.
 fn coalesce_cells(cells: BTreeMap<(usize, usize), CellHits>, max_pixels: usize, block: (usize, usize), max_chunks: usize) -> Vec<CellHits> {
     let block = (block.0.max(1), block.1.max(1));
     let mut row_runs: Vec<CellRun> = Vec::with_capacity(cells.len());
     for ((cy, cx), cell) in cells {
-        let cell_blocks = blocks_covered(&cell, block);
         if let Some(last) = row_runs.last_mut()
             && last.row_end == cy
             && last.col_end + 1 == cx
-            && let Some(shape) =
-                merged_window_if_block_neutral(&last.hits, &last.blocks, &cell, &cell_blocks, max_pixels, block, max_chunks)
+            && let Some(shape) = merged_window(&last.hits, &cell, max_pixels, block, max_chunks)
         {
             last.col_end = cx;
-            last.blocks.extend(cell_blocks);
             absorb_merged_window(&mut last.hits, shape, cell.points);
             continue;
         }
-        row_runs.push(CellRun { row_start: cy, row_end: cy, col_start: cx, col_end: cx, hits: cell, blocks: cell_blocks });
+        row_runs.push(CellRun { row_start: cy, row_end: cy, col_start: cx, col_end: cx, hits: cell });
     }
 
     row_runs.sort_by_key(|r| (r.col_start, r.col_end, r.row_start));
@@ -394,11 +373,9 @@ fn coalesce_cells(cells: BTreeMap<(usize, usize), CellHits>, max_pixels: usize, 
             && last.col_start == run.col_start
             && last.col_end == run.col_end
             && last.row_end + 1 == run.row_start
-            && let Some(shape) =
-                merged_window_if_block_neutral(&last.hits, &last.blocks, &run.hits, &run.blocks, max_pixels, block, max_chunks)
+            && let Some(shape) = merged_window(&last.hits, &run.hits, max_pixels, block, max_chunks)
         {
             last.row_end = run.row_end;
-            last.blocks.extend(run.blocks);
             absorb_merged_window(&mut last.hits, shape, run.hits.points);
             continue;
         }
@@ -743,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_cells_rejects_merges_that_add_native_blocks_and_caps_chunks() {
+    fn coalesce_cells_merges_whole_native_blocks_within_budget() {
         let hit = |idx: usize, col: usize, row: usize| CellHits {
             min_col: col,
             max_col: col,
@@ -752,17 +729,15 @@ mod tests {
             points: vec![(idx, col, row)],
         };
 
-        // 256 x 768 cells over 256 x 1,024 native tiles: these horizontally adjacent split cells
-        // are diagonal in the native tile grid. Their 2 x 51 bounding window would add the other
-        // two tiles, so they must stay separate.
+        // Diagonal whole-block cells do not form a horizontal or vertical run, so they stay
+        // separate instead of covering the two untouched blocks between them.
         let mut diagonal = BTreeMap::new();
-        diagonal.insert((1, 0), hit(0, 255, 1_000));
-        diagonal.insert((1, 1), hit(1, 256, 1_050));
+        diagonal.insert((0, 0), hit(0, 10, 10));
+        diagonal.insert((1, 1), hit(1, 280, 1_050));
         let diagonal = coalesce_cells(diagonal, 4_096, (256, 1024), 128);
-        assert_eq!(diagonal.len(), 2, "a diagonal merge across native tiles must be rejected");
+        assert_eq!(diagonal.len(), 2, "diagonal native blocks are not a contiguous run");
 
-        // Once all four native tiles are covered by the separate windows, the same horizontal and
-        // vertical runs merge exactly into that rectangle without adding a tile.
+        // A fully touched 2 x 2 rectangle of 256 x 1,024 native tiles merges exactly once.
         let mut filled = BTreeMap::new();
         filled.insert((0, 0), hit(0, 10, 10));
         filled.insert((0, 1), hit(1, 300, 20));
@@ -792,7 +767,7 @@ mod tests {
     #[test]
     fn shrunk_strip_cells_do_not_merge_past_the_row_read_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let (cols, rows) = (1_024usize, 128usize);
+        let (cols, rows) = (1_024usize, 8usize);
         let mut values = vec![0u8; cols * rows];
         for row in 0..rows {
             values[row * cols] = (row + 1) as u8;
@@ -800,14 +775,6 @@ mod tests {
         let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
         let mut ds = RasterDataset::new(Raster::from_data_native(cfg, crate::raster::RasterData::U8(values)).unwrap(), true);
         ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
-        let path = dir.path().join("one_strip.tif");
-        let write = crate::RasterWriteOptions {
-            compression: Some("NONE".into()),
-            creation_options: vec![("BLOCKYSIZE".into(), rows.to_string())],
-            ..Default::default()
-        };
-        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write).unwrap();
-        drop(ds);
 
         let mut points = Layer::new("pts");
         let point_rows = vec![0usize, 7];
@@ -819,19 +786,29 @@ mod tests {
             });
         }
 
-        // The 128-row, 128 KiB strip exceeds a 4 KiB chunk limit. Under a 64 KiB memory budget
-        // the sampler's cells shrink to four rows. The two points are in adjacent cells, at rows
-        // 0 and 7; merging them would need eight full-width rows (8 KiB) and fail, while keeping
-        // the main-branch cell windows reads one 1 KiB row at a time.
+        // Each 8-row, 8 KiB strip exceeds a 4 KiB chunk limit while remaining within the
+        // compressed row reader's 4x decode bound. Under a 64 KiB memory budget the sampler's
+        // cells shrink to four rows. The two points are in adjacent cells, at rows 0 and 7;
+        // merging them would need eight full-width rows (8 KiB) and fail, while keeping the
+        // main-branch cell windows reads one 1 KiB row at a time.
         crate::config::with_options(&[(crate::cog::TIFF_MAX_CHUNK_BYTES_OPTION, "4096")], || {
             crate::dataset::fallible::with_usable_memory(Some(64 << 10), || {
-                let mut sources = [SampleSource {
-                    raster: SampleRaster::Path(path.to_str().unwrap().to_string()),
-                    bands: vec![SampleBand { field_name: "v".into(), band: 1 }],
-                }];
-                let got = sample_lazy(&points, &mut sources).unwrap();
-                for (feature, row) in got.features.iter().zip(&point_rows) {
-                    assert_eq!(feature.attributes, vec![FieldValue::Float((row + 1) as f64)]);
+                for compression in ["NONE", "DEFLATE"] {
+                    let path = dir.path().join(format!("one_strip_{compression}.tif"));
+                    let write = crate::RasterWriteOptions {
+                        compression: Some(compression.into()),
+                        creation_options: vec![("BLOCKYSIZE".into(), rows.to_string())],
+                        ..Default::default()
+                    };
+                    crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write).unwrap();
+                    let mut sources = [SampleSource {
+                        raster: SampleRaster::Path(path.to_str().unwrap().to_string()),
+                        bands: vec![SampleBand { field_name: "v".into(), band: 1 }],
+                    }];
+                    let got = sample_lazy(&points, &mut sources).unwrap();
+                    for (feature, row) in got.features.iter().zip(&point_rows) {
+                        assert_eq!(feature.attributes, vec![FieldValue::Float((row + 1) as f64)], "{compression}");
+                    }
                 }
             });
         });
